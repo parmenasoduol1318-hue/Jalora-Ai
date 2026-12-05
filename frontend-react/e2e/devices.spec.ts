@@ -44,8 +44,25 @@ test('shows screen polling separately from a recent device heartbeat', async ({
     authenticatedPage.getByText(/Polling normally restores when Android reconnects/),
   ).toBeVisible();
   await expect(
-    authenticatedPage.getByText(/Last location -1\.2921, 36\.8219 · ±25m/),
+    authenticatedPage.getByText(/Last known location -1\.2921, 36\.8219 · ±25m/),
   ).toBeVisible();
+  const locationMap = authenticatedPage.getByRole("link", {
+    name: "Open last-known location for Test Android on OpenStreetMap",
+  });
+  await expect(locationMap).toHaveAttribute(
+    "href",
+    "https://www.openstreetmap.org/?mlat=-1.2921&mlon=36.8219#map=16/-1.2921/36.8219",
+  );
+  await expect(locationMap).toHaveAttribute("rel", "noopener noreferrer");
+  await expect(
+    authenticatedPage.getByText(/shares these coordinates/),
+  ).toBeVisible();
+  authenticatedPage.once("dialog", async (dialog) => {
+    expect(dialog.message()).toContain("exact coordinates will be shared");
+    await dialog.dismiss();
+  });
+  await locationMap.click();
+  await expect(authenticatedPage).toHaveURL(/\/$/);
 });
 
 test('routes last-known location consent through the native Android companion', async ({

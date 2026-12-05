@@ -583,7 +583,29 @@ export function DeviceAccessPanel({
                 {device.scopes.includes("location.report") && (
                   <div className="model">
                     {device.last_location
-                      ? `Last location ${device.last_location.latitude.toFixed(4)}, ${device.last_location.longitude.toFixed(4)} · ±${device.last_location.accuracy_m === null ? "unknown" : `${Math.round(device.last_location.accuracy_m)}m`} · captured ${new Date(device.last_location.captured_at).toLocaleString()}`
+                      ? (
+                        <>
+                          {`Last known location ${device.last_location.latitude.toFixed(4)}, ${device.last_location.longitude.toFixed(4)} · ±${device.last_location.accuracy_m === null ? "unknown" : `${Math.round(device.last_location.accuracy_m)}m`} · captured ${new Date(device.last_location.captured_at).toLocaleString()}`}
+                          {" "}
+                          <a
+                            className="btn small"
+                            href={`https://www.openstreetmap.org/?mlat=${device.last_location.latitude}&mlon=${device.last_location.longitude}#map=16/${device.last_location.latitude}/${device.last_location.longitude}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={`Open last-known location for ${device.name} on OpenStreetMap`}
+                            onClick={(event) => {
+                              if (!window.confirm(
+                                "Open this device's last-known coordinates in OpenStreetMap? Its exact coordinates will be shared with that external map service.",
+                              )) event.preventDefault();
+                            }}
+                          >
+                            Open map
+                          </a>
+                          <span className="muted small">
+                            {" "}Opens an external map and shares these coordinates.
+                          </span>
+                        </>
+                      )
                       : "No location report received yet."}
                   </div>
                 )}

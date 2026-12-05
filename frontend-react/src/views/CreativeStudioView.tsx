@@ -9,6 +9,7 @@ Studio backend (see plans/jalora-creative-studio-implementation-plan.md).
 import { useState, useEffect, useRef, useCallback } from "react";
 import type { Dispatch, FormEvent, MutableRefObject, SetStateAction } from "react";
 import { api, mediaUrl } from "../lib/api";
+import { observeScrollProgress } from "../lib/scrollProgress";
 import * as THREE from "three";
 // --------------------------------------------------------------------------- types
 
@@ -760,23 +761,127 @@ function AssetRow({ a, onPick, onThumb }: {
 }
 
 function PreviewMonitor({
-  src, title,
-}: { src: string | null; title: string }) {
+  src, title, canScrollScrub = false,
+}: { src: string | null; title: string; canScrollScrub?: boolean }) {
+  const stageRef = useRef<HTMLElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [scrollScrubbing, setScrollScrubbing] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const progressRef = useRef(0);
+  const reducedMotion = typeof window !== "undefined"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!scrollScrubbing || reducedMotion || !stage) return;
+    return observeScrollProgress(stage, (next) => {
+      progressRef.current = next;
+      setProgress(next);
+      const video = videoRef.current;
+      if (video && Number.isFinite(video.duration) && video.duration > 0 && video.readyState >= 1) {
+        video.currentTime = video.duration * next;
+      }
+    });
+  }, [reducedMotion, scrollScrubbing, src]);
+
+  const syncVideoToScroll = () => {
+    const video = videoRef.current;
+    if (scrollScrubbing && video && Number.isFinite(video.duration) && video.duration > 0) {
+      video.currentTime = video.duration * progressRef.current;
+    }
+  };
+
   return (
     <div style={{ background: "var(--bg-2)", border: "1px solid var(--border)", borderRadius: 12,
       padding: 16, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}>
-      <div style={{ width: "100%", height: 260, background: "#000", borderRadius: 8,
-        display: "flex", alignItems: "center", justifyContent: "center",
-        border: "1px solid var(--border)", position: "relative", overflow: "hidden" }}>
-        {src ? (
-          <video src={src} controls style={{ width: "100%", height: "100%", objectFit: "contain" }} />
-        ) : (
-          <>
-            <span style={{ fontSize: 48 }}>🎬</span>
-            <p style={{ fontSize: 13, color: "var(--text-dim)", marginTop: 8 }}>{title}</p>
-          </>
-        )}
-      </div>
+      {canScrollScrub && src && !scrollScrubbing && (
+        <button
+          type="button"
+          className="btn small"
+          disabled={reducedMotion}
+          onClick={() => setScrollScrubbing(true)}
+          style={{ alignSelf: "flex-end", marginBottom: 8 }}
+        >
+          Enable scroll-scrub preview
+        </button>
+      )}
+      {canScrollScrub && reducedMotion && (
+        <p className="muted small" role="note">
+          Scroll scrubbing is disabled by your reduced-motion setting.
+        </p>
+      )}
+      {scrollScrubbing && src ? (
+        <section
+          ref={stageRef}
+          aria-label={`Scroll-scrub preview for ${title}`}
+          style={{ width: "100%", minHeight: "130vh" }}
+        >
+          <div style={{ position: "sticky", top: 12, zIndex: 1 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <span className="muted small">Scroll to scrub through this video.</span>
+              <button
+                type="button"
+                className="btn small"
+                onClick={() => {
+                  progressRef.current = 0;
+                  setProgress(0);
+                  setScrollScrubbing(false);
+                }}
+              >
+                Use standard playback
+              </button>
+            </div>
+            <div style={{ width: "100%", height: 260, background: "#000", borderRadius: 8,
+              display: "flex", alignItems: "center", justifyContent: "center",
+              border: "1px solid var(--border)", position: "relative", overflow: "hidden" }}>
+              <video
+                ref={videoRef}
+                src={src}
+                muted
+                preload="metadata"
+                onLoadedMetadata={syncVideoToScroll}
+                style={{ width: "100%", height: "100%", objectFit: "contain" }}
+              />
+            </div>
+            <div
+              role="progressbar"
+              aria-label="Scroll preview position"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(progress * 100)}
+              style={{ height: 4, marginTop: 8, background: "var(--border)", borderRadius: 4 }}
+            >
+              <div style={{
+                height: "100%",
+                width: `${Math.round(progress * 100)}%`,
+                background: "var(--accent)",
+                borderRadius: 4,
+              }} />
+            </div>
+            <p className="muted small" role="status" aria-live="polite">
+              Scroll preview position: {Math.round(progress * 100)}%.
+            </p>
+          </div>
+        </section>
+      ) : (
+        <div style={{ width: "100%", height: 260, background: "#000", borderRadius: 8,
+          display: "flex", alignItems: "center", justifyContent: "center",
+          border: "1px solid var(--border)", position: "relative", overflow: "hidden" }}>
+          {src ? (
+            <video
+              key={src}
+              src={src}
+              controls
+              style={{ width: "100%", height: "100%", objectFit: "contain" }}
+            />
+          ) : (
+            <>
+              <span style={{ fontSize: 48 }}>🎬</span>
+              <p style={{ fontSize: 13, color: "var(--text-dim)", marginTop: 8 }}>{title}</p>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -1500,7 +1605,12 @@ function EditorView({
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 10, flex: 1, minHeight: 0 }}>
-          <PreviewMonitor src={previewSrc} title={selectedAsset?.filename || "Source / Program Monitor"} />
+          <PreviewMonitor
+            key={selectedAsset?.id || renderJob?.id || "empty"}
+            src={previewSrc}
+            title={selectedAsset?.filename || "Source / Program Monitor"}
+            canScrollScrub={selectedAsset?.file_type === "video"}
+          />
           <TimelineRail project={dispProject} setProject={setLocalProject} pxPerSecond={pxPerSecond}
             setZoom={setZoom} selectedClipId={selectedClip?.id ?? null}
             onSelectClip={handleSelectClip} onAssetDrop={handleAssetDrop} toast={toast} />
@@ -2865,7 +2975,7 @@ export function CreativeStudioView({ toast }: {
         </div>
       </div>
 
-      <div style={{ flex: 1, padding: 20, overflow: "auto" }}>
+      <div className="creative-studio-body" style={{ flex: 1, padding: 20, overflow: "auto" }}>
         {loading && <div style={{ padding: 16, color: "var(--cyan)" }}>Loading…</div>}
         {activeTab === "projects" && (
           <ProjectsView projects={projects} onOpen={openProject} onUpdated={loadProjects} toast={toast} />

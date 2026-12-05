@@ -110,6 +110,17 @@ receives an opaque device bearer token exactly once; Jalora stores only its
 SHA-256 digest. The current web companion stores the token in that browser
 tab's session storage. Revoke the connection immediately if the device is lost.
 
+### Location reporting
+
+Location is available only for an Android pairing that explicitly requests
+`location.report` and is approved on the target device. The native companion
+uses the location permission granted by the phone owner and reports a
+timestamped last-known point; this is not live tracking and may be approximate
+or stale while Android pauses the companion. Devices & access displays the
+capture time and accuracy. Opening a point in OpenStreetMap requires a separate
+user click and confirmation because the exact coordinates are sent to that
+external map service. Revoking the device clears its stored location.
+
 ### Remote browser companion pairing
 
 The Integrations panel can create a 10-minute pairing request. Open its
@@ -227,6 +238,17 @@ reported as successful merely because Android accepted an input: Jalora checks
 the updated accessible screen and reports an unverified outcome if it cannot
 confirm a change. Commands are not automatically replayed after execution
 starts.
+
+### SIM Toolkit and mobile money
+
+There is no carrier-validated SIM Toolkit or mobile-money transaction workflow.
+The Android companion may open an installed app and perform individually
+approved, accessible screen actions, but it never enters a PIN, OTP, or
+password; the phone owner must enter those directly and authorize the final
+transaction. The current payment provider integration fails closed for live
+transfers until recipient destinations and final provider receipts can be
+verified. Do not treat screen navigation or a simulated payment as proof that
+money moved.
 
 To pair, select **Android** and `remote.screen.control` in Devices & access.
 The page provides a QR code and Android Intent link targeted to the installed

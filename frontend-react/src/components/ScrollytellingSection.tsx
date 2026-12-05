@@ -98,7 +98,7 @@ export function ScrollytellingSection({
       drawWidth,
       drawHeight,
     );
-  }, [progress, frameUrls]);
+  }, [frameStatus, progress, frameUrls]);
 
   return (
     <section ref={sectionRef} className="scrolly-section" aria-label={title}>

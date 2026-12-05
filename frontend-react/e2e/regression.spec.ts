@@ -307,6 +307,99 @@ test.describe('Scroll-linked organization stage', () => {
   });
 });
 
+test.describe('Creative Studio scroll video preview', () => {
+  test('scrubs an explicitly selected video as its stage scrolls', async ({ page, request }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(HTMLMediaElement.prototype, 'duration', {
+        configurable: true,
+        get: () => 10,
+      });
+      Object.defineProperty(HTMLMediaElement.prototype, 'readyState', {
+        configurable: true,
+        get: () => 1,
+      });
+      Object.defineProperty(HTMLMediaElement.prototype, 'currentTime', {
+        configurable: true,
+        get() {
+          return Number(this.dataset.jaloraCurrentTime || 0);
+        },
+        set(value: number) {
+          this.dataset.jaloraCurrentTime = String(value);
+        },
+      });
+    });
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await loginFromApi(page, request, 'creative-scroll-video');
+
+    const project = {
+      id: 'scroll-video-project',
+      title: 'Scroll preview project',
+      project_type: 'video',
+      aspect_ratio: '16:9',
+      settings: {},
+      tracks: [],
+      assets: [{
+        id: 'scroll-video-asset',
+        filename: 'sample-clip.mp4',
+        file_type: 'video',
+        size_bytes: 4096,
+        duration: 10,
+        url: '/scroll-preview.mp4',
+      }],
+      transcripts: [],
+    };
+    await page.route('**/api/creative/**', async (route) => {
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname === '/api/creative/projects') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ success: true, projects: [project] }),
+        });
+      } else if (pathname === '/api/creative/projects/scroll-video-project') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ success: true, project }),
+        });
+      } else {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ success: true, filters: [], presets: [], brand_kits: [] }),
+        });
+      }
+    });
+    await page.route('**/scroll-preview.mp4**', (route) =>
+      route.fulfill({ status: 200, contentType: 'video/mp4', body: '' }),
+    );
+
+    await page.locator('.sidebar .nav-item', { hasText: /creative studio/i }).click();
+    await page.getByRole('heading', { name: 'Scroll preview project' }).click();
+    await page.getByText('sample-clip.mp4', { exact: true }).click();
+    await page.getByRole('button', { name: 'Enable scroll-scrub preview' }).click();
+
+    const stage = page.getByRole('region', { name: 'Scroll-scrub preview for sample-clip.mp4' });
+    const progress = page.getByRole('progressbar', { name: 'Scroll preview position' });
+    const video = stage.locator('video');
+    await expect(stage).toBeVisible();
+    const initialTime = Number(await video.getAttribute('data-jalora-current-time') || 0);
+
+    const scroller = page.locator('.creative-studio-body');
+    const scrollHeight = await scroller.evaluate((element) => element.scrollHeight);
+    const clientHeight = await scroller.evaluate((element) => element.clientHeight);
+    expect(scrollHeight).toBeGreaterThan(clientHeight);
+    await scroller.evaluate((element) => {
+      element.scrollTop = Math.min(300, element.scrollHeight - element.clientHeight);
+    });
+
+    await expect.poll(async () =>
+      Number(await video.getAttribute('data-jalora-current-time') || 0),
+    ).toBeGreaterThan(initialTime);
+    await expect(progress).toHaveAttribute('aria-valuenow', /[1-9]\d*/);
+  });
+});
+
 test.describe('Workspace start-coding button', () => {
   test('sends the requirements description to the coding agent', async ({ page, request }) => {
     await loginFromApi(page, request, 'ws-send');
