@@ -230,9 +230,16 @@ export default function App() {
     (async () => {
       try {
         const r = await fetch("/api/health", { cache: "no-store" });
-        if (!r.ok && !cancelled) {
+        const health = await r.json().catch(() => null) as
+          | { status?: unknown }
+          | null;
+        const respondsWithHealth = r.ok
+          || (r.status === 503 && health?.status === "degraded");
+        if (!respondsWithHealth && !cancelled) {
           setBackendDown(true);
           toast("Backend unreachable — start the dev server and refresh.", true);
+        } else if (!cancelled) {
+          setBackendDown(false);
         }
       } catch {
         if (!cancelled) {

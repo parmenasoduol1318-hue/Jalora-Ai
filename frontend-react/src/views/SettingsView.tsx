@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, deleteAccount, exportAccountData } from "../lib/api";
+import { api, deleteAccount, exportAccountData, healthApi } from "../lib/api";
 import { ProviderLogo } from "../components/ProviderLogos";
 import type { Locale } from "../lib/i18n";
 import type { AppSettings, VoiceSettings, ModelInfo } from "../lib/types";
@@ -16,6 +16,10 @@ type ProviderInfo = {
   usable: boolean;
 };
 type ProvidersResponse = { providers: Record<string, ProviderInfo> };
+
+function failureDetail(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason);
+}
 
 /* Providers that run locally and do not need (or accept) an API key. */
 const KEYLESS_PROVIDERS = new Set(["ollama", "lmstudio", "jan"]);
@@ -89,21 +93,26 @@ export function SettingsView({
   }, []);
 
   const load = async () => {
-    try {
-      const [prov, prefs, health, mfa] = await Promise.all([
-        api<ProvidersResponse>("/api/providers"),
-        api<AppSettings>("/api/settings"),
-        api<Record<string, unknown>>("/api/health"),
-        api<{ enabled: boolean }>("/api/auth/mfa"),
-      ]);
-      setProviders(prov.providers);
-      setSettings(prefs);
-      setProviderKeys(new Set(prefs.provider_keys ?? []));
-      setHealthData(health);
-      setMfaEnabled(mfa.enabled);
-    } catch (err) {
-      onToast((err as Error).message, true);
+    const [prov, prefs, health, mfa] = await Promise.allSettled([
+      api<ProvidersResponse>("/api/providers"),
+      api<AppSettings>("/api/settings"),
+      healthApi<Record<string, unknown>>(),
+      api<{ enabled: boolean }>("/api/auth/mfa"),
+    ]);
+    const errors: string[] = [];
+    if (prov.status === "fulfilled") setProviders(prov.value.providers);
+    else errors.push(`AI providers: ${failureDetail(prov.reason)}`);
+    if (prefs.status === "fulfilled") {
+      setSettings(prefs.value);
+      setProviderKeys(new Set(prefs.value.provider_keys ?? []));
+    } else {
+      errors.push(`Settings: ${failureDetail(prefs.reason)}`);
     }
+    if (health.status === "fulfilled") setHealthData(health.value);
+    else errors.push(`System health: ${failureDetail(health.reason)}`);
+    if (mfa.status === "fulfilled") setMfaEnabled(mfa.value.enabled);
+    else errors.push(`MFA status: ${failureDetail(mfa.reason)}`);
+    if (errors.length) onToast(`Some settings could not be loaded. ${errors.join("; ")}`, true);
   };
 
   useEffect(() => {

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { HealthResponse, OllamaMemorySnapshot } from "../lib/types";
-import { api } from "../lib/api";
+import { api, healthApi } from "../lib/api";
 
 interface Props {
   t: (k: string) => string;
@@ -17,7 +17,7 @@ export function SystemHealthPanel({ t, ramModel, className }: Props) {
     const tick = async () => {
       try {
         const [h, o] = await Promise.all([
-          api<HealthResponse>("/api/health"),
+          healthApi<HealthResponse>(),
           api<OllamaMemorySnapshot>("/api/ollama/memory"),
         ]);
         if (!cancelled) { setHealth(h); setOllama(o); }

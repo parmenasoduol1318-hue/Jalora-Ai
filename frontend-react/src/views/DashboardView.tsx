@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "../lib/api";
+import { api, healthApi } from "../lib/api";
 import { ProviderLogo } from "../components/ProviderLogos";
 import { ScrollytellingSection } from "../components/ScrollytellingSection";
 import type {
@@ -27,7 +27,7 @@ export function DashboardView({ t, ramRoute }: Props) {
     const load = async () => {
       try {
         const [h, o, t2, a, p, cal, reg] = await Promise.allSettled([
-          api<HealthResponse>("/api/health"),
+          healthApi<HealthResponse>(),
           api<OllamaMemorySnapshot>("/api/ollama/memory"),
           api<Task[]>("/api/tasks?status=running"),
           api<ActivityEntry[]>("/api/activity?limit=20"),

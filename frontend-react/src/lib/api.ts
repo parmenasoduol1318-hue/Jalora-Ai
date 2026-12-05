@@ -231,6 +231,16 @@ export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T
   return data as T;
 }
 
+export async function healthApi<T>(): Promise<T> {
+  const resp = await authenticatedFetch("/api/health");
+  if (resp.status === 204) return null as T;
+  const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!resp.ok && !(resp.status === 503 && data.status === "degraded")) {
+    throw errorFromPayload(resp, data);
+  }
+  return data as T;
+}
+
 export function listIdeaProjects(includeArchived = false): Promise<IdeaProject[]> {
   const query = includeArchived ? "?include_archived=true" : "";
   return api<IdeaProject[]>(`/api/idea-projects${query}`);

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../lib/api";
+import { api, healthApi } from "../lib/api";
 import { ProviderLogo } from "../components/ProviderLogos";
 import type { IntegrationItem, ProviderCard, CustomIntegrationOut } from "../lib/types";
 
@@ -53,6 +53,10 @@ type SavedWebsiteLogin = {
   updated_at: string;
 };
 
+function failureDetail(reason: unknown): string {
+  return reason instanceof Error ? reason.message : String(reason);
+}
+
 export function IntegrationsView({
   t,
   onToast,
@@ -91,26 +95,28 @@ export function IntegrationsView({
   });
 
   const load = useCallback(async () => {
-    try {
-      const [items, health, registry, customs, scopeCatalog, browser] = await Promise.all([
-        api<IntegrationItem[]>("/api/integrations"),
-        api<{ capabilities: Capabilities }>("/api/health"),
-        api<{ providers: ProviderCard[] }>("/api/integrations/providers"),
-        api<CustomIntegrationOut[]>("/api/integrations/custom"),
-        api<{ capabilities: CapabilityScopeCard[] }>("/api/capabilities"),
-        api<{ browser: BrowserStatus | null }>("/api/browser/status").catch(() => ({
-          browser: null,
-        })),
-      ]);
-      setIntegrations(items);
-      setCaps(health.capabilities || {});
-      setProviderCards(registry.providers || []);
-      setCustomIntegrations(customs || []);
-      setCapabilityScopes(scopeCatalog.capabilities || []);
-      setBrowserStatus(browser.browser);
-    } catch (err) {
-      onToast((err as Error).message, true);
-    }
+    const [items, health, registry, customs, scopeCatalog, browser] = await Promise.allSettled([
+      api<IntegrationItem[]>("/api/integrations"),
+      healthApi<{ capabilities: Capabilities }>(),
+      api<{ providers: ProviderCard[] }>("/api/integrations/providers"),
+      api<CustomIntegrationOut[]>("/api/integrations/custom"),
+      api<{ capabilities: CapabilityScopeCard[] }>("/api/capabilities"),
+      api<{ browser: BrowserStatus | null }>("/api/browser/status"),
+    ]);
+    const errors: string[] = [];
+    if (items.status === "fulfilled") setIntegrations(items.value);
+    else errors.push(`Connected integrations: ${failureDetail(items.reason)}`);
+    if (health.status === "fulfilled") setCaps(health.value.capabilities || {});
+    else errors.push(`System health: ${failureDetail(health.reason)}`);
+    if (registry.status === "fulfilled") setProviderCards(registry.value.providers || []);
+    else errors.push(`Integration providers: ${failureDetail(registry.reason)}`);
+    if (customs.status === "fulfilled") setCustomIntegrations(customs.value || []);
+    else errors.push(`Custom integrations: ${failureDetail(customs.reason)}`);
+    if (scopeCatalog.status === "fulfilled") setCapabilityScopes(scopeCatalog.value.capabilities || []);
+    else errors.push(`Capability catalog: ${failureDetail(scopeCatalog.reason)}`);
+    if (browser.status === "fulfilled") setBrowserStatus(browser.value.browser);
+    else errors.push(`Browser status: ${failureDetail(browser.reason)}`);
+    if (errors.length) onToast(`Some integrations could not be loaded. ${errors.join("; ")}`, true);
   }, [onToast]);
 
   useEffect(() => {

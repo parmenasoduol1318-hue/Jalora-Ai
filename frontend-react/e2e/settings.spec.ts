@@ -1,6 +1,58 @@
 import { test, expect } from './fixtures/test-fixtures';
 
 test.describe('Account settings', () => {
+  test('does not mark the backend unreachable for structured degraded health', async ({
+    authenticatedPage,
+  }) => {
+    await authenticatedPage.setViewportSize({ width: 390, height: 844 });
+    await authenticatedPage.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'degraded',
+          version: '0.1.0',
+          env: 'test',
+          database: 'ok',
+          providers: {},
+          warnings: [],
+          timestamp: new Date().toISOString(),
+          capabilities: { redis: 'error: ConnectionError', storage: 'ok' },
+        }),
+      }),
+    );
+    await authenticatedPage.reload();
+
+    await expect(authenticatedPage.locator('#composer')).toBeVisible();
+    await expect(authenticatedPage.locator('.backend-down-banner')).toHaveCount(0);
+  });
+
+  test('shows AI providers when health reports degraded dependencies', async ({
+    authenticatedPage,
+  }) => {
+    await authenticatedPage.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'degraded',
+          version: '0.1.0',
+          env: 'test',
+          database: 'ok',
+          providers: {},
+          warnings: [],
+          timestamp: new Date().toISOString(),
+          capabilities: { redis: 'error: ConnectionError', storage: 'ok' },
+        }),
+      }),
+    );
+    await authenticatedPage
+      .locator('.sidebar .nav-item', { hasText: /settings/i })
+      .click();
+
+    await expect(authenticatedPage.getByText('openai', { exact: true })).toBeVisible();
+  });
+
   test('persists the selected interface language across browser reloads', async ({
     authenticatedPage,
   }) => {
@@ -30,5 +82,33 @@ test.describe('Account settings', () => {
     await expect(
       authenticatedPage.getByRole('button', { name: 'English' }),
     ).not.toHaveClass(/primary/);
+  });
+
+  test('shows integration providers when health reports degraded dependencies', async ({
+    authenticatedPage,
+  }) => {
+    await authenticatedPage.route('**/api/health', (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          status: 'degraded',
+          version: '0.1.0',
+          env: 'test',
+          database: 'ok',
+          providers: {},
+          warnings: [],
+          timestamp: new Date().toISOString(),
+          capabilities: { redis: 'error: ConnectionError', storage: 'ok' },
+        }),
+      }),
+    );
+    await authenticatedPage
+      .locator('.sidebar .nav-item', { hasText: /integrations/i })
+      .click();
+
+    await expect(
+      authenticatedPage.getByText('Local address book (feeds SMS/calls/email).'),
+    ).toBeVisible();
   });
 });
