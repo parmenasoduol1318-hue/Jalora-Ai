@@ -78,6 +78,24 @@ def test_linear_equations():
     assert not me.verify_math("2", "x+1=4").verified
 
 
+def test_common_unicode_math_notation_is_normalized():
+    squared = me.solve("x² = 9")
+    assert squared.ok, squared.error
+    assert "x = -3" in squared.exact and "x = 3" in squared.exact
+    assert squared.verified
+    assert _exact("x × 2 = 6") == "x = 3"
+    assert _exact("x − 2 = 1") == "x = 3"
+    assert _exact("x ÷ 2 = 4") == "x = 8"
+    assert _exact("2 × 3") == "6"
+    assert _exact(r"\frac{x}{2} = 4") == "x = 8"
+    assert "x = -3" in _exact(r"$x^{2} = 9$")
+    assert "x = 3" in _exact(r"$x^{2} = 9$")
+    tool_result = math_tools.calculate("x² = 9")
+    assert tool_result.success and tool_result.data["verified"]
+    signal = me.classify_math("x² = 9")
+    assert signal is not None and signal.direct
+
+
 # --------------------------------------------------------------------------- #
 # (1) Calculus: differentiate / integrate / limits
 # --------------------------------------------------------------------------- #

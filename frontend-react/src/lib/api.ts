@@ -1,5 +1,6 @@
 import type {
-  DocumentT, IdeaProject, MediaItem, TranscribeResult, VoiceConfig, WorkspaceActionResponse, WorkspaceUploadOut,
+  DocumentT, IdeaProject, IdeaProjectDraft, MediaItem, TranscribeResult, VoiceConfig,
+  WorkspaceActionResponse, WorkspaceUploadOut,
 } from "./types";
 
 export class ApiError extends Error {
@@ -13,69 +14,186 @@ export class ApiError extends Error {
 }
 
 let token = localStorage.getItem("jalora_token") || "";
-let refreshToken = localStorage.getItem("jalora_refresh_token") || "";
 let unauthorized: (() => void) | null = null;
-let refreshInFlight: Promise<void> | null = null;
+let refreshPromise: Promise<boolean> | null = null;
+
+const AUTH_SESSION_LOCK = "jalora-auth-session";
+const AUTH_ENDPOINTS_WITHOUT_REFRESH = new Set([
+  "/api/auth/login",
+  "/api/auth/register",
+  "/api/auth/refresh",
+  "/api/auth/logout",
+]);
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    if (event.key === "jalora_token") token = event.newValue || "";
+  });
+}
 
 export function setUnauthorizedHandler(fn: () => void) {
   unauthorized = fn;
 }
 export function getToken() {
+  const stored = localStorage.getItem("jalora_token") || "";
+  if (stored !== token) token = stored;
   return token;
 }
-export async function restoreSession(): Promise<boolean> {
-  if (!token && refreshToken) {
-    await refreshAccessToken();
-  }
-  return Boolean(token);
-}
-export function setToken(value: string, refreshValue?: string | null) {
+export function setToken(value: string) {
   token = value;
   localStorage.setItem("jalora_token", value);
-  if (refreshValue !== undefined) {
-    refreshToken = refreshValue || "";
-    if (refreshToken) {
-      localStorage.setItem("jalora_refresh_token", refreshToken);
-    } else {
-      localStorage.removeItem("jalora_refresh_token");
-    }
-  }
 }
 export function clearToken() {
   token = "";
-  refreshToken = "";
   localStorage.removeItem("jalora_token");
-  localStorage.removeItem("jalora_refresh_token");
+}
+
+function isAuthEndpoint(path: string): boolean {
+  return AUTH_ENDPOINTS_WITHOUT_REFRESH.has(path.split("?")[0]);
+}
+
+function errorFromPayload(
+  resp: Response,
+  data: Record<string, unknown>,
+): ApiError {
+  const err = (data.error || {}) as { code?: string; details?: string };
+  return new ApiError(
+    err.code || "ERROR",
+    err.details || (data.message as string) || resp.statusText,
+    resp.status,
+  );
+}
+
+async function errorFromResponse(resp: Response): Promise<ApiError> {
+  const data = await resp.json().catch(() => ({})) as Record<string, unknown>;
+  return errorFromPayload(resp, data);
+}
+
+async function requestRefresh(): Promise<boolean> {
+  const observedToken = getToken();
+  const refresh = async (): Promise<boolean> => {
+    const response = await fetch("/api/auth/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      credentials: "same-origin",
+    });
+    if (response.status === 401) return false;
+    if (!response.ok) throw await errorFromResponse(response);
+    const data = await response.json() as { access_token?: unknown };
+    if (typeof data.access_token !== "string" || !data.access_token) {
+      throw new ApiError("INVALID_REFRESH_RESPONSE", "Session refresh returned no access token.", response.status);
+    }
+    setToken(data.access_token);
+    return true;
+  };
+
+  if (typeof navigator !== "undefined" && navigator.locks) {
+    return navigator.locks.request(AUTH_SESSION_LOCK, async () => {
+      const latestToken = localStorage.getItem("jalora_token") || "";
+      if (latestToken && latestToken !== observedToken) {
+        setToken(latestToken);
+        return true;
+      }
+      return refresh();
+    });
+  }
+  return refresh();
+}
+
+function getRefreshPromise(): Promise<boolean> {
+  const existing = refreshPromise;
+  if (existing) return existing;
+  const pending = requestRefresh();
+  refreshPromise = pending;
+  void pending.then(
+    () => {
+      if (refreshPromise === pending) refreshPromise = null;
+    },
+    () => {
+      if (refreshPromise === pending) refreshPromise = null;
+    },
+  );
+  return pending;
+}
+
+export function restoreSession(): Promise<boolean> {
+  return getRefreshPromise();
 }
 
 export async function logoutSession(): Promise<void> {
-  const savedRefreshToken = refreshToken;
-  clearToken();
-  if (!savedRefreshToken) return;
-
-  const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 3000);
-  try {
+  const logout = async () => {
     const response = await fetch("/api/auth/logout", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refresh_token: savedRefreshToken }),
-      signal: controller.signal,
+      body: "{}",
+      credentials: "same-origin",
     });
-    if (!response.ok) {
-      const data = await response.json().catch(() => ({})) as {
-        error?: { code?: string; details?: string };
-        message?: string;
-      };
-      throw new ApiError(
-        data.error?.code || "LOGOUT_FAILED",
-        data.error?.details || data.message || "Could not revoke the server session.",
-        response.status,
-      );
-    }
-  } finally {
-    window.clearTimeout(timeout);
+    if (!response.ok) throw await errorFromResponse(response);
+    clearToken();
+  };
+  if (typeof navigator !== "undefined" && navigator.locks) {
+    await navigator.locks.request(AUTH_SESSION_LOCK, logout);
+    return;
   }
+  await logout();
+}
+
+export async function exportAccountData(): Promise<void> {
+  const response = await authenticatedFetch("/api/auth/export", { method: "GET" });
+  if (!response.ok) throw await errorFromResponse(response);
+  const blob = await response.blob();
+  const disposition = response.headers.get("content-disposition") || "";
+  const match = disposition.match(/filename=\"([^\"]+)\"/);
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = match?.[1] || "jalora-data.json";
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function deleteAccount(currentPassword: string): Promise<void> {
+  await api<{ success: boolean }>("/api/auth/delete-account", {
+    method: "POST",
+    body: { current_password: currentPassword },
+  });
+  clearToken();
+}
+
+async function retryAfterRefresh(
+  path: string,
+  response: Response,
+  resend: () => Promise<Response>,
+): Promise<Response> {
+  if (response.status !== 401 || isAuthEndpoint(path)) return response;
+  const refreshed = await getRefreshPromise();
+  if (refreshed) response = await resend();
+  if (response.status === 401) {
+    clearToken();
+    unauthorized?.();
+  }
+  return response;
+}
+
+export async function authenticatedFetch(
+  path: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const send = () => {
+    const headers = new Headers(init.headers);
+    const currentToken = getToken();
+    if (currentToken) headers.set("Authorization", `Bearer ${currentToken}`);
+    else headers.delete("Authorization");
+    return fetch(path, {
+      ...init,
+      headers,
+      credentials: init.credentials || "same-origin",
+    });
+  };
+  return retryAfterRefresh(path, await send(), send);
 }
 
 /* Append the Bearer token as a `?token=` query parameter to a media URL so
@@ -94,101 +212,58 @@ export interface RequestOptions {
   formData?: FormData;
 }
 
-async function refreshAccessToken(): Promise<void> {
-  if (!refreshToken) {
-    clearToken();
-    unauthorized?.();
-    throw new ApiError("TOKEN_EXPIRED", "Session expired. Please log in again.", 401);
-  }
-  if (!refreshInFlight) {
-    refreshInFlight = (async () => {
-      const resp = await fetch("/api/auth/refresh", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: refreshToken }),
-      });
-      const data = await resp.json().catch(() => ({})) as {
-        access_token?: string;
-        refresh_token?: string;
-        error?: { code?: string; details?: string };
-        message?: string;
-      };
-      if (!resp.ok || !data.access_token || !data.refresh_token) {
-        clearToken();
-        unauthorized?.();
-        throw new ApiError(
-          data.error?.code || "TOKEN_EXPIRED",
-          data.error?.details || data.message || "Session expired. Please log in again.",
-          resp.status,
-        );
-      }
-      setToken(data.access_token, data.refresh_token);
-    })().finally(() => {
-      refreshInFlight = null;
-    });
-  }
-  await refreshInFlight;
-}
-
-function unauthorizedError(
-  data: Record<string, unknown>,
-  status: number,
-): ApiError {
-  const err = (data.error || {}) as { code?: string; details?: string };
-  return new ApiError(
-    err.code || "UNAUTHORIZED",
-    err.details || (data.message as string) || "Session expired",
-    status,
-  );
-}
-
-async function sendRequest(path: string, opts: RequestOptions): Promise<Response> {
+export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
   if (opts.body) headers["Content-Type"] = "application/json";
-  return fetch(path, {
+  const resp = await authenticatedFetch(path, {
     method: opts.method || "GET",
     headers,
     body: opts.formData || (opts.body ? JSON.stringify(opts.body) : undefined),
   });
-}
-
-export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T> {
-  let resp = await sendRequest(path, opts);
   if (resp.status === 401) {
-    const data = await resp.json().catch(() => ({})) as Record<string, unknown>;
-    const err = (data.error || {}) as { code?: string; details?: string };
-    if (err.code === "TOKEN_EXPIRED" && path !== "/api/auth/refresh") {
-      await refreshAccessToken();
-      resp = await sendRequest(path, opts);
-      if (resp.status !== 401) {
-        if (resp.status === 204) return null as T;
-        const retryData = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-        if (!resp.ok) throw unauthorizedError(retryData, resp.status);
-        return retryData as T;
-      }
-      const retryError = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-      clearToken();
-      unauthorized?.();
-      throw unauthorizedError(retryError, resp.status);
-    }
-    if (err.code === "TOKEN_EXPIRED" || err.code === "TOKEN_INVALID") {
-      clearToken();
-      unauthorized?.();
-    }
-    throw unauthorizedError(data, resp.status);
+    throw await errorFromResponse(resp);
   }
   if (resp.status === 204) return null as T;
   const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
   if (!resp.ok) {
-    const err = (data.error || {}) as { code?: string; details?: string };
-    throw new ApiError(
-      err.code || "ERROR",
-      err.details || (data.message as string) || resp.statusText,
-      resp.status,
-    );
+    throw errorFromPayload(resp, data);
   }
   return data as T;
+}
+
+export function listIdeaProjects(includeArchived = false): Promise<IdeaProject[]> {
+  const query = includeArchived ? "?include_archived=true" : "";
+  return api<IdeaProject[]>(`/api/idea-projects${query}`);
+}
+
+export function createIdeaProject(
+  project: IdeaProjectDraft,
+): Promise<IdeaProject> {
+  return api<IdeaProject>("/api/idea-projects", {
+    method: "POST",
+    body: project,
+  });
+}
+
+export function updateIdeaProject(
+  projectId: string,
+  project: Partial<IdeaProjectDraft>,
+): Promise<IdeaProject> {
+  return api<IdeaProject>(`/api/idea-projects/${encodeURIComponent(projectId)}`, {
+    method: "PATCH",
+    body: project,
+  });
+}
+
+export function setIdeaProjectArchived(
+  projectId: string,
+  archived: boolean,
+): Promise<IdeaProject> {
+  const action = archived ? "archive" : "reopen";
+  return api<IdeaProject>(
+    `/api/idea-projects/${encodeURIComponent(projectId)}/${action}`,
+    { method: "POST" },
+  );
 }
 
 /* Phase D (§42): upload a chat attachment (image/audio/video) via /api/media. */
@@ -219,38 +294,6 @@ export async function uploadEmailAttachment(file: File): Promise<EmailAttachment
     method: "POST",
     formData: fd,
   });
-}
-
-export function listIdeaProjects(includeArchived = false): Promise<IdeaProject[]> {
-  return api<IdeaProject[]>(
-    `/api/idea-projects${includeArchived ? "?include_archived=true" : ""}`,
-  );
-}
-
-export function createIdeaProject(
-  project: Omit<IdeaProject, "id" | "archived" | "created_at" | "updated_at">,
-): Promise<IdeaProject> {
-  return api<IdeaProject>("/api/idea-projects", { method: "POST", body: project });
-}
-
-export function updateIdeaProject(
-  id: string,
-  project: Partial<Omit<IdeaProject, "id" | "archived" | "created_at" | "updated_at">>,
-): Promise<IdeaProject> {
-  return api<IdeaProject>(`/api/idea-projects/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: project,
-  });
-}
-
-export function setIdeaProjectArchived(
-  id: string,
-  archived: boolean,
-): Promise<IdeaProject> {
-  return api<IdeaProject>(
-    `/api/idea-projects/${encodeURIComponent(id)}/${archived ? "archive" : "reopen"}`,
-    { method: "POST" },
-  );
 }
 
 /* Phase H (§46-48): server-side speech-to-text fallback for browsers without
@@ -311,24 +354,25 @@ export function uploadWorkspaceFiles(
    work") as a binary Blob, so it can be saved locally without leaving a copy
    in the browser's memory once the download anchor is revoked. */
 export async function exportProject(projectId = ""): Promise<Blob> {
-  const headers: Record<string, string> = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const resp = await fetch(
-    `/api/workspace/export?project_id=${encodeURIComponent(projectId)}`,
-    { method: "GET", headers },
-  );
+  const path = `/api/workspace/export?project_id=${encodeURIComponent(projectId)}`;
+  const resp = await authenticatedFetch(path, { method: "GET" });
   if (resp.status === 401) {
-    clearToken();
-    unauthorized?.();
-    throw new ApiError("UNAUTHORIZED", "Session expired", 401);
+    throw await errorFromResponse(resp);
   }
   if (!resp.ok) {
-    const data = (await resp.json().catch(() => ({}))) as { error?: { code?: string; details?: string } };
-    throw new ApiError(
-      data.error?.code || "ERROR",
-      data.error?.details || resp.statusText,
-      resp.status,
-    );
+    throw await errorFromResponse(resp);
   }
   return await resp.blob();
+}
+
+export async function ensureAuthenticatedSession(): Promise<string> {
+  if (!getToken() && !(await restoreSession())) {
+    throw new ApiError("UNAUTHORIZED", "Your session has expired. Please log in again.", 401);
+  }
+  await api<{ id: string }>("/api/auth/me");
+  const currentToken = getToken();
+  if (!currentToken) {
+    throw new ApiError("UNAUTHORIZED", "Your session has expired. Please log in again.", 401);
+  }
+  return currentToken;
 }

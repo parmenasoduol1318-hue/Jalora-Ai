@@ -23,11 +23,13 @@ type LocalStatus = {
 type PendingAction = {
   appId: string;
   appName: string;
-  action: "launch" | "close" | "click" | "type" | "key";
+  action: "launch" | "close" | "click" | "type" | "key" | "scroll";
   x?: number;
   y?: number;
   text?: string;
   key?: string;
+  direction?: "up" | "down";
+  amount?: number;
 };
 
 type AppControl = {
@@ -63,6 +65,8 @@ export function LocalAppControlPanel({
   const [clickY, setClickY] = useState("");
   const [textToType, setTextToType] = useState("");
   const [keyToPress, setKeyToPress] = useState("Enter");
+  const [scrollDirection, setScrollDirection] = useState<"up" | "down">("down");
+  const [scrollAmount, setScrollAmount] = useState("3");
   const [recognizedCommand, setRecognizedCommand] = useState("");
   const [listening, setListening] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -119,7 +123,7 @@ export function LocalAppControlPanel({
     setBusy(true);
     try {
       const result = action.action === "click" || action.action === "type" ||
-          action.action === "key"
+          action.action === "key" || action.action === "scroll"
         ? await api<{ status: string }>(
           `/api/devices/local/apps/${action.appId}/interact`,
           {
@@ -131,6 +135,8 @@ export function LocalAppControlPanel({
               y: action.y,
               text: action.text,
               key: action.key,
+              direction: action.direction,
+              amount: action.amount,
             },
           },
         )
@@ -235,8 +241,15 @@ export function LocalAppControlPanel({
   };
 
   const queueInteraction = (
-    action: "click" | "type" | "key",
-    details: { x?: number; y?: number; text?: string; key?: string } = {},
+    action: "click" | "type" | "key" | "scroll",
+    details: {
+      x?: number;
+      y?: number;
+      text?: string;
+      key?: string;
+      direction?: "up" | "down";
+      amount?: number;
+    } = {},
   ) => {
     const app = apps.find((candidate) => candidate.id === selectedAppId);
     if (!app || !app.running) {
@@ -282,7 +295,10 @@ export function LocalAppControlPanel({
             candidate.name.toLocaleLowerCase() === spokenName.trim().toLocaleLowerCase(),
         );
         if (!app) {
-          onToast(`"${spokenName.trim()}" is not in your approved app list.`, true);
+          onToast(
+            `"${spokenName.trim()}" is not registered for this panel. Ask Jalora in Chats to open an installed app through Windows search.`,
+            true,
+          );
           recognizer.stop();
           return;
         }
@@ -328,8 +344,19 @@ export function LocalAppControlPanel({
         recognizer.stop();
         return;
       }
+      const scrollMatch = normalized.match(/^scroll\s+(up|down)\s+(\d+)[,\s]+(\d+)$/i);
+      if (scrollMatch) {
+        queueInteraction("scroll", {
+          direction: scrollMatch[1].toLowerCase() as "up" | "down",
+          x: Number(scrollMatch[2]),
+          y: Number(scrollMatch[3]),
+          amount: Number(scrollAmount),
+        });
+        recognizer.stop();
+        return;
+      }
       onToast(
-        'Use "open <approved app>", "close <app>", "click x y", "type <text>", or "press <key>".',
+        'Use "open <registered app>", "close <app>", "click x y", "scroll up|down x y", "type <text>", or "press <key>". To open another installed app, ask Jalora in Chats.',
         true,
       );
       recognizer.stop();
@@ -351,13 +378,12 @@ export function LocalAppControlPanel({
         This section controls only approved desktop apps on the Windows computer
         running Jalora&apos;s backend. It is not necessarily the device where this
         browser tab is open, and it is separate from the remote paired devices below.
-        Integrations controls only apps you add here; Chat can also open an installed
-        app through Windows Start search without adding it to this list. Every voice
-        command is push-to-talk and
+        Add trusted .exe files yourself. Every voice command is push-to-talk and
         requires a separate confirmation; no microphone stays open. For an app Jalora
         launched, you can request a click in its client area, type text, or press a
         limited key. Each operation is separately confirmed and works only while that
-        same app is the foreground window. Accessibility inspection and OCR are
+        same app is the foreground window. Scroll sends a bounded mouse-wheel
+        action at a point in the app. Accessibility inspection and OCR are
         read-only and require separate confirmation. Every input action still requires
         review.
       </p>
@@ -408,7 +434,7 @@ export function LocalAppControlPanel({
               {listening ? "Stop listening" : "Push to talk"}
             </button>
             <span className="muted small">
-              Say “open Notepad”, “close Notepad”, “click 300 200”, “type hello”, or “press Enter”.
+              Say “open Notepad”, “close Notepad”, “click 300 200”, “scroll down 300 200”, “type hello”, or “press Enter”.
               Review and confirm every action.
             </span>
           </div>
@@ -424,10 +450,13 @@ export function LocalAppControlPanel({
                   ` at ${pendingAction.x}, ${pendingAction.y}`}
                 {pendingAction.action === "type" && `: “${pendingAction.text}”`}
                 {pendingAction.action === "key" && `: ${pendingAction.key}`}?
+                {pendingAction.action === "scroll" &&
+                  ` ${pendingAction.direction} ${pendingAction.amount} steps at ${pendingAction.x}, ${pendingAction.y}?`}
               </span>
               {(pendingAction.action === "click" ||
                 pendingAction.action === "type" ||
-                pendingAction.action === "key") && (
+                pendingAction.action === "key" ||
+                pendingAction.action === "scroll") && (
                 <span className="device-action-warning">
                   This input could send a message or trigger an irreversible action in the app.
                   Verify the foreground window and content before confirming.
@@ -593,6 +622,34 @@ export function LocalAppControlPanel({
                 >
                   Click
                 </button>
+                <select
+                  aria-label="Scroll direction"
+                  value={scrollDirection}
+                  onChange={(event) => setScrollDirection(event.target.value as "up" | "down")}
+                >
+                  <option value="up">Scroll up</option>
+                  <option value="down">Scroll down</option>
+                </select>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  aria-label="Scroll steps"
+                  value={scrollAmount}
+                  onChange={(event) => setScrollAmount(event.target.value)}
+                />
+                <button
+                  className="btn small"
+                  disabled={!clickX || !clickY || Number(scrollAmount) < 1 || Number(scrollAmount) > 10}
+                  onClick={() => queueInteraction("scroll", {
+                    x: Number(clickX),
+                    y: Number(clickY),
+                    direction: scrollDirection,
+                    amount: Number(scrollAmount),
+                  })}
+                >
+                  Scroll
+                </button>
               </div>
               <textarea
                 value={textToType}
@@ -625,9 +682,13 @@ export function LocalAppControlPanel({
         </>
       )}
       <p className="muted small">
-        For email, WhatsApp, and calls, use connected providers and their existing
-        review/approval steps. This Windows app-control increment does not read or send
-        messages through other apps.
+        These are low-level controls, not universal form-filling or messaging
+        integrations. Chat and Agent Tasks can open installed apps through
+        Windows Start search without adding them here; the launch and each
+        screen action still require confirmation. This panel's manual controls
+        use registered apps. Jalora can inspect only the selected app window; it
+        cannot retrieve a full conversation history or verify message delivery.
+        Use a connected provider for supported email or messaging workflows.
       </p>
     </div>
   );

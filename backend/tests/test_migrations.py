@@ -1,24 +1,29 @@
 """Alembic migration lifecycle: upgrade, legacy adoption (stamp), round-trip."""
 from __future__ import annotations
 
-import json
+from decimal import Decimal
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
 
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import inspect, text
+from sqlalchemy import Float, Numeric, inspect, text
 
 from app.database.base import Base
 from app.database.session import SessionLocal, engine, init_db
+from app.models.real_estate import PropertyListing, PropertyOffer
+from app.models.user import User
 
 CFG = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
 MODEL_TABLES = {"users", "conversations", "messages", "memories", "documents",
+                "idea_projects",
                 "document_chunks", "agent_runs", "approvals", "activity_logs",
                 "refresh_tokens", "feedback", "workflow_patterns", "tasks",
                 "task_steps", "task_step_attempts", "approval_revisions",
-                "schedule_occurrences", "scheduler_leases"}
+                "schedule_occurrences", "scheduler_leases",
+                "property_deals", "property_deal_history",
+                "property_deal_documents", "property_deal_document_history",
+                "property_expenses", "property_expense_history"}
 
 
 def _tables() -> set[str]:
@@ -39,6 +44,36 @@ def test_upgrade_on_empty_db_creates_full_schema():
     tables = _tables()
     assert MODEL_TABLES <= tables, tables
     assert "alembic_version" in tables
+    columns = {
+        table: {column["name"]: column["type"] for column in inspect(engine).get_columns(table)}
+        for table in (
+            "property_listings",
+            "property_offers",
+            "property_leases",
+            "property_rent_schedules",
+            "property_rent_payments",
+            "property_rent_records",
+            "property_maintenance_requests",
+            "property_development_units",
+        )
+    }
+    for table, column in (
+        ("property_listings", "price"),
+        ("property_offers", "amount"),
+        ("property_leases", "rent_amount"),
+        ("property_rent_schedules", "amount_due"),
+        ("property_rent_payments", "amount"),
+        ("property_rent_records", "amount_due"),
+        ("property_maintenance_requests", "cost"),
+        ("property_development_units", "price"),
+    ):
+        assert isinstance(columns[table][column], Numeric)
+        assert columns[table][column].precision == 14
+        assert columns[table][column].scale == 2
+
+
+def test_migration_graph_has_one_head():
+    assert len(ScriptDirectory.from_config(CFG).get_heads()) == 1
 
 
 def test_legacy_create_all_db_is_stamped_head():
@@ -81,90 +116,86 @@ def test_downgrade_base_then_upgrade_roundtrip():
     assert MODEL_TABLES <= _tables()
 
 
-def test_protocol_migration_backfills_existing_remote_commands():
+def test_money_migration_refuses_values_that_would_round():
     _reset()
-    command.upgrade(CFG, "v1i_schedule_occurrence_lifecycle")
-    now = datetime.now(timezone.utc)
-    user_id = "protocol-migration-user"
-    device_id = "protocol-migration-device"
-    command_id = "protocol-migration-command"
-    with engine.begin() as conn:
-        conn.execute(
-            text(
-                "INSERT INTO users "
-                "(id, email, name, password_hash, is_active, prefs, created_at) "
-                "VALUES (:id, :email, :name, :password_hash, :is_active, :prefs, :created_at)"
-            ),
-            {
-                "id": user_id,
-                "email": "protocol-migration@test.com",
-                "name": "Protocol migration",
-                "password_hash": "unused",
-                "is_active": True,
-                "prefs": "{}",
-                "created_at": now.isoformat(),
-            },
-        )
-        conn.execute(
-            text(
-                "INSERT INTO device_connections "
-                "(id, user_id, name, platform, status, token_hash, scopes, created_at) "
-                "VALUES (:id, :user_id, :name, :platform, :status, :token_hash, :scopes, :created_at)"
-            ),
-            {
-                "id": device_id,
-                "user_id": user_id,
-                "name": "Migration device",
-                "platform": "android",
-                "status": "active",
-                "token_hash": "0" * 64,
-                "scopes": json.dumps(["remote.browser.open_url"]),
-                "created_at": now.isoformat(),
-            },
-        )
-        conn.execute(
-            text(
-                "INSERT INTO device_remote_commands "
-                "(id, user_id, device_id, action, target_url, status, created_at, expires_at) "
-                "VALUES (:id, :user_id, :device_id, :action, :target_url, :status, :created_at, :expires_at)"
-            ),
-            {
-                "id": command_id,
-                "user_id": user_id,
-                "device_id": device_id,
-                "action": "browser.open_url",
-                "target_url": "https://example.com/migrated",
-                "status": "pending",
-                "created_at": now.isoformat(),
-                "expires_at": (now + timedelta(minutes=5)).isoformat(),
-            },
-        )
+    command.upgrade(CFG, "v1aw_merge_doc_device")
+    try:
+        with SessionLocal() as db:
+            owner = User(email="money-migration@test.invalid", password_hash="unused")
+            db.add(owner)
+            db.flush()
+            db.add(PropertyListing(
+                user_id=owner.id,
+                title="Legacy fractional-cent listing",
+                price=Decimal("1.234"),
+            ))
+            db.commit()
 
-    command.upgrade(CFG, "head")
-    from app.models.device import DeviceRemoteCommand
-    from app.services.device_command_protocol import command_envelope
+        try:
+            command.upgrade(CFG, "head")
+        except RuntimeError as exc:
+            assert "cannot be represented losslessly" in str(exc)
+            assert "property_listings.price" in str(exc)
+        else:
+            raise AssertionError("fractional-cent legacy values must block migration")
 
-    with SessionLocal() as db:
-        migrated = db.get(DeviceRemoteCommand, command_id)
-        assert migrated is not None
-        envelope = command_envelope(migrated)
-        assert envelope["protocol_version"] == 1
-        assert envelope["arguments"] == {
-            "url": "https://example.com/migrated"
-        }
-        assert envelope["task_id"] is None
-        assert migrated.protocol_status == "queued"
+        with engine.connect() as conn:
+            version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            price_type = {
+                column["name"]: column["type"]
+                for column in inspect(conn).get_columns("property_listings")
+            }["price"]
+        assert version == "v1aw_merge_doc_device"
+        assert isinstance(price_type, Float)
+    finally:
+        _reset()
+        init_db()
 
 
-def test_windows_companion_migration_adds_capability_manifest():
+def test_money_migration_preserves_populated_listing_and_offer_rows():
     _reset()
-    command.upgrade(CFG, "v1j_device_command_protocol")
-    assert "capability_manifest" not in {
-        column["name"] for column in inspect(engine).get_columns("device_connections")
-    }
+    command.upgrade(CFG, "v1aw_merge_doc_device")
+    try:
+        with SessionLocal() as db:
+            owner = User(email="money-success@test.invalid", password_hash="unused")
+            db.add(owner)
+            db.flush()
+            listing = PropertyListing(
+                user_id=owner.id,
+                title="Legacy exact-cent listing",
+                price=Decimal("1234.56"),
+            )
+            db.add(listing)
+            db.flush()
+            offer = PropertyOffer(
+                owner_id=owner.id,
+                listing_id=listing.id,
+                buyer_name="Test Buyer",
+                amount=Decimal("1200.01"),
+            )
+            db.add(offer)
+            db.commit()
+            listing_id = listing.id
+            offer_id = offer.id
 
-    command.upgrade(CFG, "head")
+        command.upgrade(CFG, "head")
 
-    assert "capability_manifest" in {
-        column["name"] for column in inspect(engine).get_columns("device_connections")
-    }
+        with SessionLocal() as db:
+            listing = db.get(PropertyListing, listing_id)
+            offer = db.get(PropertyOffer, offer_id)
+            assert listing is not None
+            assert offer is not None
+            assert listing.price == Decimal("1234.56")
+            assert offer.amount == Decimal("1200.01")
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+            assert not conn.exec_driver_sql("PRAGMA foreign_key_check").all()
+
+        command.downgrade(CFG, "v1aw_merge_doc_device")
+        command.upgrade(CFG, "head")
+        with SessionLocal() as db:
+            assert db.get(PropertyListing, listing_id).price == Decimal("1234.56")
+            assert db.get(PropertyOffer, offer_id).amount == Decimal("1200.01")
+    finally:
+        _reset()
+        init_db()

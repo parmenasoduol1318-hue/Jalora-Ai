@@ -1,11 +1,11 @@
 from app.models.user import User
-from app.models.refresh_token import RefreshToken
+from app.models.refresh_token import PasswordResetToken, RefreshToken
 from app.models.conversation import Conversation, Message
+from app.models.idea_project import IdeaProject
 from app.models.memory import Memory
 from app.models.document import Document, DocumentChunk
 from app.models.agent import AgentRun, Approval, ActivityLog
 from app.models.task import Task, TaskStep
-from app.models.idea_project import IdeaProject
 from app.models.comms import CommsIdentity
 from app.models.credential import Credential
 from app.models.integration import Integration
@@ -14,6 +14,7 @@ from app.models.device import (
     DeviceMessage,
     DevicePairingRequest,
     DeviceRemoteCommand,
+    DeviceScreenCommand,
     LocalDeviceApp,
 )
 from app.models.autoreply import AutoReplyRule
@@ -51,12 +52,55 @@ from app.models.creative import (
     BrandKit,
     EffectPreset,
 )
+from app.models.real_estate import (
+    PropertyListing,
+    PropertyListingHistory,
+    PropertyLead,
+    PropertyViewing,
+    PropertySavedSearch,
+    PropertySavedListing,
+    PropertyOffer,
+    PropertyDeal,
+    PropertyDealHistory,
+    PropertyDealDocument,
+    PropertyDealDocumentHistory,
+    PropertyVerification,
+    PropertyVerificationAudit,
+    PropertyLease,
+    PropertyLeaseHistory,
+    PropertyInspection,
+    PropertyRentSchedule,
+    PropertyTenant,
+    PropertyRentPayment,
+    PropertyExpense,
+    PropertyExpenseHistory,
+    PropertyRentRecord,
+    PropertyMaintenanceRequest,
+    PropertyMaintenanceHistory,
+    PropertyListingReport,
+    PropertyLeadActivity,
+    PropertyDocument,
+    PropertyConversation,
+    PropertyConversationMessage,
+    RealEstateAgentProfile,
+    PropertyRecentlyViewed,
+    PropertyOfferHistory,
+    PropertySource,
+    PropertySourceRecord,
+    PropertySourceSyncRun,
+    PropertyDevelopment,
+    PropertyDevelopmentUnit,
+)
+from app.models.organization import Organization, OrganizationMember, OrganizationInvitation
+from app.models.subscription import SubscriptionPlan, UserSubscription, UsageLedger
 
 __all__ = [
     "User",
     "RefreshToken",
+    "PasswordResetToken",
     "Conversation",
     "Message",
+    "IdeaProject",
     "Memory",
     "Document",
     "DocumentChunk",
@@ -65,7 +109,6 @@ __all__ = [
     "ActivityLog",
     "Task",
     "TaskStep",
-    "IdeaProject",
     "CommsIdentity",
     "Credential",
     "Integration",
@@ -73,6 +116,7 @@ __all__ = [
     "DeviceMessage",
     "DevicePairingRequest",
     "DeviceRemoteCommand",
+    "DeviceScreenCommand",
     "LocalDeviceApp",
     "AutoReplyRule",
     "Call",
@@ -100,6 +144,49 @@ __all__ = [
     "CreativeProjectShare",
     "BrandKit",
     "EffectPreset",
+    "PropertyListing",
+    "PropertyListingHistory",
+    "PropertyLead",
+    "PropertyViewing",
+    "PropertySavedSearch",
+    "PropertySavedListing",
+    "PropertyOffer",
+    "PropertyDeal",
+    "PropertyDealHistory",
+    "PropertyDealDocument",
+    "PropertyDealDocumentHistory",
+    "PropertyVerification",
+    "PropertyVerificationAudit",
+    "PropertyLease",
+    "PropertyLeaseHistory",
+    "PropertyInspection",
+    "PropertyRentSchedule",
+    "PropertyTenant",
+    "PropertyRentPayment",
+    "PropertyExpense",
+    "PropertyExpenseHistory",
+    "PropertyRentRecord",
+    "PropertyMaintenanceRequest",
+    "PropertyMaintenanceHistory",
+    "PropertyListingReport",
+    "PropertyLeadActivity",
+    "PropertyDocument",
+    "PropertyConversation",
+    "PropertyConversationMessage",
+    "RealEstateAgentProfile",
+    "PropertyOfferHistory",
+    "PropertyRecentlyViewed",
+    "PropertySource",
+    "PropertySourceRecord",
+    "PropertySourceSyncRun",
+    "PropertyDevelopment",
+    "PropertyDevelopmentUnit",
+    "Organization",
+    "OrganizationMember",
+    "OrganizationInvitation",
+    "SubscriptionPlan",
+    "UserSubscription",
+    "UsageLedger",
     "UserAction",
     "BusinessPlan",
     "MarketAnalysis",

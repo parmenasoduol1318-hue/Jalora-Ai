@@ -5,6 +5,7 @@ from datetime import datetime
 from sqlalchemy import (
     DateTime,
     ForeignKey,
+    Float,
     JSON,
     Integer,
     String,
@@ -34,6 +35,18 @@ class DeviceConnection(Base):
         DateTime(timezone=True), nullable=True
     )
     last_command_poll_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    screen_poller_seen_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_location_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_location_lon: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_location_accuracy_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_location_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_location_captured_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -96,7 +109,8 @@ class DeviceRemoteCommand(Base):
     __tablename__ = "device_remote_commands"
     __table_args__ = (
         UniqueConstraint(
-            "user_id", "idempotency_key",
+            "user_id",
+            "idempotency_key",
             name="uq_device_remote_commands_user_idempotency",
         ),
     )
@@ -156,6 +170,44 @@ class DeviceRemoteCommand(Base):
     opened_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+class DeviceScreenCommand(Base):
+    __tablename__ = "device_screen_commands"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("users.id"), index=True
+    )
+    device_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("device_connections.id", ondelete="CASCADE"),
+        index=True,
+    )
+    action: Mapped[str] = mapped_column(String(16))
+    payload: Mapped[dict[str, str | int]] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(32), default="queued", index=True)
+    result_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    screen_image_base64: Mapped[str | None] = mapped_column(Text, nullable=True)
+    retry_count: Mapped[int] = mapped_column(default=0)
+    worker_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    execution_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    verification_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class LocalDeviceApp(Base):

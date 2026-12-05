@@ -8,6 +8,7 @@ from app.context import ToolContext, set_tool_context
 from app.database.session import SessionLocal
 from app.models.memory import Memory
 from app.services import memory_service
+from app.tools.memory_tools import store_memory
 from app.tools import registry
 
 
@@ -38,6 +39,27 @@ def test_memory_crud(client):
     assert client.delete(f"/api/memory/{memory_id}", headers=headers).status_code == 204
     assert client.get("/api/memory", headers=headers).json() == []
     assert client.delete(f"/api/memory/{memory_id}", headers=headers).status_code == 404
+
+
+def test_agent_stored_memory_tracks_its_source_conversation(client):
+    _, user_id = _headers(client, "memory-source@test.com")
+    set_tool_context(ToolContext(
+        user_id=user_id,
+        conversation_id="conversation-source-123",
+    ))
+    try:
+        result = asyncio.run(store_memory(
+            "The Jalora mobile app project uses Kotlin.",
+            kind="project",
+        ))
+    finally:
+        set_tool_context(None)
+
+    assert result.success
+    with SessionLocal() as db:
+        stored = db.get(Memory, result.data["id"])
+        assert stored is not None
+        assert stored.meta["source_conversation_id"] == "conversation-source-123"
 
 
 def test_memory_search_falls_back_when_embedding_service_is_unavailable(
@@ -104,6 +126,31 @@ def test_preference_memory_update_cannot_bypass_sensitive_content_filter(client)
     assert memories[0]["content"] == "I prefer concise answers"
 
 
+def test_preference_duplicate_is_normalized_before_storage(client):
+    headers, user_id = _headers(client, "normalized-preference@test.com")
+    with SessionLocal() as db:
+        first = asyncio.run(memory_service.update_memory(
+            db,
+            user_id=user_id,
+            content="I prefer  concise answers",
+            kind="preference",
+            scope="response_length",
+        ))
+        duplicate = asyncio.run(memory_service.update_memory(
+            db,
+            user_id=user_id,
+            content="i prefer concise answers",
+            kind="preference",
+            scope="response_length",
+        ))
+        assert first is not None
+        assert duplicate is not None
+        assert duplicate.id == first.id
+
+    memories = client.get("/api/memory", headers=headers).json()
+    assert len([row for row in memories if row["kind"] == "preference"]) == 1
+
+
 def test_memory_disable_toggle(client):
     headers, _ = _headers(client, "toggle@test.com")
     resp = client.put("/api/memory/settings", json={"memory_enabled": False}, headers=headers)
@@ -150,7 +197,6 @@ def test_memory_correction_export_and_user_isolation(client):
     )
     assert denied.status_code == 404
     assert client.get("/api/memory/export", headers=other_headers).json() == []
-
     corrected = client.put(
         f"/api/memory/{memory_id}",
         json={"content": "I prefer coffee"},
@@ -163,6 +209,30 @@ def test_memory_correction_export_and_user_isolation(client):
     exported = client.get("/api/memory/export", headers=owner_headers)
     assert exported.status_code == 200
     assert [item["id"] for item in exported.json()] == [memory_id]
+
+
+def test_clear_memories_is_owner_scoped(client):
+    owner_headers, _ = _headers(client, "memory-clear-owner@test.com")
+    other_headers, _ = _headers(client, "memory-clear-other@test.com")
+
+    owner_memory = client.post(
+        "/api/memory",
+        json={"content": "Owner only preference", "kind": "preference"},
+        headers=owner_headers,
+    )
+    assert owner_memory.status_code == 201
+    other_memory = client.post(
+        "/api/memory",
+        json={"content": "Other only preference", "kind": "preference"},
+        headers=other_headers,
+    )
+    assert other_memory.status_code == 201
+
+    cleared = client.delete("/api/memory", headers=owner_headers)
+    assert cleared.status_code == 200
+    assert cleared.json()["deleted"] == 1
+    assert client.get("/api/memory", headers=owner_headers).json() == []
+    assert len(client.get("/api/memory", headers=other_headers).json()) == 1
 
 
 def test_memory_search_is_scoped_to_authenticated_user(client):

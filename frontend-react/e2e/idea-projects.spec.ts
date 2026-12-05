@@ -18,8 +18,26 @@ test('idea projects can be created, edited, archived, reopened, and survive relo
   await authenticatedPage.getByLabel('Next steps').fill('Reserve a location');
   await authenticatedPage.getByRole('button', { name: /save project/i }).click();
 
+  const archiveResponse = authenticatedPage.waitForResponse((response) =>
+    response.url().includes('/api/idea-projects/')
+    && response.url().endsWith('/archive')
+    && response.request().method() === 'POST',
+  );
   await authenticatedPage.getByRole('button', { name: /^archive$/i }).click();
+  expect((await archiveResponse).status()).toBe(200);
+  const archivedProjectsResponse = authenticatedPage.waitForResponse((response) =>
+    response.url().includes('/api/idea-projects?include_archived=true')
+    && response.request().method() === 'GET',
+  );
   await authenticatedPage.getByRole('button', { name: /show archived/i }).click();
+  const archivedProjects = await archivedProjectsResponse;
+  expect(archivedProjects.status()).toBe(200);
+  expect(
+    (await archivedProjects.json()).some(
+      (project: { title: string; archived: boolean }) =>
+        project.title === 'Neighborhood garden' && project.archived,
+    ),
+  ).toBe(true);
   await expect(projectRow).toContainText('Archived');
   await authenticatedPage.getByRole('button', { name: /^reopen$/i }).click();
   await expect(projectRow).not.toContainText('Archived');

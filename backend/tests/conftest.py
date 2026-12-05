@@ -4,7 +4,6 @@ from __future__ import annotations
 import importlib
 import json
 import os
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -39,6 +38,7 @@ os.environ["JALORA_TRAVEL_PROVIDER"] = "auto"
 for _key in (
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "GROQ_API_KEY",
     "DEEPSEEK_API_KEY", "MISTRAL_API_KEY", "OPENROUTER_API_KEY", "TAVILY_API_KEY",
+    "CEREBRAS_API_KEY", "NVIDIA_API_KEY",
     "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER",
     "TWILIO_WHATSAPP_FROM",
     "TELNYX_API_KEY", "TELNYX_PUBLIC_KEY", "TELNYX_ACCOUNT_SID",
@@ -82,36 +82,6 @@ if registry.get("ping_external") is None:
 def client():
     with TestClient(app) as test_client:
         yield test_client
-
-
-@pytest.fixture
-def external_directory_link():
-    links: list[Path] = []
-
-    def create(link: Path, target: Path) -> Path:
-        if os.name == "nt":
-            result = subprocess.run(
-                ["cmd.exe", "/c", "mklink", "/J", str(link), str(target)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if result.returncode:
-                raise RuntimeError(
-                    f"Could not create a directory junction: {result.stderr or result.stdout}"
-                )
-        else:
-            link.symlink_to(target, target_is_directory=True)
-        links.append(link)
-        return link
-
-    yield create
-
-    for link in reversed(links):
-        if os.name == "nt":
-            link.rmdir()
-        else:
-            link.unlink()
 
 
 @pytest.fixture(autouse=True)
@@ -250,6 +220,9 @@ class FakeRouter:
 
     def is_configured(self, name: str) -> bool:
         return True
+
+    def is_usable(self, name: str, disabled=None, **kwargs) -> bool:
+        return name not in set(disabled or ())
 
 
 @pytest.fixture

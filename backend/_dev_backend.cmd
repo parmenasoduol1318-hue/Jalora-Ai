@@ -17,5 +17,7 @@ set "JALORA_MEMORY_VECTORSTORE=sql"
 set "JALORA_BROWSER_DRIVER=auto"
 set "JALORA_TRACING_ENABLED=false"
 set "PYTHONPATH=%CD%"
+if not defined JALORA_HOST set "JALORA_HOST=127.0.0.1"
+if not defined JALORA_PORT set "JALORA_PORT=8011"
 
-python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8011
+python -m uvicorn app.main:app --reload --host "%JALORA_HOST%" --port "%JALORA_PORT%"

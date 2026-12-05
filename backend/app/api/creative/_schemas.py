@@ -1,9 +1,9 @@
 """Pydantic request models for the Creative Studio API."""
 from __future__ import annotations
 
-from typing import Any, Optional, Union
+from typing import Any, Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 
 
 class ProjectCreateRequest(BaseModel):
@@ -174,9 +174,13 @@ class VersionCreateRequest(BaseModel):
 
 
 class ShareCreateRequest(BaseModel):
-    shared_with_email: Optional[str] = None
-    role: Optional[str] = "viewer"
-    expires_in_days: Optional[int] = None
+    shared_with_email: EmailStr
+    role: Literal["viewer", "editor"] = "viewer"
+    expires_in_days: Optional[int] = Field(default=None, ge=1, le=365)
+
+
+class ShareAcceptRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=64)
 
 
 class TemplateCreateRequest(BaseModel):

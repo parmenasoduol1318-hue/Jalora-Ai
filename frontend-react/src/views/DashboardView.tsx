@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { ProviderLogo } from "../components/ProviderLogos";
+import { ScrollytellingSection } from "../components/ScrollytellingSection";
 import type {
   HealthResponse, OllamaMemorySnapshot, Task, ActivityEntry,
   ProviderStatus, OllamaRouteEvent, CalendarEventT, ProviderCard,
@@ -78,6 +79,12 @@ export function DashboardView({ t, ramRoute }: Props) {
   return (
     <div className="dashboard">
       <div className="dashboard-scroll">
+        <ScrollytellingSection
+          eyebrow="Jalora intelligence"
+          title="Plan, act and verify"
+          description="Jalora connects authorized data, tools and approvals so complex work can become a clear, auditable outcome."
+          accentLabel="Authorized execution"
+        />
         <div className="dashboard-grid">
           <div className="left-column">
             {/* System health card */}
@@ -155,8 +162,7 @@ export function DashboardView({ t, ramRoute }: Props) {
               <div className="dc-content">
                 {providerCards
                   .filter((c) => [
-                    "gmail", "calendar", "drive", "google_docs", "google_sheets",
-                    "google_slides", "telnyx", "twilio", "search", "ollama",
+                    "gmail", "calendar", "drive", "telnyx", "twilio", "search", "ollama",
                   ].includes(c.name))
                   .map((c) => {
                     const status = c.connected ? "connected" : "not configured";

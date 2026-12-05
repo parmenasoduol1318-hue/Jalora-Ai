@@ -14,7 +14,8 @@ from app.tools.base import PermissionLevel, registry
 async def search_memory(query: str) -> ToolResult:
     """Semantically search the user's long-term memory for previously stored facts, preferences and context relevant to the query."""
     settings = get_settings()
-    user_id = get_tool_context().user_id
+    context = get_tool_context()
+    user_id = context.user_id
     with SessionLocal() as db:
         user = _get_user_prefs(db, user_id)
         if not memory_service.is_enabled(user, settings.memory_enabled):
@@ -22,12 +23,27 @@ async def search_memory(query: str) -> ToolResult:
                 "Memory is currently disabled for this user.",
                 {"enabled": False, "results": []},
             )
+        from app.models.conversation import Conversation
+
+        conversation = (
+            db.get(Conversation, context.conversation_id)
+            if context.conversation_id else None
+        )
+        project_topic = (
+            conversation.project.strip()
+            if conversation is not None
+            and conversation.user_id == user_id
+            and conversation.project
+            else ""
+        )
         scored = await memory_service.search_memories(
             db,
             user_id=user_id,
-            query=query,
+            query=f"{project_topic}\n{query}" if project_topic else query,
             k=5,
             retention_days=user.get("memory_retention_days"),
+            topic=project_topic or None,
+            exclude_scoped=not bool(project_topic),
         )
     return ToolResult.ok(
         f"Found {len(scored)} relevant memories.",
@@ -42,9 +58,10 @@ async def search_memory(query: str) -> ToolResult:
 
 
 async def store_memory(content: str, kind: str = "auto") -> ToolResult:
-    """Store a durable long-term memory about the user (preferences, contacts, recurring tasks, approved facts). Only store what the user explicitly asked to remember or clearly confirmed. kind is classified automatically (fact/preference/contact/person/project) unless given explicitly."""
+    """Store durable user context. Store only explicitly requested/confirmed facts or clearly stated project decisions, requirements, and progress. Use kind="project" for project updates; credentials and sensitive data are refused."""
     settings = get_settings()
-    user_id = get_tool_context().user_id
+    context = get_tool_context()
+    user_id = context.user_id
     with SessionLocal() as db:
         user = _get_user_prefs(db, user_id)
         if not memory_service.is_enabled(user, settings.memory_enabled):
@@ -53,8 +70,25 @@ async def store_memory(content: str, kind: str = "auto") -> ToolResult:
                 "User has memory turned off",
                 message="Memory is disabled; nothing was stored.",
             )
+        meta = (
+            {"source_conversation_id": context.conversation_id}
+            if context.conversation_id else {}
+        )
+        if kind == "project" and context.conversation_id:
+            from app.models.conversation import Conversation
+
+            conversation = db.get(Conversation, context.conversation_id)
+            if conversation is not None and conversation.user_id == user_id:
+                project_topic = (conversation.project or "").strip()
+                if project_topic:
+                    meta["topic"] = project_topic
         memory, block_reason = await memory_service.add_memory_async(
-            db, user_id=user_id, content=content, kind=kind, source="agent"
+            db,
+            user_id=user_id,
+            content=content,
+            kind=kind,
+            source="agent",
+            meta=meta or None,
         )
         if memory is None:
             return ToolResult.fail("SENSITIVE_CONTENT", block_reason or "blocked",

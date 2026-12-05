@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Jalora Companion</string>
+    <string name="accessibility_service_description">Allows Jalora to inspect visible screen text and perform screen actions authorized by the paired-device scope while the phone is unlocked.</string>
+</resources>

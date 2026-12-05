@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.api.creative._helpers import (
+    editable_project,
     owned_asset,
     owned_project,
     persist_bytes,
@@ -205,7 +206,7 @@ def transcribe_asset(req: TranscribeRequest, db: Session = Depends(get_db),
         raise BadRequestError(f"Transcription failed: {exc}", "STT_FAILED")
     saved = []
     if req.save_to_project and req.project_id:
-        project = owned_project(db, user, req.project_id)
+        project = editable_project(db, user, req.project_id)
         for seg in result["segments"]:
             row = TranscriptSegment(
                 id=uuid.uuid4().hex, project_id=project.id, asset_id=asset.id,
@@ -254,13 +255,17 @@ async def ai_edit(req: AiEditRequest, db: Session = Depends(get_db),
                   user: User = Depends(get_current_user),
                   settings: Settings = Depends(get_settings)):
     if req.project_id:
-        owned_project(db, user, req.project_id)
+        editable_project(db, user, req.project_id)
     disabled = None
     if hasattr(user, "prefs") and user.prefs:
-        from app.services.provider_state import disabled_for_preferences
-        disabled = disabled_for_preferences(user.prefs)
+        from app.services.provider_state import normalize_disabled
+        disabled = normalize_disabled(user.prefs.get("disabled_providers"))
     plan = await ai_editor.plan_edits(req.instruction, disabled=disabled,
-                                      provider_override=req.provider, model_override=req.model)
+                                      provider_override=req.provider,
+                                      model_override=req.model,
+                                      require_private=bool(
+                                          (user.prefs or {}).get("local_model_only", False)
+                                      ))
     response: dict = {"success": True, "plan": plan}
     if req.execute:
         if not req.asset_id:

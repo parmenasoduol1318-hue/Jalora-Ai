@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api, createIdeaProject, listIdeaProjects, setIdeaProjectArchived, updateIdeaProject,
 } from "../lib/api";
@@ -38,15 +38,20 @@ export function IdeaProjectsView({
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const projectLoadVersion = useRef(0);
 
   const loadProjects = useCallback(async () => {
+    const version = ++projectLoadVersion.current;
     setLoading(true);
     try {
-      setProjects(await listIdeaProjects(includeArchived));
+      const loaded = await listIdeaProjects(includeArchived);
+      if (version === projectLoadVersion.current) setProjects(loaded);
     } catch (error) {
-      onToast((error as Error).message || "Couldn't load idea projects.", true);
+      if (version === projectLoadVersion.current) {
+        onToast((error as Error).message || "Couldn't load idea projects.", true);
+      }
     } finally {
-      setLoading(false);
+      if (version === projectLoadVersion.current) setLoading(false);
     }
   }, [includeArchived, onToast]);
 

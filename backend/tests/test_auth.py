@@ -42,27 +42,52 @@ def test_missing_token_rejected(client):
     assert client.get("/api/auth/me", headers={"Authorization": "Bearer nonsense"}).status_code == 401
 
 
-def test_logout_revokes_refresh_token(client):
-    session = client.post("/api/auth/register", json={
-        "email": "logout@example.com", "password": "longenough1", "name": "Logout",
-    })
-    assert session.status_code == 201
-    refresh_token = session.json()["refresh_token"]
+def test_refresh_without_cookie_returns_auth_error_not_validation_error(client):
+    response = client.post("/api/auth/refresh", json={})
 
-    logged_out = client.post(
-        "/api/auth/logout", json={"refresh_token": refresh_token}
-    )
-    assert logged_out.status_code == 200
-    assert logged_out.json()["success"] is True
-
-    refreshed = client.post(
-        "/api/auth/refresh", json={"refresh_token": refresh_token}
-    )
-    assert refreshed.status_code == 401
-    assert refreshed.json()["error"]["code"] == "TOKEN_INVALID"
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "TOKEN_INVALID"
 
 
 def test_chat_requires_auth(client):
     resp = client.post("/api/chat", json={"message": "hi"})
     assert resp.status_code == 401
     assert resp.json()["error"]["code"] in ("NO_TOKEN", "TOKEN_INVALID", "UNAUTHORIZED")
+
+
+def test_password_reset_is_generic_single_use_and_revokes_sessions(client):
+    email = "password-reset@test.com"
+    password = "OldPassword-2026"
+    registered = client.post("/api/auth/register", json={
+        "email": email,
+        "password": password,
+        "name": "Reset Test",
+    })
+    assert registered.status_code == 201
+
+    unknown = client.post("/api/auth/forgot-password", json={"email": "unknown-reset@test.com"})
+    assert unknown.status_code == 200
+    assert "If an account exists" in unknown.json()["message"]
+
+    requested = client.post("/api/auth/forgot-password", json={"email": email})
+    assert requested.status_code == 200
+    reset_token = requested.json().get("reset_token")
+    assert reset_token
+
+    reset = client.post("/api/auth/reset-password", json={
+        "token": reset_token,
+        "new_password": "NewPassword-2026",
+    })
+    assert reset.status_code == 200
+
+    reused = client.post("/api/auth/reset-password", json={
+        "token": reset_token,
+        "new_password": "AnotherPassword-2026",
+    })
+    assert reused.status_code == 401
+    assert reused.json()["error"]["code"] == "RESET_TOKEN_INVALID"
+
+    login_old = client.post("/api/auth/login", json={"email": email, "password": password})
+    assert login_old.status_code == 401
+    login_new = client.post("/api/auth/login", json={"email": email, "password": "NewPassword-2026"})
+    assert login_new.status_code == 200

@@ -92,7 +92,8 @@ _SYSTEM = (
 
 async def plan_edits(instruction: str, *, context: dict | None = None,
                      disabled=None, provider_override: str | None = None,
-                     model_override: str | None = None) -> dict:
+                     model_override: str | None = None,
+                     require_private: bool = False) -> dict:
     """Plan edits via the shared model router; fall back to heuristics on error."""
     try:
         from langchain_core.messages import HumanMessage, SystemMessage
@@ -101,8 +102,14 @@ async def plan_edits(instruction: str, *, context: dict | None = None,
 
         router = get_model_router()
         route = router.route(message=instruction, complexity="complex",
-                             provider_override=provider_override,
-                             model_override=model_override, disabled=disabled)
+                             provider_override=(
+                                 None if require_private else provider_override
+                             ),
+                             model_override=(
+                                 None if require_private else model_override
+                             ),
+                             disabled=disabled,
+                             require_private=require_private)
         model = router.get_model(route)
         user = instruction
         if context:

@@ -9,6 +9,7 @@ Studio backend (see plans/jalora-creative-studio-implementation-plan.md).
 import { useState, useEffect, useRef, useCallback } from "react";
 import type { Dispatch, FormEvent, MutableRefObject, SetStateAction } from "react";
 import { api, mediaUrl } from "../lib/api";
+import * as THREE from "three";
 // --------------------------------------------------------------------------- types
 
 type MediaType = "image" | "video" | "audio";
@@ -129,9 +130,10 @@ interface TranscriptSegment {
 
 interface Share {
   id: string;
-  role: string;
-  token: string;
+  role: "viewer" | "editor";
   shared_with_email?: string | null;
+  shared_with_user_id?: string | null;
+  token?: string | null;
   expires_at?: string | null;
   created_at?: string | null;
 }
@@ -1783,8 +1785,9 @@ function ShareModal({ project, onClose, toast }: {
 }) {
   const [shares, setShares] = useState<Share[]>([]);
   const [email, setEmail] = useState("");
-  const [role, setRole] = useState("viewer");
+  const [role, setRole] = useState<"viewer" | "editor">("viewer");
   const [days, setDays] = useState("");
+  const [inviteToken, setInviteToken] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -1804,7 +1807,11 @@ function ShareModal({ project, onClose, toast }: {
         method: "POST", body: { shared_with_email: email || undefined, role,
           expires_in_days: days ? parseInt(days, 10) : undefined },
       });
-      if (res.success && res.share) { setShares([res.share, ...shares]); toast("Share created"); setEmail(""); }
+      if (res.success && res.share) {
+        setShares([res.share, ...shares]);
+        toast("Pending invite saved; access is not active yet");
+        setEmail("");
+      }
     } catch (err: unknown) {
       toast((err as Error).message || "Create share failed", true);
     }
@@ -1818,42 +1825,82 @@ function ShareModal({ project, onClose, toast }: {
       toast((err as Error).message || "Revoke failed", true);
     }
   };
+  const acceptInvitation = async () => {
+    if (!inviteToken.trim()) {
+      toast("Enter an invite token", true);
+      return;
+    }
+    try {
+      await api<{ success: boolean }>(
+        "/api/creative/shares/accept",
+        { method: "POST", body: { token: inviteToken.trim() } },
+      );
+      toast("Project share accepted");
+      setInviteToken("");
+      load();
+    } catch (err: unknown) {
+      toast((err as Error).message || "Accept invite failed", true);
+    }
+  };
 
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.8)", zIndex: 1000,
       display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
       <div style={{ background: "var(--bg-2)", border: "1px solid var(--border)", borderRadius: 16,
         maxWidth: 420, width: "100%", padding: 20 }}>
-        <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 14 }}>Share Project</h2>
+        <h2 style={{ fontSize: 18, fontWeight: 700, marginBottom: 8 }}>Share Project</h2>
+        <p style={{ fontSize: 12, color: "var(--text-dim)", marginBottom: 14 }}>
+          Email delivery is not available yet. Share the generated invite token with the
+          intended Jalora account; access becomes active only after that account accepts it.
+        </p>
         <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
           <input type="email" placeholder="email@example.com" value={email}
             onChange={(e) => setEmail(e.target.value)} style={{ flex: 1 }} />
-          <select value={role} onChange={(e) => setRole(e.target.value)}>
+          <select value={role} onChange={(event) => {
+            if (event.target.value === "viewer" || event.target.value === "editor") {
+              setRole(event.target.value);
+            }
+          }}>
             <option value="viewer">Viewer</option><option value="editor">Editor</option>
-            <option value="owner">Owner</option>
           </select>
         </div>
         <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
-          <input type="number" min={1} placeholder="expires in days" value={days}
+          <input type="number" min={1} max={365} placeholder="expires in days" value={days}
             onChange={(e) => setDays(e.target.value)} style={{ width: 140 }} />
-          <button className="btn primary small" onClick={create} style={{ flex: 1 }}>Create Link</button>
+          <button className="btn primary small" disabled={!email.trim()} onClick={create}
+            style={{ flex: 1 }}>
+            Save Pending Invite
+          </button>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 180, overflowY: "auto" }}>
           {shares.map((s) => (
             <div key={s.id} style={{ fontSize: 12, padding: 8, borderRadius: 6, background: "var(--bg-3)",
               display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontFamily: "monospace", fontSize: 11, color: "var(--cyan)" }}>
-                  {s.token?.slice(0, 6)}…{s.token?.slice(-4)}
-                </div>
                 <div style={{ color: "var(--text-dim)" }}>
-                  {s.role} {s.shared_with_email ? "· " + s.shared_with_email : "· link"}
+                  {s.shared_with_user_id ? "Active" : "Pending"} · {s.role} {s.shared_with_email ? "· " + s.shared_with_email : ""}
                 </div>
+                {s.token && !s.shared_with_user_id && (
+                  <div style={{ marginTop: 4, fontFamily: "monospace", wordBreak: "break-all" }}>
+                    Invite token: {s.token}
+                  </div>
+                )}
               </div>
               <button className="btn small danger" onClick={() => revoke(s.id)}>✕</button>
             </div>
           ))}
           {shares.length === 0 && <p style={{ fontSize: 12, color: "var(--text-dim)" }}>No active shares.</p>}
+        </div>
+        <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
+          <input
+            placeholder="Invite token"
+            value={inviteToken}
+            onChange={(event) => setInviteToken(event.target.value)}
+            style={{ flex: 1 }}
+          />
+          <button className="btn primary small" onClick={acceptInvitation}>
+            Accept
+          </button>
         </div>
         <div style={{ marginTop: 14, textAlign: "right" }}>
           <button className="btn" onClick={onClose}>Close</button>
@@ -2037,10 +2084,723 @@ function TemplatesView({ toast }: { toast: ToastFn }) {
 
 // ---- App (top-level wiring) --------------------------------------------------
 
+function ThreeDDataChart({
+  kind,
+  title,
+  labels,
+  values,
+  zAxisLabel,
+}: {
+  kind: "3d_line" | "3d_scatter" | "3d_surface";
+  title: string;
+  labels: string;
+  values: string;
+  zAxisLabel: string;
+}) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [status, setStatus] = useState("Preparing 3D chart...");
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    let frame = 0;
+    let cleanup: (() => void) | undefined;
+
+    void (async () => {
+      try {
+        const { OrbitControls } = await import("three/examples/jsm/controls/OrbitControls.js");
+        const parsedLabels = labels.split(",").map((value) => value.trim()).filter(Boolean);
+        const parsedSeries = values.split("\n").map((line) => {
+          const separator = line.indexOf(":");
+          const name = separator >= 0 ? line.slice(0, separator).trim() : "Series";
+          const raw = separator >= 0 ? line.slice(separator + 1) : line;
+          const numbers = raw.split(",").map((value) => Number(value.trim())).filter((value) => Number.isFinite(value));
+          return { name, numbers };
+        }).filter((series) => series.numbers.length);
+        if (!parsedLabels.length || !parsedSeries.length) {
+          setStatus("Enter X labels and at least one Y value series.");
+          return;
+        }
+
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color("#07111f");
+        const camera = new THREE.PerspectiveCamera(42, host.clientWidth / Math.max(host.clientHeight, 1), 0.1, 1000);
+        camera.position.set(7, 5.5, 8);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        renderer.setSize(host.clientWidth, host.clientHeight);
+        host.appendChild(renderer.domElement);
+
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.08;
+        controls.enablePan = true;
+
+        scene.add(new THREE.GridHelper(10, 10, "#20c997", "#25384f"));
+        scene.add(new THREE.AmbientLight(0xffffff, 1.5));
+        const light = new THREE.DirectionalLight(0xffffff, 2);
+        light.position.set(5, 8, 6);
+        scene.add(light);
+
+        const allValues = parsedSeries.flatMap((series) => series.numbers);
+        const minValue = Math.min(...allValues, 0);
+        const maxValue = Math.max(...allValues, 1);
+        const ySpan = maxValue - minValue || 1;
+        const xCount = Math.max(...parsedLabels.map((_, index) => index + 1), 1);
+        const zCount = Math.max(parsedSeries.length - 1, 1);
+        const palette = [0x20c997, 0x087cff, 0xf59f00, 0x845ef7, 0xfa5252, 0x15aabf];
+        const pointObjects: THREE.Mesh[] = [];
+
+        const point = (xIndex: number, yValue: number, zIndex: number) => {
+          const x = xCount <= 1 ? 0 : (xIndex / (xCount - 1) - 0.5) * 8;
+          const y = ((yValue - minValue) / ySpan - 0.5) * 5;
+          const z = parsedSeries.length <= 1 ? 0 : (zIndex / zCount - 0.5) * 5;
+          return new THREE.Vector3(x, y, z);
+        };
+
+        parsedSeries.forEach((series, zIndex) => {
+          const positions: THREE.Vector3[] = [];
+          series.numbers.forEach((value, xIndex) => {
+            if (xIndex >= parsedLabels.length) return;
+            positions.push(point(xIndex, value, zIndex));
+          });
+
+          if (kind === "3d_surface" && positions.length > 1) {
+            series.numbers.forEach((value, xIndex) => {
+              if (xIndex >= parsedLabels.length) return;
+              const position = point(xIndex, value, zIndex);
+              const sphere = new THREE.Mesh(
+                new THREE.SphereGeometry(0.07, 12, 12),
+                new THREE.MeshStandardMaterial({ color: palette[zIndex % palette.length], roughness: 0.45 }),
+              );
+              sphere.position.copy(position);
+              sphere.userData = { label: `${parsedLabels[xIndex]} · ${series.name}: ${value}` };
+              scene.add(sphere);
+              pointObjects.push(sphere);
+            });
+            if (zIndex < parsedSeries.length - 1) {
+              const next = parsedSeries[zIndex + 1];
+              const vertices: number[] = [];
+              const indices: number[] = [];
+              const rowCount = Math.min(series.numbers.length, next.numbers.length, parsedLabels.length);
+              for (let xIndex = 0; xIndex < rowCount; xIndex++) {
+                vertices.push(...point(xIndex, series.numbers[xIndex], zIndex).toArray());
+                vertices.push(...point(xIndex, next.numbers[xIndex], zIndex + 1).toArray());
+              }
+              for (let xIndex = 0; xIndex < rowCount - 1; xIndex++) {
+                const base = xIndex * 2;
+                indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
+              }
+              const geometry = new THREE.BufferGeometry();
+              geometry.setAttribute("position", new THREE.Float32BufferAttribute(vertices, 3));
+              geometry.setIndex(indices);
+              geometry.computeVertexNormals();
+              const surface = new THREE.Mesh(
+                geometry,
+                new THREE.MeshStandardMaterial({ color: palette[zIndex % palette.length], transparent: true, opacity: 0.42, side: THREE.DoubleSide, wireframe: false }),
+              );
+              scene.add(surface);
+            }
+          } else {
+            positions.forEach((position, xIndex) => {
+              const sphere = new THREE.Mesh(
+                new THREE.SphereGeometry(kind === "3d_line" ? 0.09 : 0.13, 16, 16),
+                new THREE.MeshStandardMaterial({ color: palette[zIndex % palette.length], roughness: 0.45 }),
+              );
+              sphere.position.copy(position);
+              sphere.userData = { label: `${parsedLabels[xIndex]} · ${series.name}: ${series.numbers[xIndex]}` };
+              scene.add(sphere);
+              pointObjects.push(sphere);
+            });
+          }
+
+          if (kind === "3d_line" && positions.length > 1) {
+            const geometry = new THREE.BufferGeometry().setFromPoints(positions);
+            const line = new THREE.Line(
+              geometry,
+              new THREE.LineBasicMaterial({ color: palette[zIndex % palette.length], linewidth: 2 }),
+            );
+            scene.add(line);
+          }
+        });
+
+        const raycaster = new THREE.Raycaster();
+        const pointer = new THREE.Vector2();
+        const inspect = (event: PointerEvent) => {
+          const rect = renderer.domElement.getBoundingClientRect();
+          pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+          pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+          raycaster.setFromCamera(pointer, camera);
+          const hit = raycaster.intersectObjects(pointObjects, false)[0];
+          setStatus(hit ? String(hit.object.userData.label) : `X: period · Y: value · Z: ${zAxisLabel} (${parsedSeries.map((series) => series.name).join(", ")})`);
+        };
+        renderer.domElement.addEventListener("pointermove", inspect);
+
+        const animate = () => {
+          frame = requestAnimationFrame(animate);
+          controls.update();
+          renderer.render(scene, camera);
+        };
+        animate();
+
+        const resize = () => {
+          camera.aspect = host.clientWidth / Math.max(host.clientHeight, 1);
+          camera.updateProjectionMatrix();
+          renderer.setSize(host.clientWidth, host.clientHeight);
+        };
+        window.addEventListener("resize", resize);
+        setStatus(`X: period · Y: actual value · Z: ${zAxisLabel} (${parsedSeries.map((series) => series.name).join(", ")})`);
+        cleanup = () => {
+          cancelAnimationFrame(frame);
+          window.removeEventListener("resize", resize);
+          renderer.domElement.removeEventListener("pointermove", inspect);
+          controls.dispose();
+          renderer.dispose();
+          renderer.domElement.remove();
+        };
+      } catch {
+        setStatus("The 3D chart could not initialize in this browser.");
+      }
+    })();
+
+    return () => cleanup?.();
+  }, [kind, title, labels, values, zAxisLabel]);
+
+  return (
+    <div style={{ display: "grid", gap: 8 }}>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <button type="button" className="btn" onClick={() => hostRef.current?.requestFullscreen?.()}>Full-screen chart</button>
+      </div>
+      <div
+        ref={hostRef}
+        aria-label={`${title} true 3D chart. Use pointer or touch to rotate, pan and zoom.`}
+        style={{ height: 420, border: "1px solid var(--border)", borderRadius: 12, overflow: "hidden", background: "#07111f" }}
+      />
+      <small role="status" style={{ color: "var(--text-dim)" }}>{status}</small>
+    </div>
+  );
+}
+
+function DataVisualizationView({
+  toast,
+  initialChartType = "bar",
+}: {
+  toast: (msg: string, err?: boolean) => void;
+  initialChartType?: "table" | "bar" | "line" | "pie" | "scatter" | "area" | "3d_line" | "3d_scatter" | "3d_surface";
+}) {
+  const [chartType, setChartType] = useState(initialChartType);
+  const [title, setTitle] = useState("Comparison");
+  const [labels, setLabels] = useState("Q1,Q2,Q3,Q4");
+  const [values, setValues] = useState("Income:120,150,140,180\nExpenses:80,95,110,100");
+  const [resultAsset, setResultAsset] = useState<MediaAsset | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const [uploadInfo, setUploadInfo] = useState("");
+  const [zAxisLabel, setZAxisLabel] = useState("Series");
+  const [analysisSummaries, setAnalysisSummaries] = useState<Array<Record<string, unknown>>>([]);
+  const [search, setSearch] = useState("");
+  const [sortColumn, setSortColumn] = useState("label");
+  const [sortAscending, setSortAscending] = useState(true);
+
+  const uploadCsv = async (file: File) => {
+    setUploadBusy(true);
+    setUploadInfo("");
+    try {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      const result = await api<{
+        success: boolean;
+        asset: MediaAsset;
+        labels: string[];
+        columns: Array<{ name: string; type: string; missing: number }>;
+        row_count: number;
+        column_count: number;
+        preview: string[][];
+      }>("/api/creative/visualize/csv", { method: "POST", formData: form });
+      setResultAsset(result.asset);
+      try {
+        const analysis = await api<{ success: boolean; summaries: Array<Record<string, unknown>> }>(
+          "/api/creative/visualize/analyze",
+          { method: "POST", body: { asset_id: result.asset.id } },
+        );
+        setAnalysisSummaries(analysis.summaries || []);
+      } catch {
+        setAnalysisSummaries([]);
+      }
+      setChartType("table");
+      setLabels(result.labels.join(","));
+      const numericColumns = result.columns
+        .map((column, index) => ({ column, index }))
+        .filter(({ column }) => column.type === "number");
+      if (numericColumns.length) {
+        setValues(numericColumns.map(({ column, index }) =>
+          `${column.name}:${result.preview.map((row) => row[index] || "").join(",")}`
+        ).join("\n"));
+      }
+      const missing = result.columns.reduce((total, column) => total + column.missing, 0);
+      setUploadInfo(`Imported ${result.row_count} rows and ${result.column_count} columns. Missing values: ${missing}.`);
+      toast("CSV imported and analyzed");
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      setUploadBusy(false);
+    }
+  };
+
+  const createVisualization = async () => {
+    const parsedLabels = labels.split(",").map((value) => value.trim()).filter(Boolean);
+    const series = values.split("\n").map((line) => {
+      const separator = line.indexOf(":");
+      const name = separator >= 0 ? line.slice(0, separator).trim() : "Series";
+      const raw = separator >= 0 ? line.slice(separator + 1) : line;
+      const parsedValues = raw.split(",").map((value) => Number(value.trim())).filter((value) => Number.isFinite(value));
+      return { name, values: parsedValues };
+    }).filter((series) => series.name && series.values.length);
+    if (!series.length) {
+      toast("Enter at least one named data series.", true);
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await api<{ success: boolean; asset: MediaAsset }>(
+        "/api/creative/visualize",
+        {
+          method: "POST",
+          body: { chart_type: chartType, title: title.trim(), labels: parsedLabels, series },
+        },
+      );
+      setResultAsset(result.asset);
+      toast("Visualization created from the supplied data");
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div style={{ maxWidth: 820, width: "100%", margin: "0 auto", display: "grid", gap: 14 }}>
+      <h1 style={{ fontSize: 22, margin: 0 }}>{chartType.startsWith("3d_") ? "3D Data Visualization" : "Data Visualization"}</h1>
+      <p style={{ color: "var(--text-dim)", fontSize: 13 }}>
+        Tables and charts are generated only from values supplied in this form. Missing values are not invented.
+      </p>
+      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", border: "1px dashed var(--border)", borderRadius: 12, padding: 12 }}>
+        <label style={{ display: "grid", gap: 5 }}>
+          <span>Upload CSV for analysis</span>
+          <input
+            type="file"
+            accept=".csv,text/csv"
+            disabled={uploadBusy}
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) void uploadCsv(file);
+              event.currentTarget.value = "";
+            }}
+          />
+        </label>
+        {uploadBusy && <small style={{ color: "var(--text-dim)" }}>Analyzing CSV...</small>}
+        {uploadInfo && <small role="status" style={{ color: "var(--accent)" }}>{uploadInfo}</small>}
+      </div>
+      {analysisSummaries.length > 0 && (
+        <div aria-label="CSV analysis summary" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8 }}>
+          {analysisSummaries.map((summary) => (
+            <div key={String(summary.name)} style={{ border: "1px solid var(--border)", borderRadius: 10, padding: 10 }}>
+              <strong>{String(summary.name)}</strong>
+              <div style={{ color: "var(--text-dim)", fontSize: 12, marginTop: 4 }}>
+                {String(summary.type)} · {String(summary.count)} values · {String(summary.missing)} missing
+              </div>
+              {summary.type === "number" && (
+                <div style={{ fontSize: 12, marginTop: 5 }}>
+                  Min {Number(summary.minimum).toLocaleString()} · Max {Number(summary.maximum).toLocaleString()} · Mean {Number(summary.mean).toFixed(2)}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(220px,1fr))", gap: 10 }}>
+        <label>
+          <span>Visualization type</span>
+          <select value={chartType} onChange={(event) => setChartType(event.target.value as typeof chartType)}>
+            <option value="table">Table / CSV</option>
+            <option value="bar">Bar chart</option>
+            <option value="line">Line chart</option>
+            <option value="pie">Pie chart</option>
+            <option value="scatter">Scatter chart</option>
+            <option value="area">Area chart</option>
+            <option value="3d_line">3D line graph</option>
+            <option value="3d_scatter">3D scatter plot</option>
+            <option value="3d_surface">3D surface plot</option>
+          </select>
+        </label>
+        <label>
+          <span>Title</span>
+          <input value={title} onChange={(event) => setTitle(event.target.value)} />
+        </label>
+        {chartType.startsWith("3d_") && (
+          <label>
+            <span>Z-axis label</span>
+            <input value={zAxisLabel} onChange={(event) => setZAxisLabel(event.target.value)} />
+          </label>
+        )}
+      </div>
+      <label>
+        <span>Labels (comma separated)</span>
+        <input value={labels} onChange={(event) => setLabels(event.target.value)} />
+      </label>
+      <label>
+        <span>Series (Name:value,value)</span>
+        <textarea value={values} onChange={(event) => setValues(event.target.value)} rows={5} />
+      </label>
+      <button type="button" className="btn primary" disabled={busy} onClick={() => void createVisualization()}>
+        {busy ? "Creating..." : "Create visualization"}
+      </button>
+      {chartType.startsWith("3d_") && (
+        <div style={{ display: "grid", gap: 8 }}>
+          <small style={{ color: "var(--text-dim)" }}>
+            3D mode uses period on X, actual values on Y, and series names as categorical Z positions. No Z values are invented.
+          </small>
+          <ThreeDDataChart
+            kind={chartType as "3d_line" | "3d_scatter" | "3d_surface"}
+            title={title}
+            labels={labels}
+            values={values}
+            zAxisLabel={zAxisLabel}
+          />
+        </div>
+      )}
+      {resultAsset && (
+        <div style={{ border: "1px solid var(--border)", borderRadius: 12, padding: 12 }}>
+          {chartType.startsWith("3d_") ? (
+            <a className="btn" href={mediaUrl(resultAsset.url)} download={resultAsset.filename}>Download 3D chart data (JSON)</a>
+          ) : chartType === "table" ? (
+            <div style={{ display: "grid", gap: 10 }}>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <input
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  placeholder="Search table"
+                  aria-label="Search table"
+                  style={{ maxWidth: 260 }}
+                />
+                <a className="btn" href={mediaUrl(resultAsset.url)} download={resultAsset.filename}>Download CSV</a>
+              </div>
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse" }}>
+                  <thead>
+                    <tr>
+                      {["label", ...values.split("\n").map((line) => line.indexOf(":") >= 0 ? line.slice(0, line.indexOf(":")).trim() : "Series")].map((column) => (
+                        <th
+                          key={column}
+                          style={{ textAlign: "left", borderBottom: "1px solid var(--border)", padding: 8, cursor: "pointer" }}
+                          onClick={() => {
+                            setSortColumn((current) => current === column ? current : column);
+                            setSortAscending((current) => sortColumn === column ? !current : true);
+                          }}
+                        >
+                          {column} {sortColumn === column ? (sortAscending ? "▲" : "▼") : ""}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {labels.split(",").map((label, labelIndex) => ({ label: label.trim(), labelIndex }))
+                      .filter(({ label }) => label.toLowerCase().includes(search.trim().toLowerCase()))
+                      .sort((a, b) => {
+                        if (sortColumn === "label") return sortAscending ? a.label.localeCompare(b.label) : b.label.localeCompare(a.label);
+                        const seriesIndex = values.split("\n").findIndex((line) => (line.indexOf(":") >= 0 ? line.slice(0, line.indexOf(":")).trim() : "Series") === sortColumn);
+                        const readValue = (rowIndex: number) => {
+                          const line = values.split("\n")[seriesIndex];
+                          if (!line) return 0;
+                          const separator = line.indexOf(":");
+                          const raw = separator >= 0 ? line.slice(separator + 1) : line;
+                          return Number(raw.split(",")[rowIndex]?.trim()) || 0;
+                        };
+                        return sortAscending ? readValue(a.labelIndex) - readValue(b.labelIndex) : readValue(b.labelIndex) - readValue(a.labelIndex);
+                      })
+                      .map(({ label, labelIndex }) => (
+                        <tr key={`${label}-${labelIndex}`}>
+                          <td style={{ borderBottom: "1px solid var(--border)", padding: 8 }}>{label}</td>
+                          {values.split("\n").map((line, seriesIndex) => {
+                            const separator = line.indexOf(":");
+                            const raw = separator >= 0 ? line.slice(separator + 1) : line;
+                            return <td key={seriesIndex} style={{ borderBottom: "1px solid var(--border)", padding: 8 }}>{raw.split(",")[labelIndex]?.trim() || ""}</td>;
+                          })}
+                        </tr>
+                      ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : (
+            <img
+              src={mediaUrl(resultAsset.url)}
+              alt={title}
+              style={{ width: "100%", maxHeight: 540, objectFit: "contain", borderRadius: 8 }}
+            />
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ThreeDViewerView({ toast }: { toast: (msg: string, err?: boolean) => void }) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [assetId, setAssetId] = useState("");
+  const [assetUrl, setAssetUrl] = useState("");
+  const [assetFormat, setAssetFormat] = useState("");
+  const [assets, setAssets] = useState<MediaAsset[]>([]);
+  const [status, setStatus] = useState("No 3D asset loaded.");
+  const [wireframe, setWireframe] = useState(false);
+  const [lightIntensity, setLightIntensity] = useState(2);
+  const [resetVersion, setResetVersion] = useState(0);
+  const [uploadBusy, setUploadBusy] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api<{ success: boolean; assets: MediaAsset[] }>("/api/creative/assets?file_type=model")
+      .then((result) => {
+        if (!cancelled) setAssets(Array.isArray(result.assets) ? result.assets : []);
+      })
+      .catch(() => {
+        if (!cancelled) setAssets([]);
+      });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host || !assetUrl) return;
+    let frame = 0;
+    let cleanup: (() => void) | undefined;
+    (async () => {
+      try {
+        const [{ Scene, PerspectiveCamera, WebGLRenderer, Box3, GridHelper, AmbientLight, DirectionalLight },
+          { GLTFLoader },
+          { OrbitControls },
+          { OBJLoader },
+          { STLLoader }] = await Promise.all([
+          import("three"),
+          import("three/examples/jsm/loaders/GLTFLoader.js"),
+          import("three/examples/jsm/controls/OrbitControls.js"),
+          import("three/examples/jsm/loaders/OBJLoader.js"),
+          import("three/examples/jsm/loaders/STLLoader.js"),
+        ]);
+        const scene = new Scene();
+        scene.background = new THREE.Color("#07111f");
+        const camera = new PerspectiveCamera(45, host.clientWidth / host.clientHeight, 0.1, 1000);
+        camera.position.set(3, 2.5, 5);
+        const renderer = new WebGLRenderer({ antialias: true });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        renderer.setSize(host.clientWidth, host.clientHeight);
+        host.appendChild(renderer.domElement);
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.08;
+        controls.enablePan = true;
+        controls.minDistance = 0.5;
+        controls.maxDistance = 50;
+        scene.add(new GridHelper(10, 20, "#20c997", "#25384f"));
+        scene.add(new AmbientLight(0xffffff, 1.4));
+        const light = new DirectionalLight(0xffffff, lightIntensity);
+        light.position.set(4, 6, 8);
+        scene.add(light);
+
+        const fitModel = (model: THREE.Object3D) => {
+          scene.add(model);
+          model.traverse((child) => {
+            if ((child as THREE.Mesh).isMesh) {
+              const mesh = child as THREE.Mesh;
+              if (mesh.material) {
+                const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+                materials.forEach((material) => {
+                  if ("wireframe" in material) material.wireframe = wireframe;
+                });
+              }
+            }
+          });
+          const box = new Box3().setFromObject(model);
+          const center = box.getCenter(new THREE.Vector3());
+          const size = box.getSize(new THREE.Vector3()).length();
+          model.position.sub(center);
+          camera.position.set(0, Math.max(size * 0.25, 1), Math.max(size * 1.2, 3));
+          camera.lookAt(0, 0, 0);
+          controls.target.set(0, 0, 0);
+          controls.update();
+          setStatus("3D model loaded.");
+        };
+
+        if (assetFormat === "obj") {
+          new OBJLoader().load(assetUrl, fitModel, undefined, () => setStatus("The OBJ model could not be loaded."));
+        } else if (assetFormat === "stl") {
+          new STLLoader().load(assetUrl, (geometry) => {
+            geometry.computeVertexNormals();
+            const material = new THREE.MeshStandardMaterial({ color: 0x7dd3fc, roughness: 0.55, metalness: 0.05, wireframe });
+            fitModel(new THREE.Mesh(geometry, material));
+          }, undefined, () => setStatus("The STL model could not be loaded."));
+        } else {
+          new GLTFLoader().load(assetUrl, (gltf) => fitModel(gltf.scene), undefined, () => setStatus("The GLB/glTF model could not be loaded."));
+        }
+
+        const animate = () => {
+          frame = requestAnimationFrame(animate);
+          controls.update();
+          renderer.render(scene, camera);
+        };
+        animate();
+        const resize = () => {
+          camera.aspect = host.clientWidth / host.clientHeight;
+          camera.updateProjectionMatrix();
+          renderer.setSize(host.clientWidth, host.clientHeight);
+        };
+        window.addEventListener("resize", resize);
+        cleanup = () => {
+          cancelAnimationFrame(frame);
+          window.removeEventListener("resize", resize);
+          controls.dispose();
+          renderer.dispose();
+          renderer.domElement.remove();
+        };
+      } catch {
+        setStatus("The WebGL 3D viewer could not initialize.");
+      }
+    })();
+    return () => cleanup?.();
+  }, [assetUrl, assetFormat, wireframe, lightIntensity, resetVersion]);
+
+  const uploadModel = async (file: File) => {
+    setUploadBusy(true);
+    try {
+      const projectList = await api<{ success: boolean; projects: Array<{ id: string }> }>("/api/creative/projects");
+      let projectId = projectList.projects?.[0]?.id;
+      if (!projectId) {
+        const created = await api<{ success: boolean; project: { id: string } }>(
+          "/api/creative/projects",
+          { method: "POST", body: { title: "3D Viewer uploads", project_type: "3d" } },
+        );
+        projectId = created.project.id;
+      }
+      const form = new FormData();
+      form.append("file", file, file.name);
+      const uploaded = await api<{ success: boolean; asset: MediaAsset }>(
+        `/api/creative/projects/${projectId}/assets`,
+        { method: "POST", formData: form },
+      );
+      setAssetId(uploaded.asset.id);
+      setAssetUrl("");
+      setAssetFormat("");
+      setStatus(`Uploaded ${file.name}. Load it to validate and inspect.`);
+      const assetsResult = await api<{ success: boolean; assets: MediaAsset[] }>("/api/creative/assets?file_type=model");
+      setAssets(Array.isArray(assetsResult.assets) ? assetsResult.assets : []);
+      toast("3D model uploaded");
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      setUploadBusy(false);
+    }
+  };
+
+  const loadAsset = async () => {
+    if (!assetId.trim()) {
+      toast("Enter an uploaded 3D asset ID.", true);
+      return;
+    }
+    try {
+      const result = await api<{ success: boolean; asset: MediaAsset; format: string }>(
+        "/api/creative/3d/validate",
+        { method: "POST", body: { asset_id: assetId.trim() } },
+      );
+      if (result.asset.url) setAssetUrl(mediaUrl(result.asset.url));
+      setAssetFormat(result.format);
+      setStatus(`Validated ${result.format.toUpperCase()} asset. Provider generation is not claimed.`);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), true);
+    }
+  };
+
+  return (
+    <div style={{ maxWidth: 1000, width: "100%", margin: "0 auto", display: "grid", gap: 12 }}>
+      <h1 style={{ fontSize: 22, margin: 0 }}>3D Viewer</h1>
+      <p style={{ color: "var(--text-dim)", fontSize: 13 }}>
+        Open and inspect 3D objects, products, architectural models and scenes. Supported uploads: GLB, glTF, OBJ and STL. This is a model viewer, not a numerical chart.
+      </p>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <input value={assetId} onChange={(event) => setAssetId(event.target.value)} placeholder="Uploaded 3D asset ID" style={{ flex: 1, minWidth: 220 }} />
+        <button type="button" className="btn primary" onClick={() => void loadAsset()}>Load 3D asset</button>
+        <label className="btn" style={{ cursor: uploadBusy ? "wait" : "pointer" }}>
+          {uploadBusy ? "Uploading..." : "Upload 3D file"}
+          <input
+            type="file"
+            accept=".glb,.gltf,.obj,.stl"
+            disabled={uploadBusy}
+            style={{ display: "none" }}
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) void uploadModel(file);
+              event.currentTarget.value = "";
+            }}
+          />
+        </label>
+      </div>
+      {assets.length > 0 && (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          <label style={{ minWidth: 260, flex: 1 }}>
+            <span>Uploaded 3D assets</span>
+            <select
+              value={assetId}
+              onChange={(event) => setAssetId(event.target.value)}
+              aria-label="Select uploaded 3D asset"
+            >
+              <option value="">Select an asset</option>
+              {assets.map((asset) => (
+                <option key={asset.id} value={asset.id}>{asset.filename}</option>
+              ))}
+            </select>
+          </label>
+          <button type="button" className="btn" disabled={!assetId} onClick={() => void loadAsset()}>Load selected asset</button>
+        </div>
+      )}
+      <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+        <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <input type="checkbox" checked={wireframe} onChange={(event) => setWireframe(event.target.checked)} />
+          Wireframe
+        </label>
+        <label style={{ display: "flex", gap: 8, alignItems: "center", minWidth: 220 }}>
+          Lighting
+          <input
+            type="range"
+            min="0"
+            max="5"
+            step="0.25"
+            value={lightIntensity}
+            onChange={(event) => setLightIntensity(Number(event.target.value))}
+            aria-label="3D lighting intensity"
+          />
+        </label>
+        <button type="button" className="btn" disabled={!assetUrl} onClick={() => setResetVersion((value) => value + 1)}>Reset camera</button>
+      </div>
+      <div ref={hostRef} style={{ height: 520, border: "1px solid var(--border)", borderRadius: 12, overflow: "hidden", background: "#07111f" }} />
+      {!assetUrl && (
+        <div style={{ marginTop: -532, height: 520, display: "grid", placeItems: "center", pointerEvents: "none", color: "var(--text-dim)", textAlign: "center", padding: 20 }}>
+          <div>
+            <strong style={{ color: "var(--text)" }}>Choose a model to begin</strong>
+            <div style={{ marginTop: 6 }}>Select an uploaded asset above or enter an asset ID, then load it.</div>
+          </div>
+        </div>
+      )}
+      <small style={{ color: "var(--text-dim)" }}>{status}</small>
+    </div>
+  );
+}
+
 const TABS = [
   { id: "projects", label: "Projects" },
   { id: "imageGen", label: "AI Image Generator" },
   { id: "videoGen", label: "AI Video Generator" },
+  { id: "visualization", label: "Tables & Charts" },
+  { id: "3dData", label: "3D Data Charts" },
+  { id: "threeD", label: "3D Viewer" },
   { id: "editor", label: "Multitrack Editor" },
   { id: "templates", label: "Templates & Brands" },
 ] as const;
@@ -2112,6 +2872,9 @@ export function CreativeStudioView({ toast }: {
         )}
         {activeTab === "imageGen" && <ImageGenView toast={toast} />}
         {activeTab === "videoGen" && <VideoGenView toast={toast} />}
+        {activeTab === "visualization" && <DataVisualizationView toast={toast} />}
+        {activeTab === "3dData" && <DataVisualizationView toast={toast} initialChartType="3d_line" />}
+        {activeTab === "threeD" && <ThreeDViewerView toast={toast} />}
         {activeTab === "editor" && currentProject && (
           <EditorView project={currentProject} setProject={setCurrentProject}
             pxPerSecond={pxPerSecond} setZoom={setPxPerSecond} toast={toast} />

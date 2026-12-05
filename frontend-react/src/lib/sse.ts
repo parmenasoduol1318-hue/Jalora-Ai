@@ -1,4 +1,4 @@
-import { ApiError, getToken } from "./api";
+import { ApiError, authenticatedFetch } from "./api";
 
 /** A single parsed SSE event (the JSON object the backend streams). */
 export type AgentEvent = Record<string, unknown>;
@@ -17,12 +17,9 @@ export async function streamAgent(
   onEvent: (event: AgentEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const resp = await fetch(path, {
+  const resp = await authenticatedFetch(path, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${getToken()}`,
-    },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal,
   });

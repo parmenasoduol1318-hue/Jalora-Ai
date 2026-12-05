@@ -28,7 +28,71 @@ _PATTERNS: list[re.Pattern[str]] = [
     ),
 ]
 
+_PROJECT_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(
+        r"^\s*we\s+(?:decided|agreed|chose|selected|will use|will adopt|will build)\b"
+        r".+$",
+        re.I | re.S,
+    ),
+    re.compile(
+        r"^\s*(?:project|for (?:the )?project)\s+"
+        r"(?:decision|requirement|status|progress|milestone)\s*[:\-]\s*.+$",
+        re.I | re.S,
+    ),
+]
+
+_PROJECT_SUPERSESSION_PATTERN = re.compile(
+    r"^\s*we\s+(?:changed|revised|updated)\s+(?:our\s+)?"
+    r"(?P<subject>.+?)\s+from\s+(?P<old>[^.;\n]+?)\s+to\s+"
+    r"(?P<new>[^.;\n]+)[.!?]?\s*$",
+    re.I,
+)
+_NAMED_PROJECT_PATTERN = re.compile(
+    r"^\s*project\s+(?P<topic>[^:\n]{1,80})\s*:\s*(?P<update>.+)$",
+    re.I | re.S,
+)
+
 _MAX_LEN = 500
+
+
+def extract_project_memory_supersession(text: str) -> tuple[str, str] | None:
+    """Return the explicitly replaced value and the complete new statement."""
+    if not text or not text.strip():
+        return None
+    match = _PROJECT_SUPERSESSION_PATTERN.match(text)
+    if not match:
+        return None
+    old_value = " ".join(match.group("old").split())
+    subject = match.group("subject").strip()
+    content = " ".join(text.split())
+    if not subject or not old_value or len(content) > _MAX_LEN:
+        return None
+    return old_value, content
+
+
+def extract_project_memory(text: str) -> str | None:
+    """Return a short, clearly stated project decision/update, not brainstorming."""
+    if not text or not text.strip():
+        return None
+    for pattern in _PROJECT_PATTERNS:
+        if pattern.match(text):
+            content = " ".join(text.split())
+            return content[:_MAX_LEN]
+    return None
+
+
+def extract_named_project_memory(text: str) -> tuple[str, str] | None:
+    """Extract a project topic only when the user explicitly names it."""
+    if not text or not text.strip():
+        return None
+    match = _NAMED_PROJECT_PATTERN.match(text)
+    if not match:
+        return None
+    topic = " ".join(match.group("topic").split()).strip()
+    update = extract_project_memory(match.group("update"))
+    if not topic or update is None:
+        return None
+    return topic, update
 
 
 def extract_explicit_memory(text: str) -> str | None:

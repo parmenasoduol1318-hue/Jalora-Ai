@@ -22,6 +22,7 @@ class Document(Base):
     page_count: Mapped[int] = mapped_column(Integer, default=0)
     # Phase D (§39): extraction progress 0-100, surfaced to the upload UI.
     progress: Mapped[int] = mapped_column(Integer, default=0)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

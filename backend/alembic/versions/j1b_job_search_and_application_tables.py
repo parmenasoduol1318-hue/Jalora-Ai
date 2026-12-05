@@ -24,7 +24,13 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
-def _has_table(name: str) -> bool:
+def _offline() -> bool:
+    return bool(getattr(op.get_context(), "as_sql", False))
+
+
+def _has_table(name: str, *, upgrade: bool = True) -> bool:
+    if _offline():
+        return not upgrade
     return sa.inspect(op.get_bind()).has_table(name)
 
 
@@ -135,17 +141,17 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """Downgrade schema."""
-    if _has_table("application_drafts"):
+    if _has_table("application_drafts", upgrade=False):
         op.drop_table("application_drafts")
 
-    if _has_table("job_qualifications"):
+    if _has_table("job_qualifications", upgrade=False):
         op.drop_table("job_qualifications")
 
-    if _has_table("cv_templates"):
+    if _has_table("cv_templates", upgrade=False):
         op.drop_table("cv_templates")
 
-    if _has_table("job_applications"):
+    if _has_table("job_applications", upgrade=False):
         op.drop_table("job_applications")
 
-    if _has_table("job_postings"):
+    if _has_table("job_postings", upgrade=False):
         op.drop_table("job_postings")

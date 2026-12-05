@@ -4,9 +4,9 @@
 
 This plan covers the remaining Phase 3 improvements to make Jalora more robust and production-ready:
 
-1. **Job Persistence** - ✅ ALREADY IMPLEMENTED via SQLAlchemyJobStore
-2. **Document Progress Tracking** - Add WebSocket endpoint for progress updates
-3. **Math Fast-Path Feedback** - Emit explicit SSE event to inform users when fast-path is used
+1. **Job Persistence** - Implemented via SQLAlchemyJobStore
+2. **Document Progress Tracking** - WebSocket endpoint exists; browser/client acceptance and lifecycle coverage remain
+3. **Math Fast-Path Feedback** - Implemented as a typed SSE event with accessible localized chat feedback
 
 ---
 
@@ -36,11 +36,16 @@ This plan covers the remaining Phase 3 improvements to make Jalora more robust a
 
 6. **Token Refresh** (`auth.py`)
    - `/api/auth/refresh` endpoint already implemented
+7. **Document Progress Endpoint** (`documents.py`)
+   - `/api/documents/progress/{document_id}` streams persisted document progress to an authenticated WebSocket client
+8. **Math Fast-Path Feedback** (`chat_service.py`, `ChatView.tsx`)
+   - Direct SymPy execution emits `math_fast_path`; the chat displays localized accessible status
+   - Backend event and controlled Chromium display regressions pass
 
-### 🚧 Needs Implementation
+### 🚧 Remaining Acceptance Work
 
-1. **Document Progress Tracking** - Add WebSocket endpoint for real-time progress updates
-2. **Math Fast-Path Feedback** - Emit SSE event when fast-path math is used
+1. **Document Progress Tracking** - Verify authenticated WebSocket progress updates, terminal states, disconnects, and browser consumption against real document processing
+2. **Job Persistence** - Verify schedule reload behavior across a controlled restart
 
 ---
 
@@ -48,84 +53,13 @@ This plan covers the remaining Phase 3 improvements to make Jalora more robust a
 
 ### 1. Document Progress Tracking (WebSocket Endpoint)
 
-**Problem**: Users have no real-time feedback during document upload/processing.
+**Current state**: The endpoint is already present in `backend/app/api/documents.py`. Remaining work is to test authorization, progress changes, terminal states, disconnects, and a user-facing browser consumer against actual processing.
 
-**Solution**: Add a WebSocket endpoint that streams progress updates from the Document model's `progress` and `status` fields.
-
-**Files to modify**:
-- `backend/app/api/documents.py` - Add WebSocket endpoint
-
-**Code changes**:
-
-```python
-# Add WebSocket endpoint in documents.py
-from fastapi import WebSocket, WebSocketDisconnect
-from fastapi import APIRouter, Depends, File, UploadFile
-import asyncio
-
-@router.websocket("/progress/{document_id}")
-async def document_progress(
-    websocket: WebSocket,
-    document_id: str,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db):
-):
-    """WebSocket endpoint for real-time document processing progress."""
-    doc = db.get(Document, document_id)
-    if doc is None or doc.user_id != user.id:
-        await websocket.close()
-        return
-    
-    await websocket.accept()
-    try:
-        last_progress = -1
-        while True:
-            db.refresh(doc)
-            if doc.progress != last_progress:
-                last_progress = doc.progress
-                await websocket.send_json({
-                    "document_id": document_id,
-                    "progress": doc.progress,
-                    "status": doc.status,
-                    "filename": doc.filename,
-                })
-            if doc.status in ("ready", "failed"):
-                break
-            await asyncio.sleep(0.5)
-    except WebSocketDisconnect:
-        pass
-```
-
-### 2. Math Fast-Path Feedback (SSE Event)
-
-**Problem**: Users can't tell if their calculation used fast-path (SymPy) or LLM.
-
-**Solution**: Emit explicit SSE event `"math_fast_path"` when a math expression is classified as `direct=True` and computed via SymPy.
-
-**Files to modify**:
-- `backend/app/services/chat_service.py` - Add fast-path detection and SSE event emission
-
-**Code changes**:
-
-```python
-# In chat_service.py - Add in execute_chat before graph execution:
-# After intent classification, check for math fast-path
-if routing.intent == "math":
-    from app.services import math_engine as _math_engine
-    signal = _math_engine.classify_math(request_message)
-    if signal and signal.direct:
-        # Emit fast-path event
-        emitter.emit("math_fast_path", {
-            "expression": request_message,
-            "hint": "Computed directly without LLM for faster results.",
-            "method": "sympy",
-        })
-```
 
 ---
 
 ## Testing Strategy
 
-1. **Document Progress**: Upload a PDF and monitor WebSocket for progress updates (5%, 40%, 75%, 100%)
-2. **Math Fast-Path**: Send math expressions like "2+2" and verify SSE event is emitted with `math_fast_path` type
-3. **Job Persistence**: Restart server and verify schedules reload from database
+1. **Document Progress**: Test authorization, progress updates, terminal states, disconnects, and browser consumption with actual document processing
+2. **Math Fast-Path**: Backend SSE regression and controlled Chromium feedback regression pass
+3. **Job Persistence**: Restart server in an isolated test environment and verify persisted schedules reload

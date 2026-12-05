@@ -196,6 +196,50 @@ def _normalize(text: str) -> str:
     return _Q_PREFIX.sub("", text).strip()
 
 
+_SUPERSCRIPT_POWER = re.compile(r"(?<=[A-Za-z0-9)])([⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)")
+_SUPERSCRIPT_DIGITS = str.maketrans({
+    "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
+    "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
+    "⁺": "+", "⁻": "-",
+})
+
+
+def _normalize_math_notation(text: str) -> str:
+    """Convert common Unicode and basic LaTeX math notation to parser syntax."""
+    normalized = re.sub(r"^\$+|\$+$", "", text.strip()).strip()
+    normalized = normalized.replace(r"\(", "").replace(r"\)", "")
+    normalized = normalized.replace(r"\[", "").replace(r"\]", "")
+    normalized = re.sub(r"\\(?:left|right)\b", "", normalized)
+    normalized = normalized.replace(r"\cdot", "*").replace(r"\times", "*")
+    normalized = normalized.replace(r"\div", "/").replace(r"\pi", "pi")
+    normalized = re.sub(
+        r"\^\s*\{([^{}]+)\}",
+        lambda match: f"**({match.group(1)})",
+        normalized,
+    )
+    normalized = re.sub(
+        r"\\sqrt\s*\{([^{}]+)\}",
+        lambda match: f"sqrt({match.group(1)})",
+        normalized,
+    )
+    fraction = re.compile(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
+    for _ in range(20):
+        normalized, replacements = fraction.subn(
+            lambda match: f"({match.group(1)})/({match.group(2)})",
+            normalized,
+        )
+        if not replacements:
+            break
+    normalized = _SUPERSCRIPT_POWER.sub(
+        lambda match: f"**({match.group(1).translate(_SUPERSCRIPT_DIGITS)})",
+        normalized,
+    )
+    return normalized.translate(str.maketrans({
+        "×": "*", "·": "*", "⋅": "*", "÷": "/", "⁄": "/",
+        "−": "-", "﹣": "-", "－": "-",
+    }))
+
+
 # Common calculus-verb typos so 'intergrate 3x^2' still routes to the
 # calculus solver (sp.integrate) instead of the arithmetic last-resort.
 _CALC_VERB_FIX: dict[str, str] = {
@@ -297,7 +341,7 @@ def classify_math(text: str | None) -> MathSignal | None:
     """
     if not text or not text.strip():
         return None
-    t = _fix_calc_verbs(_strip_question(text))
+    t = _fix_calc_verbs(_normalize_math_notation(_strip_question(text)))
     if not t:
         return None
 
@@ -306,7 +350,9 @@ def classify_math(text: str | None) -> MathSignal | None:
     has_trig = bool(_TRIG.search(t))
     has_prob = bool(_PROB.search(t))
     has_ops = bool(_OPS.search(t)) and not _PHONE.search(t)
-    has_equ = bool(_EQU.search(t))
+    has_equ = bool(_EQU.search(t)) or bool(
+        re.search(r"(?<![<>=])=(?![=])", t) and _computable_form(t)
+    )
     has_num = bool(_NUM.search(t))
     has_unit = bool(_UNIT.search(t))
     has_convert = bool(_CONVERT.search(t))
@@ -1941,13 +1987,14 @@ def solve(expression: str, intent: str | None = None) -> MathResult:
         return MathResult(ok=False, intent=intent,
                           error="Symbolic math is unavailable (SymPy not installed).")
 
-    sig = classify_math(expression)
+    normalized_expression = _normalize_math_notation(expression)
+    sig = classify_math(normalized_expression)
     if sig is None:
         return MathResult(ok=False, intent=intent,
                           error="That doesn't look like a maths question I can compute.")
     detected = intent or sig.intent
 
-    text = _normalize(_strip_question(expression))
+    text = _normalize(_strip_question(normalized_expression))
 
     # Units (intercept before sympify — "5 km to m" can't be parsed as math).
     # Prefer the full pint engine (compound/derived units, dimensions); fall

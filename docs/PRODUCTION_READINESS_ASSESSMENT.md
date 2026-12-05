@@ -3,12 +3,21 @@
 **Repository:** `jalora/` (backend under `jalora/backend`, source `app/*`, tests `tests/*`)
 **Python:** 3.12.3 (test interpreter `…\Python312\python.exe`)
 **Framework:** FastAPI + LangGraph + LangChain
-**Assessment date:** 2026-10-18
+**Original assessment date:** 2026-10-18
 **Author:** automated readiness audit (agent)
 
+> **Historical snapshot:** The checklist and 621/7 test baseline below describe
+> the 2026-10-18 repository state and are not current release evidence. On
+> 2026-12-04, the isolated release candidate passed the complete backend suite
+> with 2006 passed and 4 skipped, plus focused PostgreSQL/configuration/money
+> coverage. The current decision, fresh evidence, and remaining deployment
+> gates are maintained in
+> [`plans/FIRST_RELEASE_ACCEPTANCE_REPORT.md`](../plans/FIRST_RELEASE_ACCEPTANCE_REPORT.md).
+
 This document maps every item in the Jalora AI Production Readiness Testing
-Checklist to an implementation/test status and the concrete code + test evidence
-in this repository. It is intended to be re-read after every release.
+Checklist to the implementation/test status and concrete code + test evidence
+observed on the original assessment date. Use the linked release acceptance
+report for current status.
 
 ### Status legend
 | Status | Meaning |

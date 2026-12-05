@@ -16,7 +16,11 @@ from app.api import api_router
 from app.config import get_settings, validate_settings
 from app.errors import JaloraError, ForbiddenError, api_error_handler, unhandled_error_handler
 from app.services import metrics as metrics_service
-from app.services.rate_limiter import check_rate_limit, get_rate_limiter
+from app.services.rate_limiter import (
+    RateLimitBackendUnavailable,
+    check_rate_limit,
+    get_rate_limiter,
+)
 from app.services.tracing import init_tracing
 # Import provider extensions early — this monkey-patches build_provider_specs
 # and AUTO_PRIORITY in model_router.py (restricted) to register LMStudio,
@@ -45,6 +49,7 @@ def create_app() -> FastAPI:
         from app.services import scheduler as scheduler_service
         from app.services.ollama_memory import get_monitor as get_ollama_monitor
 
+        warnings = validate_settings(settings)
         init_db()
 
         scheduler_service.start_scheduler()
@@ -54,7 +59,6 @@ def create_app() -> FastAPI:
         if settings.env.lower() != "test":
             get_ollama_monitor().start()
         init_tracing(settings)
-        warnings = validate_settings(settings)
         startup_warnings.clear()
         startup_warnings.extend(warnings)
         logger.info(
@@ -78,6 +82,7 @@ def create_app() -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
+        allow_origin_regex=settings.cors_origin_regex,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -122,9 +127,20 @@ def create_app() -> FastAPI:
                 except Exception:
                     pass
             key = f"global:{client_ip}"
-            allowed = check_rate_limit(
-                _rate_limiter, key, settings.rate_limit_global_per_min
-            )
+            try:
+                allowed = check_rate_limit(
+                    _rate_limiter, key, settings.rate_limit_global_per_min
+                )
+            except RateLimitBackendUnavailable:
+                logger.error("Request rejected because the shared rate-limit backend is unavailable.")
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "success": False,
+                        "message": "Request protection is temporarily unavailable.",
+                        "error": {"code": "RATE_LIMITER_UNAVAILABLE"},
+                    },
+                )
             if not allowed:
                 return JSONResponse(
                     status_code=429,
@@ -153,26 +169,28 @@ def create_app() -> FastAPI:
         )
         return response
 
+    @app.middleware("http")
+    async def _device_api_diagnostics(request: Request, call_next):
+        path = request.url.path
+        is_device_diagnostic = (
+            path == "/api/health"
+            or path.startswith("/api/devices/pair-requests")
+        )
+        response: Response = await call_next(request)
+        if is_device_diagnostic:
+            level = logging.WARNING if response.status_code >= 400 else logging.INFO
+            logger.log(
+                level,
+                "API request method=%s path=%s status=%d",
+                request.method,
+                path,
+                response.status_code,
+            )
+        return response
+
     # ---- static frontend: serve from the React build (frontend-react/dist) --
     root = REACT_DIST
-    digest_for_cache_bust = {"Cache-Control": "no-cache, no-store, must-revalidate"}
-
-    @app.get("/", include_in_schema=False)
-    def index():
-        index_file = root / "index.html"
-        if index_file.is_file():
-            return FileResponse(
-                index_file,
-                headers=digest_for_cache_bust,
-            )
-        return JSONResponse({
-            "service": settings.app_name,
-            "status": "running",
-            "health": "/api/health",
-            "api_docs": "/api/docs",
-        })
-
-    if root.is_dir() and (root / "index.html").is_file():
+    if root.exists():
         assets = root / "assets"
         if assets.exists():
             app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
@@ -180,6 +198,14 @@ def create_app() -> FastAPI:
         # The SPA shell must never be cached: assets/ files are content-hashed
         # (immutable), but index.html must be revalidated so users always get the
         # latest bundle after a rebuild (Phase J stale-build bug).
+        digest_for_cache_bust = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+
+        @app.get("/", include_in_schema=False)
+        def index():
+            return FileResponse(
+                root / "index.html",
+                headers=digest_for_cache_bust,
+            )
 
         @app.get("/{path:path}", include_in_schema=False)
         def spa_fallback(path: str):

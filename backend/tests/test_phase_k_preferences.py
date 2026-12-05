@@ -329,6 +329,8 @@ def test_settings_round_trip_preferences(client):
         "tone": "casual",
         "timezone": "America/New_York",
         "preferred_provider": "openai",
+        "local_model_only": True,
+        "locale": "sw",
     })
     assert resp.status_code == 200, resp.text
     data = resp.json()
@@ -336,6 +338,8 @@ def test_settings_round_trip_preferences(client):
     assert data["tone"] == "casual"
     assert data["timezone"] == "America/New_York"
     assert data["preferred_provider"] == "openai"
+    assert data["local_model_only"] is True
+    assert data["locale"] == "sw"
 
     # GET should return the same values
     resp2 = client.get("/api/settings", headers=headers)
@@ -345,6 +349,28 @@ def test_settings_round_trip_preferences(client):
     assert data2["tone"] == "casual"
     assert data2["timezone"] == "America/New_York"
     assert data2["preferred_provider"] == "openai"
+    assert data2["local_model_only"] is True
+    assert data2["locale"] == "sw"
+
+
+def test_settings_reject_unsupported_locale(client):
+    headers = _auth_headers(client, "unsupported-locale@test.com")
+    response = client.patch(
+        "/api/settings",
+        headers=headers,
+        json={"locale": "fr"},
+    )
+    assert response.status_code == 422
+    assert client.get("/api/settings", headers=headers).json()["locale"] == "en"
+
+
+def test_system_prompt_preserves_the_account_response_language():
+    from app.agents.prompts import build_system_prompt
+
+    prompt = build_system_prompt(locale="sw")
+    assert "Account response-language preference: Kiswahili." in prompt
+    assert "unless the user explicitly requests another language" in prompt
+    assert "does not change the saved account default" in prompt
 
 
 def test_settings_defaults(client):
@@ -357,6 +383,7 @@ def test_settings_defaults(client):
     assert data["tone"] == "professional"
     assert data["timezone"] == "Africa/Nairobi"
     assert data["preferred_provider"] == "auto"
+    assert data["local_model_only"] is False
 
 
 # ---------------------------------------------------------------------------

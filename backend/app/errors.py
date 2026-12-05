@@ -5,11 +5,32 @@ Python exceptions never leak into user-facing answers (spec §45).
 """
 from __future__ import annotations
 
+import logging
+import re
 from typing import Any
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger("jalora")
+_SENSITIVE_ERROR_VALUE = re.compile(
+    r"(?i)\b(pairing[_ -]?code|pair_code|device[_ -]?token|access[_ -]?token"
+    r"|refresh[_ -]?token|authorization|password|secret|bearer)\b\s*[:=]\s*\S+"
+)
+
+
+def _is_device_diagnostic_path(path: str) -> bool:
+    return path == "/api/health" or path.startswith(
+        "/api/devices/pair-requests"
+    )
+
+
+def _safe_diagnostic_detail(message: str) -> str:
+    detail = " ".join(message.split())
+    if _SENSITIVE_ERROR_VALUE.search(detail):
+        return "Sensitive error details were omitted."
+    return detail[:240]
 
 
 class ErrorDetail(BaseModel):
@@ -116,6 +137,15 @@ class ModelEmptyResponseError(RuntimeError):
 
 
 async def api_error_handler(request: Request, exc: JaloraError) -> JSONResponse:
+    if _is_device_diagnostic_path(request.url.path):
+        logger.warning(
+            "API error method=%s path=%s status=%d code=%s detail=%s",
+            request.method,
+            request.url.path,
+            exc.status_code,
+            exc.code,
+            _safe_diagnostic_detail(exc.message),
+        )
     return JSONResponse(
         status_code=exc.status_code,
         content=ApiError(success=False, message=exc.message,
@@ -125,10 +155,21 @@ async def api_error_handler(request: Request, exc: JaloraError) -> JSONResponse:
 
 async def unhandled_error_handler(request: Request, exc: Exception) -> JSONResponse:
     from app.config import get_settings
-    import logging
 
-    logging.getLogger("jalora").exception("unhandled error on %s", request.url.path)
-    detail = str(exc) if get_settings().is_production else f"{type(exc).__name__}: {exc}"
+    if _is_device_diagnostic_path(request.url.path):
+        logger.error(
+            "API error method=%s path=%s status=500 code=INTERNAL_ERROR "
+            "detail=Internal server error",
+            request.method,
+            request.url.path,
+        )
+    else:
+        logger.exception("unhandled error on %s", request.url.path)
+    detail = (
+        "Internal server error"
+        if get_settings().is_production or _is_device_diagnostic_path(request.url.path)
+        else f"{type(exc).__name__}: {exc}"
+    )
     return JSONResponse(
         status_code=500,
         content=ApiError(

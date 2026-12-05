@@ -11,25 +11,21 @@ from app.agents.intent import (
     explicitly_requests_email_send,
     has_multiple_outreach_recipients,
 )
-from app.services.device_intent import (
-    is_common_mobile_app_name,
-    parse_app_launch_request,
-)
 from app.tools.base import PermissionLevel, registry, task_action_terms
 
+
+_LOCAL_APP_OPEN_COMMAND = re.compile(
+    r"^\s*(?:(?:hey\s+)?jalora[, ]+)?(?:please\s+)?"
+    r"(?:open|launch|start)\s+(?:the\s+)?"
+    r"(?P<app>[\w][\w .&'()-]{0,118}?)"
+    r"(?:\s+app(?:lication)?)?[.!?]?\s*$",
+    re.I,
+)
 _LOCAL_APP_CLOSE_COMMAND = re.compile(
     r"^\s*(?:(?:hey\s+)?jalora[, ]+)?(?:please\s+)?"
     r"(?:close|quit|exit)\s+(?:the\s+)?"
     r"(?P<app>[\w][\w .&'()-]{0,118}?)"
     r"(?:\s+app(?:lication)?)?[.!?]?\s*$",
-    re.I,
-)
-_APP_DEVICE_SUFFIX = re.compile(
-    r"\s+(?:on|in|using|through)\s+"
-    r"(?:(?:my|the|another|paired|connected|remote)\s+){0,2}"
-    r"(?:(?:android|mobile|windows)\s+)?"
-    r"(?:phone|tablet|device|android|iphone|ipad|ios|computer|laptop|"
-    r"pc|desktop|windows)\s*$",
     re.I,
 )
 _GENERIC_LOCAL_APP_COMMAND = re.compile(
@@ -38,78 +34,68 @@ _GENERIC_LOCAL_APP_COMMAND = re.compile(
     re.I,
 )
 _LOCAL_APP_ACTION = re.compile(
-    r"\b(?:inspect|read|look at|check|click|type|press|close|launch|open)\b"
+    r"\b(?:inspect|read|look at|check|view|summarize|summarise|fill|click|scroll|"
+    r"type|press|close|launch|open)\b"
     r".{0,100}\b(?:app|application|window|screen)\b"
     r"|\b(?:app|application|window|screen)\b.{0,100}"
-    r"\b(?:inspect|read|look at|check|click|type|press|close|launch|open)\b",
+    r"\b(?:inspect|read|look at|check|view|summarize|summarise|fill|click|scroll|"
+    r"type|press|close|launch|open)\b",
     re.I,
+)
+_LOCAL_APP_NAMED_ACTION = re.compile(
+    r"\b(?:open|launch|start|close|quit|exit)\s+(?:the\s+)?"
+    r"(?P<app>[\w][\w .&'()-]{0,118}?)"
+    r"(?=\s*(?:[.!?,;]|$)|\s+(?:and|then)\s+)",
+    re.I,
+)
+_WEB_RESOURCE_TARGET = re.compile(
+    r"\b(?:url|urls|page|pages|site|sites|website|websites|link|links|"
+    r"documentation|docs)\b",
+    re.I,
+)
+
+
+def _is_local_app_named_action(text: str) -> bool:
+    match = _LOCAL_APP_NAMED_ACTION.search(text)
+    return bool(
+        match
+        and not _WEB_RESOURCE_TARGET.search(match.group("app"))
+    )
+
+
+_ANDROID_APP_NAME = re.compile(r"\bwhatsapp\b", re.I)
+_LOCAL_ACCESSIBILITY_ACTION = re.compile(
+    r"(?:\b(?:inspect|read|look at|check|click|scroll|type|press)\b.{0,100}"
+    r"\b(?:UIA|accessible control|accessibility tree|automation id)\b"
+    r"|\b(?:UIA|accessible control|accessibility tree|automation id)\b"
+    r".{0,100}\b(?:inspect|read|look at|check|click|scroll|type|press)\b)",
+    re.IGNORECASE,
 )
 _REMOTE_DEVICE_REQUEST = re.compile(
     r"\b(?:on|to|using|through)\s+"
     r"(?:(?:my|the|another|paired|remote)\s+){0,2}"
-    r"(?:(?:android|iphone)\s+)?(?:phone|tablet|device|android|iphone|"
-    r"computer|laptop|windows|pc|desktop)\b"
-    r".{0,180}\b(?:youtube|song|video|play|search|open|visit|browse|go to|"
-    r"close|quit|exit)\b"
+    r"(?:phone|tablet|device|android|iphone|computer|laptop)\b"
+    r".{0,180}\b(?:youtube|song|video|play|search|open|visit|browse|go to)\b"
     r"|"
-    r"\b(?:open|visit|browse|go to|play|search|launch|start|"
-    r"close|quit|exit)\b.{0,120}"
-    r"\b(?:youtube|song|video|link|website|site|url|app|application)\b"
+    r"\b(?:open|visit|browse|go to|play|search)\b.{0,120}"
+    r"\b(?:youtube|song|video|link|website|site|url)\b"
     r".{0,100}\b(?:on|to|using)\s+"
     r"(?:(?:my|the|another|paired|remote)\s+){0,2}"
-    r"(?:(?:android|iphone)\s+)?(?:phone|tablet|device|android|iphone|computer|laptop)\b",
+    r"(?:phone|tablet|device|android|iphone|computer|laptop)\b",
     re.I,
 )
-_MOBILE_DEVICE_ACTION = re.compile(
-    r"\b(?:open|launch|start|close|quit|exit|use|check|inspect|read|look at|"
-    r"click|tap|type|"
-    r"search|play|browse|go to|scroll|fill|select|write|create|send|reply|"
-    r"post|upload|update|save|delete|share)\b"
-    r".{0,180}\b(?:on|in|from|using|through)\s+"
+_REMOTE_SCREEN_REQUEST = re.compile(
+    r"\b(?:on|in|using|through)\s+"
     r"(?:(?:my|the|another|paired|remote)\s+){0,2}"
-    r"(?:(?:android|mobile)\s+)?"
-    r"(?:phone|tablet|device|android|iphone|ipad|ios)\b",
-    re.I,
-)
-_ANDROID_DEVICE_TARGET = re.compile(r"\b(?:android|phone|tablet|mobile)\b", re.I)
-_IOS_DEVICE_TARGET = re.compile(r"\b(?:iphone|ipad|ios)\b", re.I)
-_WINDOWS_DEVICE_TARGET = re.compile(
-    r"\b(?:windows|pc|desktop|laptop|computer)\b", re.I
-)
-_REMOTE_BROWSER_ACTION = re.compile(
-    r"\b(?:youtube|song|video|link|website|site|url|browser|browse|visit|go to)\b",
-    re.I,
-)
-_WINDOWS_COMPANION_REQUEST = re.compile(
-    r"\b(?:on|to|using|through)\s+"
-    r"(?:(?:my|the|another|paired|remote)\s+){0,3}"
-    r"(?:windows(?:\s+(?:pc|computer|desktop|laptop))?|"
-    r"(?:pc|computer|desktop|laptop)|"
-    r"(?:windows|pc|desktop|laptop)\s+companion)\b",
-    re.I,
-)
-_WINDOWS_DEVICE_ACTION = re.compile(
-    r"\b(?:open|launch|start|close|quit|exit|inspect|read|look at|check|"
-    r"view|click|tap|type|press|scroll|control|interact with|use)\b",
-    re.I,
-)
-_DEVICE_MESSAGE_REPLY_REQUEST = re.compile(
-    r"\b(?:reply|respond|send)\b.{0,100}\b"
-    r"(?:message|notification|text|sms)\b.{0,80}\b"
-    r"(?:phone|device|android|iphone|paired|connected)\b"
-    r"|\b(?:phone|device|android|iphone|paired|connected)\b.{0,100}\b"
-    r"(?:message|notification|text|sms)\b.{0,80}\b(?:reply|respond|send)\b",
-    re.I,
-)
-_WHATSAPP_SEND_REQUEST = re.compile(
-    r"\bwhatsapp\b.{0,160}\b(?:send|text)\b"
-    r"|\b(?:send|text)\b.{0,160}\bwhatsapp\b",
-    re.I,
-)
-_WHATSAPP_DRAFT_REQUEST = re.compile(
-    r"\bwhatsapp\b.{0,180}\b(?:type|draft|compose|write|message)\b"
-    r"|\b(?:type|draft|compose|write)\b.{0,180}"
-    r"\b(?:whatsapp|chat|conversation)\b",
+    r"(?:phone|tablet|device|android|iphone)\b"
+    r".{0,180}\b(?:open|launch|inspect|read|look at|check|view|summarize|summarise|"
+    r"click|tap|scroll|type|press)\b"
+    r"|"
+    r"\b(?:open|launch|inspect|read|look at|check|view|summarize|summarise|"
+    r"click|tap|scroll|type|press)\b.{0,180}"
+    r"\b(?:on|in|using|through)\s+"
+    r"(?:(?:my|the|another|paired|remote)\s+){0,2}"
+    r"(?:phone|tablet|device|android|iphone)\b",
     re.I,
 )
 _NON_APP_TARGETS = frozenset({
@@ -136,15 +122,14 @@ def local_app_open_target(text: str) -> str | None:
 def local_app_command(text: str) -> tuple[str, str] | None:
     """Return one exact launch or graceful-close request for a named app."""
     value = text or ""
-    launch = parse_app_launch_request(value)
-    if launch is not None and not launch.follow_up:
-        return "open", launch.app_name
-    match = _LOCAL_APP_CLOSE_COMMAND.fullmatch(value)
+    match = _LOCAL_APP_OPEN_COMMAND.fullmatch(value)
+    action = "open"
+    if match is None:
+        match = _LOCAL_APP_CLOSE_COMMAND.fullmatch(value)
+        action = "close"
     if match is None:
         return None
-    action = "close"
     app_name = re.sub(r"\s+", " ", match.group("app")).strip()
-    app_name = _APP_DEVICE_SUFFIX.sub("", app_name).strip()
     if (
         not app_name
         or app_name.casefold() in _NON_APP_TARGETS
@@ -195,24 +180,6 @@ class IntentRouting:
     tool_names: list[str] | None
 
 
-def direct_app_command_for_route(
-    command: tuple[str, str] | None,
-    routing: IntentRouting,
-) -> tuple[str, str] | None:
-    """Allow exact mobile launches and Android Home navigation directly."""
-    if command is None or "remote_device_control" not in routing.signals:
-        return command
-    action, app_name = command
-    if action == "open" and is_common_mobile_app_name(app_name):
-        return command
-    if (
-        action == "close"
-        and "request_remote_android_action" in (routing.tool_names or [])
-    ):
-        return command
-    return None
-
-
 def route_request(
     text: str,
     *,
@@ -229,43 +196,12 @@ def route_request(
     or maintaining a separate domain-to-tool allowlist.
     """
     request_text = text or ""
-    mobile_device_action = _MOBILE_DEVICE_ACTION.search(request_text)
-    if (
-        mobile_device_action
-        and _DEVICE_MESSAGE_REPLY_REQUEST.search(request_text)
-        and not re.search(r"\b(?:open|launch|start|use)\b", request_text, re.I)
-    ):
-        mobile_device_action = None
     result: IntentResult = classify_intent(request_text)
-    windows_device_request = (
-        _WINDOWS_COMPANION_REQUEST.search(request_text)
-        and _WINDOWS_DEVICE_ACTION.search(request_text)
-    )
-    app_launch_request = parse_app_launch_request(request_text)
-    whatsapp_send_request = bool(_WHATSAPP_SEND_REQUEST.search(request_text))
-    whatsapp_draft_request = bool(_WHATSAPP_DRAFT_REQUEST.search(request_text))
-    whatsapp_task_request = whatsapp_send_request or whatsapp_draft_request
-    android_app_request = bool(
-        app_launch_request
-        and (
-            sys.platform != "win32"
-            or is_common_mobile_app_name(app_launch_request.app_name)
-            or _ANDROID_DEVICE_TARGET.search(request_text)
-        )
-    )
-    remote_device_request = (
+    app_command = local_app_command(request_text)
+    if app_command is not None and not (
         _REMOTE_DEVICE_REQUEST.search(request_text)
-        or mobile_device_action
-        or windows_device_request
-        or android_app_request
-        or whatsapp_task_request
-    )
-    app_command = (
-        None
-        if remote_device_request
-        else local_app_command(request_text)
-    )
-    if app_command is not None:
+        or _REMOTE_SCREEN_REQUEST.search(request_text)
+    ):
         tool_names = {
             spec.name for spec in registry.all()
             if spec.always_available and spec.permission == PermissionLevel.AUTO
@@ -273,10 +209,10 @@ def route_request(
         action, app_name = app_command
         if action == "close":
             tool_name = "close_local_app"
+        elif sys.platform != "win32" or _ANDROID_APP_NAME.search(app_name):
+            tool_name = "open_paired_android_app"
         elif app_name.casefold() in {"youtube", "youtube.com"}:
             tool_name = "open_youtube"
-        elif sys.platform != "win32" or is_common_mobile_app_name(app_name):
-            tool_name = "open_paired_android_app"
         else:
             tool_name = "open_local_app"
         if registry.get(tool_name) is not None:
@@ -292,16 +228,22 @@ def route_request(
     active_signals = set(result.signals)
     if context_result:
         active_signals.update(context_result.signals)
-    if _LOCAL_APP_ACTION.search(request_text):
+    if (
+        _LOCAL_APP_ACTION.search(request_text)
+        or _is_local_app_named_action(request_text)
+        or _LOCAL_ACCESSIBILITY_ACTION.search(request_text)
+    ):
         active_signals.add("local_app_control")
-    if android_app_request:
-        active_signals.add("local_app_control")
-    if whatsapp_task_request:
-        active_signals.update({"local_app_control", "remote_device_control"})
-    if remote_device_request:
+    if (
+        _REMOTE_DEVICE_REQUEST.search(request_text)
+        or _REMOTE_SCREEN_REQUEST.search(request_text)
+    ):
         active_signals.add("remote_device_control")
-    if _DEVICE_MESSAGE_REPLY_REQUEST.search(request_text):
-        active_signals.add("device_message_reply")
+    elif _ANDROID_APP_NAME.search(request_text) and (
+        _LOCAL_APP_ACTION.search(request_text)
+        or _is_local_app_named_action(request_text)
+    ):
+        active_signals.add("remote_device_control")
     selected_intent = intent_override or (
         "task"
         if "remote_device_control" in active_signals and result.intent == "chat"
@@ -316,109 +258,30 @@ def route_request(
         context_text,
     )))
     multi_step = is_multi_step_request(discovery_request)
-    research_request = request_text.strip() and (
-        selected_intent in {"research", "web_search"}
-        or result.intent in {"research", "web_search"}
-    )
-    if research_request:
+    if request_text.strip() and selected_intent in {"research", "web_search"}:
         discovery_request += "\nSearch the web"
     tool_names = registry.select_for_task(
         discovery_request,
         context=selected_intent if request_text.strip() else "",
         signals=active_signals,
     )
-    if research_request:
-        tool_names = sorted(set(tool_names) | {
-            "deep_research"
-        } if registry.get("deep_research") is not None else set(tool_names))
-    if selected_intent == "chat" and request_text.strip():
-        tool_names = [
-            name for name in tool_names if name != "request_user_input"
-        ]
     if "remote_device_control" in active_signals:
         selected = {
             spec.name for spec in registry.all()
             if spec.always_available and spec.permission == PermissionLevel.AUTO
         }
-        if whatsapp_send_request and "call" in {
-            signal.casefold() for signal in result.signals
-        }:
-            selected.update(
-                name for name in ("make_call", "send_whatsapp")
-                if name in tool_names and registry.get(name) is not None
-            )
-        if registry.get("discover_available_device_capabilities") is not None:
-            selected.add("discover_available_device_capabilities")
-        if registry.get("get_remote_device_action_status") is not None:
-            selected.add("get_remote_device_action_status")
-        if android_app_request and registry.get("open_paired_android_app") is not None:
-            selected.add("open_paired_android_app")
-        if whatsapp_task_request:
-            for name in (
-                "open_paired_android_app",
-                "request_remote_android_action",
-                "execute_android_action_plan",
-                "prepare_whatsapp_message_draft",
-                "request_user_input",
-            ):
-                if registry.get(name) is not None:
-                    selected.add(name)
-            if whatsapp_send_request and registry.get("send_whatsapp_message") is not None:
-                selected.add("send_whatsapp_message")
-        android_target = (
-            _ANDROID_DEVICE_TARGET.search(request_text)
-            and not _IOS_DEVICE_TARGET.search(request_text)
-        )
-        windows_target = _WINDOWS_DEVICE_TARGET.search(request_text)
-        if _REMOTE_BROWSER_ACTION.search(request_text):
-            browser_tool = (
-                "request_remote_android_url"
-                if android_target
-                else "request_remote_url"
-            )
-            if registry.get(browser_tool) is not None:
-                selected.add(browser_tool)
-        if (
-            android_target
-            and registry.get("request_remote_android_action") is not None
-        ):
+        if registry.get("request_remote_url") is not None:
+            selected.add("request_remote_url")
+        if registry.get("request_remote_android_url") is not None:
+            selected.add("request_remote_android_url")
+        if registry.get("request_remote_android_action") is not None:
             selected.add("request_remote_android_action")
-            if registry.get("execute_android_action_plan") is not None:
-                selected.add("execute_android_action_plan")
-            app_command = local_app_command(request_text)
-            if (
-                app_command is not None
-                and app_command[0] == "close"
-                and registry.get("close_paired_android_app") is not None
-            ):
-                selected.add("close_paired_android_app")
-        elif (
-            not _IOS_DEVICE_TARGET.search(request_text)
-            and registry.get("request_remote_windows_action") is not None
-        ):
+        if registry.get("request_remote_windows_action") is not None:
             selected.add("request_remote_windows_action")
-        if (
-            not android_target
-            and not windows_target
-            and not _IOS_DEVICE_TARGET.search(request_text)
-            and registry.get("request_remote_android_action") is not None
-        ):
-            selected.add("request_remote_android_action")
-            if registry.get("execute_android_action_plan") is not None:
-                selected.add("execute_android_action_plan")
-        if windows_device_request:
-            selected.update(
-                name for name in (
-                    "open_local_app",
-                    "close_local_app",
-                    "inspect_local_app",
-                    "click_local_app_control",
-                    "click_local_app_coordinates",
-                    "type_local_app_text",
-                    "press_local_app_key",
-                )
-                if registry.get(name) is not None
-            )
+        if registry.get("request_remote_screen_action") is not None:
+            selected.add("request_remote_screen_action")
+        if registry.get("inspect_paired_android_screen") is not None:
+            selected.add("inspect_paired_android_screen")
         tool_names = sorted(selected)
     if _GENERIC_LOCAL_APP_COMMAND.fullmatch(request_text):
         tool_names = [
@@ -563,7 +426,7 @@ def is_multi_step_request(text: str) -> bool:
         return False
     clauses = (clause.strip() for clause in _MULTI_STEP_SEPARATORS.split(text or ""))
     action_terms = task_action_terms()
-    actionable_clause_count = 0
+    actionable_clauses: list[set[str]] = []
     clause_action_counts: list[int] = []
     for clause in clauses:
         if not clause:
@@ -572,17 +435,21 @@ def is_multi_step_request(text: str) -> bool:
             r"\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b", " ", clause, flags=re.I
         )
         verbs = set(re.findall(r"[a-z]+", action_text.lower())) & action_terms
-        if re.search(
-            r"\b(?:email|message)\s+draft\b",
-            action_text,
-            re.IGNORECASE,
-        ):
-            verbs.discard("draft")
-        if verbs:
-            actionable_clause_count += 1
+        action_tools = {
+            name
+            for name in registry.select_for_task(clause)
+            if (spec := registry.get(name)) is not None
+            and name != "update_plan"
+            and not (
+                spec.always_available
+                and spec.permission == PermissionLevel.AUTO
+            )
+        }
+        if verbs or action_tools:
+            actionable_clauses.append(action_tools)
             clause_action_counts.append(len(verbs))
 
     return (
-        actionable_clause_count > 1
+        len(actionable_clauses) > 1
         or any(action_count > 1 for action_count in clause_action_counts)
     )

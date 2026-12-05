@@ -19,7 +19,7 @@ from app.models.task import Task, TaskStep
 from app.services.url_safety import validate_external_url
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 PROTOCOL_VERSION = 1
 DEVICE_ACCESS_TTL = timedelta(minutes=5)
@@ -582,10 +582,17 @@ def _normalized_command(
     raise DeviceProtocolError("This device operation is not supported.")
 
 
-def _expected_evidence(action: str) -> list[str]:
+def _expected_evidence(action: str, platform: str) -> list[str]:
     if action == "browser.open_url":
-        return ["target_approval", "browser_open_receipt"]
-    expected = ["target_approval", "operation_result"]
+        expected = ["browser_open_receipt"]
+        if platform != "android":
+            expected.insert(0, "target_approval")
+        return expected
+    expected = (
+        ["operation_result"]
+        if action.startswith("android.")
+        else ["target_approval", "operation_result"]
+    )
     if (
         action in {"windows.screen.inspect", "windows.screen.ocr"}
         or action.startswith("android.screen.")
@@ -660,7 +667,7 @@ def queue_device_command(
         command_nonce=secrets.token_urlsafe(32),
         idempotency_key=idempotency_key,
         payload_digest=digest,
-        expected_evidence=_expected_evidence(action),
+        expected_evidence=_expected_evidence(action, device.platform),
         task_id=context.task_id,
         run_id=context.run_id,
         task_step_id=context.step_id,
@@ -748,13 +755,18 @@ def command_envelope(
         "task_step_id": command.task_step_id,
         "user_id": command.user_id,
     }
+    expected_digest = _payload_digest(digest_payload)
     if (
         required_scope != command.required_scope
         or safe_arguments.get("url", "") != command.target_url
-        or not hmac.compare_digest(
-            _payload_digest(digest_payload), command.payload_digest
-        )
     ):
+        raise DeviceProtocolError("The stored device command failed validation.")
+    if command.payload_digest == "LEGACY_PENDING":
+        command.payload_digest = expected_digest
+        db_session = object_session(command)
+        if db_session is not None:
+            db_session.flush()
+    elif not hmac.compare_digest(expected_digest, command.payload_digest):
         raise DeviceProtocolError("The stored device command failed validation.")
     return {
         "protocol_version": command.protocol_version,

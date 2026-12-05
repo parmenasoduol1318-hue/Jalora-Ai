@@ -17,15 +17,38 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+    mfa_code: str | None = Field(default=None, min_length=6, max_length=6)
 
 
 class RefreshRequest(BaseModel):
-    refresh_token: str = Field(min_length=1, max_length=256)
+    refresh_token: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str = Field(min_length=8, max_length=128)
+
+
+class DeleteAccountRequest(BaseModel):
+    current_password: str
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=16, max_length=256)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class MfaVerifyRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=6)
+
+
+class MfaDisableRequest(BaseModel):
+    current_password: str
+    code: str = Field(min_length=6, max_length=6)
 
 
 class TokenResponse(BaseModel):
@@ -97,6 +120,7 @@ class ConversationOut(BaseModel):
     id: str
     title: str
     project: str | None = None
+    locale_override: Literal["en", "sw"] | None = None
     archived: bool = False
     created_at: datetime
     updated_at: datetime
@@ -112,6 +136,7 @@ class ConversationCreate(BaseModel):
 class ConversationPatch(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=255)
     archived: bool | None = None
+    locale_override: Literal["en", "sw"] | None = None
 
 
 class MessageOut(BaseModel):
@@ -268,20 +293,19 @@ class VoiceSettings(BaseModel):
 class SettingsPatch(BaseModel):
     autonomy: int | None = Field(default=None, ge=0, le=4)
     tool_policies: dict[str, str] | None = None
-    notifications_enabled: bool | None = None
-    notification_sound: bool | None = None
-    schedule_alerts: bool | None = None
-    approval_alerts: bool | None = None
     memory_enabled: bool | None = None
     memory_retention_days: int | None = Field(default=None, gt=0, le=3650)
-    locale: str | None = Field(default=None, max_length=8)
+    locale: Literal["en", "sw"] | None = None
     voice: VoiceSettings | None = None
     response_length: str | None = Field(default=None, max_length=16)
     tone: str | None = Field(default=None, max_length=16)
     timezone: str | None = Field(default=None, max_length=64)
     preferred_provider: str | None = Field(default=None, max_length=32)
+    model_name: str | None = Field(default=None, max_length=128)
+    free_models_only: bool | None = None
+    manual_fallback: bool | None = None
+    local_model_only: bool | None = None
     disabled_providers: list[str] | None = None
-    enabled_local_providers: list[str] | None = None
 
     @field_validator("timezone")
     @classmethod
@@ -301,11 +325,6 @@ class SettingsPatch(BaseModel):
 class ProviderKeyPatch(BaseModel):
     provider: str = Field(min_length=1, max_length=32)
     api_key: str = Field(min_length=1, max_length=512)
-
-
-class ProviderKeySourcePatch(BaseModel):
-    provider: str = Field(min_length=1, max_length=32)
-    source: Literal["developer", "user"]
 
 
 class ProviderKeyOut(BaseModel):
@@ -332,10 +351,6 @@ class ModelsResponse(BaseModel):
 class SettingsOut(BaseModel):
     autonomy: int
     tool_policies: dict[str, str] = Field(default_factory=dict)
-    notifications_enabled: bool = False
-    notification_sound: bool = False
-    schedule_alerts: bool = True
-    approval_alerts: bool = True
     memory_enabled: bool = True
     memory_retention_days: int | None = None
     locale: str = "en"
@@ -345,12 +360,12 @@ class SettingsOut(BaseModel):
     tone: str = "professional"
     timezone: str = "Africa/Nairobi"
     preferred_provider: str = "auto"
+    model_name: str | None = None
+    free_models_only: bool = False
+    manual_fallback: bool = False
+    local_model_only: bool = False
     disabled_providers: list[str] = Field(default_factory=list)
-    enabled_local_providers: list[str] = Field(default_factory=list)
     provider_keys: list[str] = Field(default_factory=list)
-    provider_key_sources: dict[str, Literal["developer", "user"]] = Field(
-        default_factory=dict,
-    )
 
 
 # ---- memory ---------------------------------------------------------------

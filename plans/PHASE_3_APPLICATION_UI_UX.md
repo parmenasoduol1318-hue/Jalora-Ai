@@ -1,0 +1,55 @@
+# Phase 3 - Application UI, UX and Scrollytelling Tracker
+
+**Updated:** 2026-12-04
+**Current status:** PARTIALLY VERIFIED; FULL CHROMIUM RUN HAS ONE FLAKY TEST
+
+| Surface | Status | Evidence / remaining |
+|---|---|---|
+| Shared navy/emerald system | IMPLEMENTED BUT UNVERIFIED | Palette and reveal CSS exist; full UI inventory and design QA remain |
+| Keyboard/focus states | IMPLEMENTED | Global focus-visible outlines and disabled-control states added across controls |
+| Responsive primary navigation | FULLY IMPLEMENTED AND VERIFIED | Mobile navigation exposes a named landmark and current-page state, removes closed links from keyboard access, closes on Escape and restores focus; targeted Chromium acceptance passes. |
+| Real Estate | PARTIALLY IMPLEMENTED | CRM exposes follow-up activity history/logging and a stage editor backed by the authorized API; offers link to listing-specific enquiries and viewing leads can be filtered by listing. Property Management includes date/currency filters and a CSV rent-payment download with native-currency and truncation notices. Chromium acceptance covers agency-member invite/enquiry/stage/viewing/offer/follow-up and a separate public seeker discovering a published listing, submitting an enquiry and requesting a viewing. The overview shows role-specific metrics and permission-aware links; prominent workspace cards now route consumers/property seekers, tenants/renters, owners/landlords, property managers, and agents/agencies into their tasks. Discovery explicitly says listings come from Jalora's own marketplace and that external portals/MLS feeds are not connected in this deployment. Targeted persona/source-disclosure Chromium acceptance added; broader role-by-role visual QA and approved live property-feed integration remain. |
+| Chat | PARTIALLY IMPLEMENTED | Core chat shows localized guidance after 30 seconds without a reply, asking users to keep the chat open and avoid duplicate sends. Interrupted streams recover completed task results when available and show a terminal status on clean premature EOF. Direct SymPy execution emits a typed SSE event and the chat renders an accessible, localized status; the backend event regression and controlled Chromium display regression each pass. Controlled delayed-SSE and stream-recovery Chromium regressions pass 3/3. Premium conversation layout/task-result hierarchy still needs visual QA. |
+| Integrations | PARTIALLY IMPLEMENTED | Provider cards and browser panel now include a source-linked table inspector plus a saved website-login list with explicit remove confirmation. Saved credentials are clearly distinguished from live connected sessions. Full website connection state, expiry, provider permissions and account-creation handoff remain incomplete. |
+| Browser research inspection | PARTIALLY IMPLEMENTED | Integrations browser inspector previews structured tables and final source URLs. Extracted sources now persist as canonical task-step evidence and render as linked citations in task details; controlled multi-page Chromium/API acceptance verifies both page URLs and excerpts. The 63-test browser/research regression suite and React production build pass. Full live-model research acceptance remains. |
+| Dashboard | PARTIALLY IMPLEMENTED | Role-specific summaries and permission-aware section links now distinguish tenant rent/lease data, landlord/property-management summaries, agent/agency CRM counts, and seeker saved/recent activity. Chromium acceptance verifies agent lead/viewing navigation and tenant/owner workspace switching. Broader dashboard composition and visual QA remain. |
+| Documents/Settings/Tasks | PARTIALLY IMPLEMENTED | Working views exist; consistent visual audit remains |
+| Coding Workspace editor fallback | FULLY IMPLEMENTED AND VERIFIED | An accessible, editable text editor is shown while Monaco loads and remains usable after CDN initialization times out; English/Swahili status labels are provided. Chromium regression blocks the Monaco CDN and verifies API-persisted edits. The start-coding control is separately verified against a controlled SSE reply and exact request payload, so UI acceptance does not depend on a live model. React production build passes. |
+| Coding Workspace project-to-test workflow | FULLY IMPLEMENTED AND VERIFIED | Browser acceptance creates a project, demonstrates a failed pytest run, fixes the test, verifies the passing rerun and reloads project-scoped test history with both outputs intact. History includes execution metadata, safe rerun controls and owner isolation. Targeted Chromium acceptance passes; workspace project API tests pass 33/33. |
+| Coding Workspace responsive layout | FULLY IMPLEMENTED AND VERIFIED | Project toolbar wraps without clipping at desktop (1280px), tablet (768px) and mobile (390px) widths; regression checks editor dimensions, toolbar control bounds and page horizontal overflow. |
+| Primary workspace responsive layout | FULLY IMPLEMENTED AND VERIFIED | Real Estate, Creative Studio and Devices & access were opened at desktop (1280px), tablet (768px) and mobile (390px); a browser regression confirms their page shell does not horizontally overflow. |
+| Media/visualization workspaces | IMPLEMENTED AND VERIFIED | Image, video, data visualization and 3D tabs exist; React production build passes |
+| Creative Studio clarity | IMPLEMENTED | Separate Tables & Charts, 3D Data Charts and 3D Model Viewer workspaces; model upload/load/inspect/empty-state guidance and 3D chart axis explanation |
+| Organisation workspace | IMPLEMENTED | Organisation & Teams view exposes organization selection, member list, role management and authenticated invitations |
+| Organization operational controls | IMPLEMENTED AND VERIFIED | Member email search, status/role filters, 50-row pagination, invitation delivery/cancel/resend feedback, profile editing, suspension/removal/transfer and audit controls; 46 focused phase tests pass |
+| Devices and automation control center | IMPLEMENTED BUT UNVERIFIED END TO END | Paired-device, heartbeat, poller, scope and command-history UI includes last-known location display; Android pairing routes `location.report` through the native companion and explains approximate-location consent. APK 0.2.3 launches on model 25078RA3EA, but notification and location runtime permissions are denied, so real reporting and persistent-service behavior remain unverified. |
+| Windows companion status clarity | IMPLEMENTED BUT UNVERIFIED | Device UI continues to separate registration, heartbeat and screen-poller health; standalone Windows browser polling is not represented as native screen/application control |
+| Interactive tables and 3D controls | IMPLEMENTED | Sort/search table preview, CSV download, Three.js rotate/zoom/pan, wireframe, lighting, reset-camera and mobile touch controls exist |
+| Real Estate renewal interface | IMPLEMENTED AND VERIFIED | Renewal-status panel uses verified API data and 27/27 Real Estate tests plus final React production build pass |
+| Real Estate maintenance controls | IMPLEMENTED AND VERIFIED | Lease-linked category controls and maintenance history workflows integrated in Property Management; 28/28 Real Estate tests and production build pass |
+| Scroll-frame reliability | IMPLEMENTED | Sticky scrollytelling frames now report loading, loaded and error states with polite status announcements |
+| Reusable scroll reveal | IMPLEMENTED AND VERIFIED | Added ScrollReveal with IntersectionObserver, stagger support, GPU-friendly opacity/transform transitions and reduced-motion fallback |
+| Sticky scroll stage | IMPLEMENTED AND VERIFIED | Added StickyScrollStage with RAF-throttled scroll progress, sticky desktop copy, static mobile layout and reduced-motion fallback; connected to Organisation workspace |
+| Organization sticky-stage scroll progress | FULLY IMPLEMENTED AND VERIFIED | The stage listens to its actual scrolling `.content` ancestor, updates progress while that panel scrolls, and honors reduced motion; Playwright verifies progress changes after creating an organization and scrolling the panel. |
+| Scrollytelling | PARTIALLY IMPLEMENTED | The organization sticky stage is integrated and verified; the canvas/image-sequence component is not connected to a product section, and real assets plus broader viewport acceptance remain. |
+
+## Final pre-deployment reconciliation
+
+- Historical isolated Chromium result: 76 passed. A fresh 80-test rerun
+  completed with 74 passed and 6 failed. Auth failures were stale E2E
+  expectations for localStorage refresh tokens, while the implementation
+  correctly uses HttpOnly cookies and rotates access tokens. The browser
+  tests now exercise cookie refresh/revocation and pass in isolation. Three
+  chat cases timed out during suite setup but pass together in isolation.
+  Final full Chromium run with CI retries exited 0: 79 passed, 1 flaky. A
+  math-copy test timed out once and passed on retry; fully stable UI acceptance
+  remains open. The math-copy test passed 3/3 additional isolated repeats.
+- Public property discovery, role workspaces, responsive primary navigation,
+  organization scroll progress and Monaco fallback are included in browser evidence.
+- React production build passed with existing dynamic-import and bundle-size warnings.
+- Broader visual design QA, real image/video scrollytelling assets, performance
+  measurement and independent accessibility review remain before Phase 3 acceptance.
+
+Current UI acceptance: React production build passes. Follow-up testing found the agent profile save invalidated an in-flight Real Estate load without starting a replacement, leaving capabilities/navigation unset. Saving the profile now reloads the workspace. The agency lead/viewing/offer/follow-up workflow passes while market intelligence is forced to HTTP 503; public-seeker discovery/enquiry/viewing passes separately. Idea Projects archive/reopen passes after its request-order fix. Auth persistence passes 3/3 with HttpOnly-cookie assertions; the three chat cases that timed out during the earlier full suite pass together in isolation. The final full suite with CI retries exited 0 with 79 passed and 1 flaky; the math-copy test also passed 3/3 isolated repeats. Visual QA, performance measurement and independent accessibility review remain before Phase 3 acceptance.
+
+Latest continuation verification: React production build passes; isolated agency workflow with simulated market-data failure and public-seeker workflow pass (2 Real Estate scenarios); Idea Projects archive/reopen passes; auth persistence passes 3/3; the three chat tests that timed out in the earlier full run pass in isolation; and the math-copy test passes 3/3 isolated repeats. The final full CI-retry suite exited 0 with 79 passed and 1 flaky. The 0.2.3 Android app is installed and starts without the prior accessibility-service crash. Location display, scoped pairing and native collection are implemented; owner-approved runtime permissions and real physical location reporting remain unverified.

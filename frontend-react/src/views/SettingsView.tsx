@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api } from "../lib/api";
+import { api, deleteAccount, exportAccountData } from "../lib/api";
 import { ProviderLogo } from "../components/ProviderLogos";
 import type { Locale } from "../lib/i18n";
 import type { AppSettings, VoiceSettings, ModelInfo } from "../lib/types";
@@ -8,18 +8,17 @@ import { listVoices } from "../lib/voice";
 type ProviderInfo = {
   model: string;
   configured: boolean;
+  jalora_key_configured?: boolean;
+  user_key_configured?: boolean;
+  local_only?: boolean;
   keyless: boolean;
   disabled: boolean;
   usable: boolean;
-  has_user_key?: boolean;
-  developer_key_available?: boolean;
-  credential_source?: "developer" | "user" | null;
 };
 type ProvidersResponse = { providers: Record<string, ProviderInfo> };
 
 /* Providers that run locally and do not need (or accept) an API key. */
 const KEYLESS_PROVIDERS = new Set(["ollama", "lmstudio", "jan"]);
-const OPT_IN_LOCAL_PROVIDERS = new Set(["ollama", "lmstudio"]);
 
 /* Dashboard / credit-balance pages for every provider — used by the
    "Open dashboard" link so users can see their key status / usage / credits. */
@@ -31,11 +30,11 @@ const PROVIDER_DASHBOARD_URLS: Record<string, string> = {
   groq: "https://console.groq.com/keys",
   mistral: "https://console.mistral.ai/api-keys",
   openrouter: "https://openrouter.ai/keys",
+  nvidia: "https://build.nvidia.com/",
   cohere: "https://dashboard.cohere.com/api-keys",
-  cerebras: "https://platform.cerebras.ai/api-keys",
+  cerebras: "https://cloud.cerebras.ai/",
   perplexity: "https://www.perplexity.ai",
   poolside: "https://platform.poolside.ai/",
-  nvidia: "https://build.nvidia.com/",
   copilot: "https://github.com/settings/tokens",
   codex: "https://platform.openai.com/api-keys",
   lmstudio: "http://localhost:1234",
@@ -47,8 +46,7 @@ const PROVIDER_DASHBOARD_URLS: Record<string, string> = {
 const KEY_REQUIRED_PROVIDERS = new Set([
   "openai", "anthropic", "google", "deepseek", "groq", "mistral",
   "openrouter", "cohere", "cerebras", "perplexity",
-  "poolside",
-  "nvidia",
+  "poolside", "nvidia",
   "copilot", "codex",
 ]);
 
@@ -67,10 +65,17 @@ export function SettingsView({
   const [healthData, setHealthData] = useState<Record<string, unknown> | null>(null);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>(listVoices);
   const [providerKeys, setProviderKeys] = useState<Set<string>>(new Set());
+  const [mfaEnabled, setMfaEnabled] = useState(false);
+  const [mfaProvisionUri, setMfaProvisionUri] = useState("");
+  const [mfaCode, setMfaCode] = useState("");
 
   /* Which provider is currently being connected via the modal dialog. */
   const [connectProvider, setConnectProvider] = useState<string | null>(null);
+  const [connectMode, setConnectMode] = useState<"choose" | "personal">("choose");
   const [apiKeyInput, setApiKeyInput] = useState("");
+  const hasConfiguredLocalProvider = ["ollama", "lmstudio", "jan"].some(
+    (name) => providers[name]?.usable,
+  );
 
   useEffect(() => {
     const synth = typeof window !== "undefined" && "speechSynthesis" in window
@@ -85,15 +90,17 @@ export function SettingsView({
 
   const load = async () => {
     try {
-      const [prov, prefs, health] = await Promise.all([
+      const [prov, prefs, health, mfa] = await Promise.all([
         api<ProvidersResponse>("/api/providers"),
         api<AppSettings>("/api/settings"),
         api<Record<string, unknown>>("/api/health"),
+        api<{ enabled: boolean }>("/api/auth/mfa"),
       ]);
       setProviders(prov.providers);
       setSettings(prefs);
       setProviderKeys(new Set(prefs.provider_keys ?? []));
       setHealthData(health);
+      setMfaEnabled(mfa.enabled);
     } catch (err) {
       onToast((err as Error).message, true);
     }
@@ -108,12 +115,50 @@ export function SettingsView({
     try {
       const next = await api<AppSettings>("/api/settings", { method: "PATCH", body });
       setSettings(next);
-      window.dispatchEvent(new Event("jalora:settings-changed"));
       if (okMsg) onToast(okMsg);
       return true;
     } catch (err) {
       onToast((err as Error).message, true);
       return false;
+    }
+  };
+
+  const setupMfa = async () => {
+    try {
+      const result = await api<{ provision_uri: string }>("/api/auth/mfa/setup", { method: "POST" });
+      setMfaProvisionUri(result.provision_uri);
+      onToast("Authenticator setup started");
+    } catch (err) {
+      onToast((err as Error).message || "MFA setup failed", true);
+    }
+  };
+
+  const verifyMfa = async () => {
+    try {
+      await api("/api/auth/mfa/verify", { method: "POST", body: { code: mfaCode } });
+      setMfaEnabled(true);
+      setMfaProvisionUri("");
+      setMfaCode("");
+      onToast("Authenticator enabled");
+    } catch (err) {
+      onToast((err as Error).message || "MFA verification failed", true);
+    }
+  };
+
+  const disableMfa = async () => {
+    const password = window.prompt("Enter your current password to disable MFA");
+    if (!password) return;
+    const code = window.prompt("Enter your authenticator code");
+    if (!code) return;
+    try {
+      await api("/api/auth/mfa/disable", {
+        method: "POST",
+        body: { current_password: password, code },
+      });
+      setMfaEnabled(false);
+      onToast("Authenticator disabled");
+    } catch (err) {
+      onToast((err as Error).message || "MFA disable failed", true);
     }
   };
 
@@ -140,20 +185,8 @@ export function SettingsView({
     const next = disable
       ? Array.from(new Set([...current, name]))
       : current.filter((n) => n !== name);
-    const body: Record<string, unknown> = { disabled_providers: next };
-    if (OPT_IN_LOCAL_PROVIDERS.has(name)) {
-      const enabled = new Set(settings.enabled_local_providers ?? []);
-      if (disable) enabled.delete(name);
-      else enabled.add(name);
-      body.enabled_local_providers = ["ollama", "lmstudio"].filter((provider) =>
-        enabled.has(provider),
-      );
-      if (disable && settings.preferred_provider === name) {
-        body.preferred_provider = "auto";
-      }
-    }
     const ok = await patchSettings(
-      body,
+      { disabled_providers: next },
       disable ? t("providerDisconnected") : t("providerReconnected"),
     );
     if (ok) await load();
@@ -184,15 +217,56 @@ export function SettingsView({
     }
   };
 
-  const chooseProviderKeySource = async (
-    provider: string,
-    source: "developer" | "user",
-  ) => {
+  const openProviderKeyDialog = (provider: string) => {
+    setConnectProvider(provider);
+    setConnectMode(
+      hasJaloraProviderKey(provider) || providerKeys.has(provider) ? "choose" : "personal",
+    );
+    setApiKeyInput("");
+  };
+
+  const hasJaloraProviderKey = (provider: string) => {
+    const info = providers[provider];
+    return info?.jalora_key_configured
+      ?? Boolean(info?.configured && !info.user_key_configured && !providerKeys.has(provider));
+  };
+
+  const useSavedPersonalKey = async (provider: string) => {
+    if (!settings || !providerKeys.has(provider)) return;
     try {
-      await api("/api/settings/provider-key-source", {
+      const disabled = (settings.disabled_providers ?? []).filter((name) => name !== provider);
+      const updated = await api<AppSettings>("/api/settings", {
         method: "PATCH",
-        body: { provider, source },
+        body: { disabled_providers: disabled },
       });
+      setSettings(updated);
+      setConnectProvider(null);
+      onToast(t("personalKeyEnabled"));
+      await load();
+    } catch (err) {
+      onToast((err as Error).message, true);
+    }
+  };
+
+  const useJaloraProviderKey = async (provider: string) => {
+    if (!hasJaloraProviderKey(provider) || !settings) {
+      onToast(t("jaloraKeyUnavailable"), true);
+      return;
+    }
+
+    try {
+      if (providerKeys.has(provider)) {
+        await api(`/api/settings/provider-key/${provider}`, { method: "DELETE" });
+      }
+      const disabled = (settings.disabled_providers ?? []).filter((name) => name !== provider);
+      const updated = await api<AppSettings>("/api/settings", {
+        method: "PATCH",
+        body: { disabled_providers: disabled },
+      });
+      setSettings(updated);
+      setConnectProvider(null);
+      setApiKeyInput("");
+      onToast(t("jaloraKeyEnabled"));
       await load();
     } catch (err) {
       onToast((err as Error).message, true);
@@ -255,9 +329,6 @@ export function SettingsView({
     // eslint-disable-next-line react/hooks/exhaustive-deps
   }, [settings?.lmstudio_base_url]);
 
-  const needsApiKey = (name: string): boolean =>
-    KEY_REQUIRED_PROVIDERS.has(name) && !providerKeys.has(name);
-
   return (
     <>
       <div className="view-header">
@@ -266,11 +337,7 @@ export function SettingsView({
       <div className="panel">
         <h3>{t("providers")}</h3>
         <div className="provider-list">
-          {Object.entries(providers).map(([name, info]) => {
-            const hasKey = providerKeys.has(name);
-            const hasProviderConfig = info.configured;
-            const usable = !info.disabled && info.usable;
-            return (
+          {Object.entries(providers).map(([name, info]) => (
             <div key={name} className="provider-row">
               <div>
                 <div className="name">
@@ -279,20 +346,25 @@ export function SettingsView({
                 </div>
                 <div className="model">{info.model}</div>
               </div>
-              <span className={`badge ${usable ? "ok" : info.disabled ? "warn" : ""}`}>
-                {usable && info.credential_source === "user"
-                  ? t("personalProviderKey")
-                  : usable && info.credential_source === "developer"
-                    ? t("developerProviderKey")
-                    : usable
+              {(() => {
+                const hasKey = providerKeys.has(name);
+                const usable = !info.disabled && (info.usable || hasKey);
+                const localOnly = info.local_only || name === "ollama" || name === "lmstudio";
+                return (
+                  <span className={`badge ${usable ? "ok" : info.disabled ? "warn" : ""}`}>
+                    {localOnly && !info.disabled
+                      ? t("localOnly")
+                      : usable
                       ? t("configured")
                       : info.disabled
                         ? t("disabled")
                         : t("notConfigured")}
-              </span>
+                  </span>
+                );
+              })()}
 
-              {/* Keyless local provider: open dashboard / usage page */}
-              {info.keyless && KEYLESS_PROVIDERS.has(name) ? (
+              {/* Ollama and LM Studio are local runtimes, not account connections. */}
+              {info.keyless && KEYLESS_PROVIDERS.has(name) && name === "jan" ? (
                 <button className="btn small" onClick={() => openDashboard(name)}>
                   {t("openDashboard")}
                 </button>
@@ -301,43 +373,24 @@ export function SettingsView({
               {/* User has stored a per-user key: allow removal */}
               {providerKeys.has(name) ? (
                 <button className="btn small danger" onClick={() => removeProviderKey(name)}>
-                  {t("removePersonalKey")}
+                  {t("disconnectProvider")}
                 </button>
               ) : null}
 
-              {KEY_REQUIRED_PROVIDERS.has(name)
-                && info.credential_source !== "developer" ? (
-                <button
-                  className="btn small"
-                  disabled={!info.developer_key_available}
-                  onClick={() => chooseProviderKeySource(name, "developer")}
-                >
-                  {info.developer_key_available
-                    ? t("useDeveloperKey")
-                    : t("developerKeyUnavailable")}
-                </button>
-              ) : null}
-
-              {hasKey && info.credential_source !== "user" ? (
-                <button
-                  className="btn small"
-                  onClick={() => chooseProviderKeySource(name, "user")}
-                >
-                  {t("usePersonalKey")}
-                </button>
-              ) : null}
-
-              {needsApiKey(name) ? (
+              {/* Cloud providers can use a Jalora key or the user's own key. */}
+              {KEY_REQUIRED_PROVIDERS.has(name) && !info.local_only ? (
                 <button
                   className="btn small primary"
-                  onClick={() => { setConnectProvider(name); setApiKeyInput(""); }}
+                  onClick={() => openProviderKeyDialog(name)}
                 >
-                  {t("addPersonalKey")}
+                  {providerKeys.has(name) || info.jalora_key_configured || info.configured
+                    ? t("manageProviderKey")
+                    : t("connectProvider")}
                 </button>
               ) : null}
 
-              {/* Disconnect controls whether this provider may be used, independent of key source. */}
-              {hasProviderConfig ? (
+              {/* Disconnect only changes this account's routing preference. */}
+              {!info.local_only && (info.configured || providerKeys.has(name)) ? (
                 info.disabled ? (
                   <button className="btn small" onClick={() => toggleProvider(name, false)}>
                     {t("reconnectProvider")}
@@ -349,8 +402,7 @@ export function SettingsView({
                 )
               ) : null}
             </div>
-          );
-          })}
+          ))}
         </div>
 
         {/* LM Studio local provider configuration */}
@@ -419,7 +471,6 @@ export function SettingsView({
             id="autonomy-select"
             value={settings ? String(settings.autonomy) : ""}
             onChange={(e) => patchSettings({ autonomy: Number(e.target.value) }, t("autonomyUpdated"))}
-            disabled={!settings}
           >
             <option value="0">{t("auto0")}</option>
             <option value="1">{t("auto1")}</option>
@@ -427,7 +478,6 @@ export function SettingsView({
             <option value="3">{t("auto3")}</option>
             <option value="4">{t("auto4")}</option>
           </select>
-          <p className="hint">{t("autonomyHint")}</p>
         </div>
 
         <h3>{t("toolPolicies")}</h3>
@@ -577,14 +627,67 @@ export function SettingsView({
             <option value="deepseek">DeepSeek</option>
             <option value="mistral">Mistral</option>
             <option value="openrouter">OpenRouter</option>
+            <option value="nvidia">NVIDIA NIM</option>
             <option value="lmstudio">LMStudio</option>
             <option value="jan">Jan.ai</option>
             <option value="cohere">Cohere</option>
             <option value="cerebras">Cerebras</option>
-            <option value="nvidia">NVIDIA</option>
             <option value="perplexity">Perplexity</option>
             <option value="ollama">Ollama</option>
           </select>
+        </div>
+        <div className="pref-field">
+          <label>{t("prefModel")}</label>
+          <input
+            type="text"
+            value={settings?.model_name ?? ""}
+            placeholder="e.g. openai/gpt-oss-120b"
+            onChange={(e) => {
+              const value = e.target.value;
+              setSettings((current) => current
+                ? { ...current, model_name: value || null }
+                : current);
+            }}
+            onBlur={(e) => {
+              void patchSettings({ model_name: e.target.value.trim() || null });
+            }}
+          />
+        </div>
+        <div className="pref-field">
+          <label>
+            <input
+              type="checkbox"
+              checked={Boolean(settings?.free_models_only)}
+              onChange={(e) => patchSettings({ free_models_only: e.target.checked })}
+            />
+            {t("prefFreeOnly")}
+          </label>
+        </div>
+        <div className="pref-field">
+          <label>
+            <input
+              type="checkbox"
+              checked={Boolean(settings?.manual_fallback)}
+              onChange={(e) => patchSettings({ manual_fallback: e.target.checked })}
+            />
+            {t("prefManualFallback")}
+          </label>
+        </div>
+        <div className="pref-field">
+          <label>
+            <input
+              type="checkbox"
+              checked={Boolean(settings?.local_model_only)}
+              onChange={(e) => patchSettings({
+                local_model_only: e.target.checked,
+              }, "Preferences saved")}
+            />
+            {t("localModelOnly")}
+          </label>
+          <small>{t("localModelOnlyHelp")}</small>
+          {settings?.local_model_only && !hasConfiguredLocalProvider && (
+            <small role="alert">{t("localModelUnavailable")}</small>
+          )}
         </div>
       {/* Appearance — theme toggle (spec §settings-audit) */}
         <h3>{t("appearanceTitle")}</h3>
@@ -652,33 +755,7 @@ export function SettingsView({
           <label>{t("notifDesktop")}</label>
           <select
             value={settings?.notifications_enabled ? "on" : "off"}
-            disabled={!settings}
-            onChange={async (e) => {
-              const enabled = e.target.value === "on";
-              if (enabled) {
-                if (!("Notification" in window)) {
-                  onToast(t("notificationUnsupported"), true);
-                  return;
-                }
-                try {
-                  const permission = await window.Notification.requestPermission();
-                  if (permission !== "granted") {
-                    onToast(t("notificationPermissionDenied"), true);
-                    return;
-                  }
-                } catch (err) {
-                  onToast(
-                    `${t("notificationPermissionDenied")} ${(err as Error).message}`,
-                    true,
-                  );
-                  return;
-                }
-              }
-              await patchSettings(
-                { notifications_enabled: enabled },
-                t("preferencesSaved"),
-              );
-            }}
+            onChange={(e) => patchSettings({ notifications_enabled: e.target.value === "on" }, "Preferences saved")}
           >
             <option value="on">{t("enabled")}</option>
             <option value="off">{t("disabled")}</option>
@@ -688,8 +765,7 @@ export function SettingsView({
           <label>{t("notifSound")}</label>
           <select
             value={settings?.notification_sound ? "on" : "off"}
-            disabled={!settings}
-            onChange={(e) => patchSettings({ notification_sound: e.target.value === "on" }, t("preferencesSaved"))}
+            onChange={(e) => patchSettings({ notification_sound: e.target.value === "on" }, "Preferences saved")}
           >
             <option value="on">{t("enabled")}</option>
             <option value="off">{t("disabled")}</option>
@@ -699,8 +775,7 @@ export function SettingsView({
           <label>{t("notifSchedule")}</label>
           <select
             value={settings?.schedule_alerts ? "on" : "off"}
-            disabled={!settings}
-            onChange={(e) => patchSettings({ schedule_alerts: e.target.value === "on" }, t("preferencesSaved"))}
+            onChange={(e) => patchSettings({ schedule_alerts: e.target.value === "on" }, "Preferences saved")}
           >
             <option value="on">{t("enabled")}</option>
             <option value="off">{t("disabled")}</option>
@@ -710,8 +785,7 @@ export function SettingsView({
           <label>{t("notifApproval")}</label>
           <select
             value={settings?.approval_alerts ? "on" : "off"}
-            disabled={!settings}
-            onChange={(e) => patchSettings({ approval_alerts: e.target.value === "on" }, t("preferencesSaved"))}
+            onChange={(e) => patchSettings({ approval_alerts: e.target.value === "on" }, "Preferences saved")}
           >
             <option value="on">{t("enabled")}</option>
             <option value="off">{t("disabled")}</option>
@@ -723,10 +797,48 @@ export function SettingsView({
         <div className="provider-list">
           <div className="provider-row">
             <div>
+              <div className="name">Two-factor authentication</div>
+              <div className="model">{mfaEnabled ? "Enabled" : "Disabled"}</div>
+              {mfaProvisionUri && (
+                <div className="model" style={{ maxWidth: 420, wordBreak: "break-all" }}>
+                  Add this setup URI to an authenticator app: {mfaProvisionUri}
+                </div>
+              )}
+            </div>
+            {mfaEnabled ? (
+              <button className="btn small danger" onClick={disableMfa}>Disable</button>
+            ) : mfaProvisionUri ? (
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  placeholder="6-digit code"
+                  value={mfaCode}
+                  onChange={(event) => setMfaCode(event.target.value)}
+                />
+                <button className="btn small" onClick={verifyMfa}>Verify</button>
+              </div>
+            ) : (
+              <button className="btn small" onClick={setupMfa}>Set up</button>
+            )}
+          </div>
+          <div className="provider-row">
+            <div>
               <div className="name">{t("privacyDataExport")}</div>
               <div className="model">{t("privacyKeyStorage")}</div>
             </div>
-            <button className="btn small" onClick={() => onToast(t("somethingWrong"))}>
+            <button
+              className="btn small"
+              onClick={async () => {
+                try {
+                  await exportAccountData();
+                  onToast(t("exportData"));
+                } catch (err) {
+                  onToast((err as Error).message || t("somethingWrong"), true);
+                }
+              }}
+            >
               {t("exportData")}
             </button>
           </div>
@@ -735,53 +847,116 @@ export function SettingsView({
               <div className="name">{t("prefMemory")}</div>
               <div className="model">{t("prefMemoryPersist")}</div>
             </div>
-            <button className="btn small" onClick={() => onToast(t("somethingWrong"))}>
+            <button
+              className="btn small"
+              onClick={async () => {
+                if (!window.confirm(t("clearAction"))) return;
+                try {
+                  await api<{ success: boolean; deleted: number }>("/api/memory", { method: "DELETE" });
+                  onToast(t("clearAction"));
+                } catch (err) {
+                  onToast((err as Error).message || t("somethingWrong"), true);
+                }
+              }}
+            >
               {t("clearAction")}
+            </button>
+          </div>
+          <div className="provider-row">
+            <div>
+              <div className="name">{t("privacyDelete")}</div>
+              <div className="model">{t("privacyKeyStorage")}</div>
+            </div>
+            <button
+              className="btn small danger"
+              onClick={async () => {
+                if (!window.confirm(t("privacyDelete"))) return;
+                const password = window.prompt(t("privacyDelete"));
+                if (!password) return;
+                try {
+                  await deleteAccount(password);
+                  window.location.reload();
+                } catch (err) {
+                  onToast((err as Error).message || t("somethingWrong"), true);
+                }
+              }}
+            >
+              {t("privacyDelete")}
             </button>
           </div>
         </div>
       </div>
 
-      {/* Connect dialog — per-user API key entry */}
+      {/* Select the provider-key source, or enter a personal key. */}
       {connectProvider && (
         <div className="modal-backdrop" onClick={() => setConnectProvider(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <h3>{t("connectToProvider").replace("{provider}", connectProvider)}</h3>
-            <p>{t("apiKeyRequired")}</p>
-            {(connectProvider === "google" || connectProvider === "groq")
-              && providers[connectProvider]?.configured ? (
-                <p className="hint">{t("providerKeyFallback")}</p>
-              ) : null}
-            {PROVIDER_DASHBOARD_URLS[connectProvider] ? (
-              <p>
-                <a
-                  href={PROVIDER_DASHBOARD_URLS[connectProvider]}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  {t("getApiKey")}
-                </a>
-              </p>
-            ) : null}
-            <input
-              type="password"
-              value={apiKeyInput}
-              onChange={(e) => setApiKeyInput(e.target.value)}
-              placeholder={t("apiKeyPlaceholder")}
-              className="api-key-input"
-            />
-            <p className="hint">{t("keyStored")}</p>
-            <div className="row gap">
-              <button className="btn" onClick={() => setConnectProvider(null)}>
-                {t("cancel")}
-              </button>
-              <button
-                className="btn primary"
-                onClick={() => connectProviderKey(connectProvider)}
-              >
-                {t("save")}
-              </button>
-            </div>
+            {connectMode === "choose" ? (
+              <>
+                <p>{t("chooseProviderKeySource")}</p>
+                <div className="row gap">
+                  {hasJaloraProviderKey(connectProvider) ? (
+                    <button
+                      className="btn primary"
+                      onClick={() => useJaloraProviderKey(connectProvider)}
+                    >
+                      {t("useJaloraKey")}
+                    </button>
+                  ) : null}
+                  {providerKeys.has(connectProvider) ? (
+                    <button className="btn primary" onClick={() => useSavedPersonalKey(connectProvider)}>
+                      {t("useSavedPersonalKey")}
+                    </button>
+                  ) : null}
+                  <button className="btn" onClick={() => setConnectMode("personal")}>
+                    {providerKeys.has(connectProvider) ? t("replacePersonalKey") : t("usePersonalKey")}
+                  </button>
+                  <button className="btn" onClick={() => setConnectProvider(null)}>
+                    {t("cancel")}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p>{t("apiKeyRequired")}</p>
+                {PROVIDER_DASHBOARD_URLS[connectProvider] ? (
+                  <p>
+                    <a
+                      href={PROVIDER_DASHBOARD_URLS[connectProvider]}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {t("getApiKey")}
+                    </a>
+                  </p>
+                ) : null}
+                <input
+                  type="password"
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder={t("apiKeyPlaceholder")}
+                  className="api-key-input"
+                />
+                <p className="hint">{t("keyStored")}</p>
+                <div className="row gap">
+                  {hasJaloraProviderKey(connectProvider) ? (
+                    <button className="btn" onClick={() => setConnectMode("choose")}>
+                      {t("back")}
+                    </button>
+                  ) : null}
+                  <button className="btn" onClick={() => setConnectProvider(null)}>
+                    {t("cancel")}
+                  </button>
+                  <button
+                    className="btn primary"
+                    onClick={() => connectProviderKey(connectProvider)}
+                  >
+                    {t("save")}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

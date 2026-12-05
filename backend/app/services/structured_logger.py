@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from functools import wraps
 from typing import Any, Callable
 
+from app.services.audit import redact
+
 # Default request ID for non-web operations
 _global_request_id: str | None = None
 
@@ -25,13 +27,13 @@ class JSONFormatter(logging.Formatter):
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact(record.getMessage()),
             "request_id": _global_request_id,
         }
         
         # Add exception info if present
         if record.exc_info:
-            log_obj["exception"] = self.formatException(record.exc_info)
+            log_obj["exception"] = redact(self.formatException(record.exc_info))
         
         # Add extra fields
         for key, value in record.__dict__.items():
@@ -41,7 +43,8 @@ class JSONFormatter(logging.Formatter):
                           "thread", "threadName", "processName", "process",
                           "getMessage", "exc_info", "exc_text", "stack_info",
                           "timestamp", "level", "message", "request_id"):
-                log_obj[key] = value
+                redacted_extra = redact({key: value})
+                log_obj[key] = redacted_extra[key]
         
         return json.dumps(log_obj, default=str, separators=(",", ":"))
 
@@ -114,7 +117,7 @@ class RequestLogger:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.latency = (time.perf_counter() - self.start_time) * 1000 if self.start_time else 0
         if exc_val:
-            self.error = str(exc_val)
+            self.error = str(redact(str(exc_val)))
         clear_request_id()
         
         # Log the structured event

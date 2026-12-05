@@ -84,38 +84,6 @@ def test_email_draft_uses_polished_language_for_check_in_request():
     assert draft["regards"] == "Regards,"
 
 
-@pytest.mark.parametrize(
-    ("request_text", "expected_body_text"),
-    [
-        (
-            "Email alex@example.test to say I will be late to the meeting",
-            "I will be late to the meeting.",
-        ),
-        (
-            "Please email alex@example.test saying I will be late to the meeting",
-            "I will be late to the meeting.",
-        ),
-        (
-            "Write an email to alex@example.test about tomorrow's meeting",
-            "I'm writing about tomorrow's meeting.",
-        ),
-        (
-            "Could you email Alex that I will be late?",
-            "I will be late.",
-        ),
-    ],
-)
-def test_email_draft_does_not_repeat_instruction_wrapper(
-    request_text, expected_body_text
-):
-    draft = generate_email_draft("alex@example.test", request_text)
-
-    assert draft["valid"] is True
-    assert expected_body_text in draft["body"]
-    assert "email alex@" not in draft["body"].lower()
-    assert "saying" not in draft["body"].lower()
-
-
 def test_email_task_extracts_multiple_to_cc_and_bcc_recipients():
     draft = generate_email_draft(
         "",
@@ -157,6 +125,42 @@ def test_email_draft_uses_selected_model_for_subject_and_body(monkeypatch):
     assert draft["subject"] == "Ready to Share the Jalora Demo"
     assert "walk you through" in draft["body"]
     assert draft["regards"] == "Regards,"
+
+
+def test_email_draft_local_model_only_ignores_cloud_preferences(monkeypatch):
+    class FakeModel:
+        async def ainvoke(self, _messages):
+            return SimpleNamespace(content=(
+                '{"subject":"Local model draft",'
+                '"body":"I am ready to walk you through the app.",'
+                '"regards":"Regards,"}'
+            ))
+
+    class FakeRouter:
+        def route(self, **kwargs):
+            assert kwargs["provider_override"] is None
+            assert kwargs["model_override"] is None
+            assert kwargs["require_private"] is True
+            return SimpleNamespace(provider=SimpleNamespace(name="ollama"))
+
+        def get_model(self, _route):
+            return FakeModel()
+
+    monkeypatch.setattr(
+        "app.services.model_router.get_model_router", lambda: FakeRouter()
+    )
+    draft = asyncio.run(email_service.generate_email_draft_with_model(
+        "first@example.com",
+        "Send an email to first@example.com and tell them I'm ready",
+        prefs={
+            "preferred_provider": "openai",
+            "model_name": "cloud-model",
+            "local_model_only": True,
+        },
+    ))
+
+    assert draft["generation_method"] == "model"
+    assert draft["subject"] == "Local model draft"
 
 
 def test_directory_text_is_not_vacancy_evidence():

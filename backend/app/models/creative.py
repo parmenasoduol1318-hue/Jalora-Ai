@@ -30,7 +30,7 @@ from app.database.base import Base
 
 
 def _utcnow() -> datetime.datetime:
-    return datetime.datetime.utcnow()
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
 
 
 class CreativeProject(Base):

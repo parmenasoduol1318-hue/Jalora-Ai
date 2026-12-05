@@ -313,7 +313,13 @@ def test_exec_scoped_to_project(client):
                      params={"project_id": a}, headers=headers)
     assert ok.status_code == 200
     assert ok.json()["ok"] is True
+    assert ok.json()["exit_code"] == 0
+    assert isinstance(ok.json()["duration_ms"], int)
+    assert ok.json()["duration_ms"] >= 0
     assert "proj-output" in ok.json()["stdout"]
+    assert ok.json()["stderr"] == ""
+    assert ok.json()["timed_out"] is False
+    assert ok.json()["truncated"] is False
 
     # the same command in another project cannot see the file
     miss = client.post("/api/workspace/exec",
@@ -321,6 +327,8 @@ def test_exec_scoped_to_project(client):
                        params={"project_id": _session(client, headers)}, headers=headers)
     assert miss.status_code == 200
     assert miss.json()["ok"] is False
+    assert miss.json()["exit_code"] != 0
+    assert isinstance(miss.json()["duration_ms"], int)
     assert "runme.py" in miss.json()["stderr"]
 
 
@@ -331,6 +339,73 @@ def test_exec_allowlist_still_enforced(client):
                        headers=headers)
     assert resp.status_code == 400
     assert resp.json()["error"]["code"] == "COMMAND_NOT_ALLOWED"
+
+
+def test_test_run_history_persists_results_and_is_owner_scoped(client):
+    headers, _ = _user(client, "ws_test_history@test.com")
+    project_id = _session(client, headers, "Test history project")
+    failing = (
+        "def test_real_failure_is_recorded():\n"
+        "    assert 1 == 2\n"
+    )
+    created = client.post(
+        "/api/workspace/file",
+        json={"path": "test_history.py", "content": failing},
+        params={"project_id": project_id},
+        headers=headers,
+    )
+    assert created.status_code == 201, created.text
+
+    failed_run = client.post(
+        "/api/workspace/exec",
+        json={"argv": ["pytest", "-q"]},
+        params={"project_id": project_id},
+        headers=headers,
+    )
+    assert failed_run.status_code == 200, failed_run.text
+    assert failed_run.json()["exit_code"] == 1
+
+    passing = (
+        "def test_real_failure_is_fixed():\n"
+        "    assert 1 == 1\n"
+    )
+    updated = client.put(
+        "/api/workspace/file",
+        json={"path": "test_history.py", "content": passing},
+        params={"project_id": project_id},
+        headers=headers,
+    )
+    assert updated.status_code == 200, updated.text
+
+    passing_run = client.post(
+        "/api/workspace/exec",
+        json={"argv": ["pytest", "-q"]},
+        params={"project_id": project_id},
+        headers=headers,
+    )
+    assert passing_run.status_code == 200, passing_run.text
+    assert passing_run.json()["exit_code"] == 0
+
+    history = client.get(
+        "/api/workspace/test-runs",
+        params={"project_id": project_id},
+        headers=headers,
+    )
+    assert history.status_code == 200, history.text
+    runs = history.json()
+    assert [run["status"] for run in runs] == ["passed", "failed"]
+    assert [run["exit_code"] for run in runs] == [0, 1]
+    assert all(run["duration_ms"] >= 0 for run in runs)
+    assert "1 passed" in runs[0]["stdout"]
+    assert "1 failed" in runs[1]["stdout"]
+
+    other_headers, _ = _user(client, "ws_test_history_other@test.com")
+    denied = client.get(
+        "/api/workspace/test-runs",
+        params={"project_id": project_id},
+        headers=other_headers,
+    )
+    assert denied.status_code == 404
 
 
 def test_diff_and_rollback_scoped(client):

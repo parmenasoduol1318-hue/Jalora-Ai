@@ -13,6 +13,12 @@ depends_on = None
 
 
 def upgrade() -> None:
+    if bool(getattr(op.get_context(), "as_sql", False)):
+        with op.batch_alter_table("conversations") as batch:
+            batch.add_column(sa.Column("archived", sa.Boolean(), nullable=False,
+                                       server_default=sa.false()))
+            batch.create_index("ix_conversations_archived", ["archived"])
+        return
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     columns = {column["name"] for column in inspector.get_columns("conversations")}
@@ -24,6 +30,11 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if bool(getattr(op.get_context(), "as_sql", False)):
+        with op.batch_alter_table("conversations") as batch:
+            batch.drop_index("ix_conversations_archived")
+            batch.drop_column("archived")
+        return
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     columns = {column["name"] for column in inspector.get_columns("conversations")}

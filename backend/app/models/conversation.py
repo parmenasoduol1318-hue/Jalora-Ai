@@ -16,6 +16,7 @@ class Conversation(Base):
     user_id: Mapped[str] = mapped_column(String(32), ForeignKey("users.id"), index=True)
     title: Mapped[str] = mapped_column(String(255), default="New chat")
     project: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    locale_override: Mapped[str | None] = mapped_column(String(8), nullable=True)
     archived: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

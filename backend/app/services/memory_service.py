@@ -72,6 +72,55 @@ async def add_memory_async(
     return memory, None
 
 
+def supersede_project_memories(
+    db: Session,
+    *,
+    user_id: str,
+    topic: str,
+    previous_value: str,
+    keep_memory_id: str,
+) -> int:
+    """Remove same-project decisions that explicitly contain the replaced value."""
+    normalized_topic = topic.strip().casefold()
+    normalized_previous_value = previous_value.strip()
+    if not normalized_topic or not normalized_previous_value:
+        return 0
+    value_pattern = re.compile(
+        rf"(?<!\w){re.escape(normalized_previous_value)}(?!\w)", re.I
+    )
+    decision_pattern = re.compile(
+        r"\b(?:we\s+(?:decided|agreed|chose|selected|will use|will adopt)|"
+        r"project\s+decision)\b",
+        re.I,
+    )
+    rows = list(db.scalars(
+        select(Memory).where(
+            Memory.user_id == user_id,
+            Memory.kind == "project",
+        )
+    ))
+    superseded = []
+    for row in rows:
+        meta = row.meta if isinstance(row.meta, dict) else {}
+        row_topic = str(meta.get("topic") or "").strip().casefold()
+        if (
+            row.id != keep_memory_id
+            and row_topic == normalized_topic
+            and value_pattern.search(row.content)
+            and decision_pattern.search(row.content)
+        ):
+            superseded.append(row)
+    if not superseded:
+        return 0
+
+    for row in superseded:
+        db.delete(row)
+    db.commit()
+    for row in superseded:
+        vector_store.safe_remove(row.id)
+    return len(superseded)
+
+
 def _cosine(a: list[float], b: list[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
@@ -90,9 +139,20 @@ async def search_memories(
     query: str,
     k: int = 5,
     retention_days: int | None = None,
+    topic: str | None = None,
+    exclude_scoped: bool = False,
 ) -> list[tuple[Memory, float]]:
     purge_expired_memories(db, user_id, retention_days)
     rows = list(db.scalars(select(Memory).where(Memory.user_id == user_id)))
+    if topic is not None:
+        normalized_topic = topic.strip().casefold()
+        rows = [
+            row for row in rows
+            if not (row.meta or {}).get("topic")
+            or str((row.meta or {}).get("topic")).strip().casefold() == normalized_topic
+        ]
+    elif exclude_scoped:
+        rows = [row for row in rows if not (row.meta or {}).get("topic")]
     if not rows:
         return []
     try:
@@ -121,11 +181,7 @@ async def search_memories(
         hits = vector_store.get_vector_store().search(
             user_id, query_vec, k, rows, query_text=query
         )
-    except Exception as exc:
-        logger.warning(
-            "Memory vector retrieval failed; using SQL fallback (%s)",
-            type(exc).__name__,
-        )
+    except Exception:
         hits = None
     if hits is None:
         # store failure -> plain SQL cosine over the same rows
@@ -193,6 +249,16 @@ def delete_memory(db: Session, user_id: str, memory_id: str) -> bool:
     db.commit()
     vector_store.safe_remove(memory_id)
     return True
+
+
+def clear_memories(db: Session, user_id: str) -> int:
+    rows = db.scalars(select(Memory).where(Memory.user_id == user_id)).all()
+    count = len(rows)
+    for row in rows:
+        db.delete(row)
+        vector_store.safe_remove(row.id)
+    db.commit()
+    return count
 
 
 async def correct_memory_async(
@@ -276,6 +342,10 @@ def _contradicts(new_content: str, existing_content: str) -> bool:
     return False
 
 
+def _normalized_memory_text(content: str) -> str:
+    return " ".join(content.strip().casefold().split())
+
+
 async def update_memory(
     db: Session,
     *,
@@ -310,7 +380,7 @@ async def update_memory(
                 continue
             # Skip storing a duplicate of an existing preference (§72: no
             # duplicates).  Return the existing row unchanged.
-            if row.content.strip() == content.strip():
+            if _normalized_memory_text(row.content) == _normalized_memory_text(content):
                 return row
             if _contradicts(content, row.content):
                 db.delete(row)

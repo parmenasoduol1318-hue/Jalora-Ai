@@ -8,19 +8,22 @@ from app.config import get_settings
 from app.database.base import Base
 
 _settings = get_settings()
+database_url = _settings.normalized_database_url
 
 connect_args: dict = {}
-if _settings.database_url.startswith("sqlite"):
+if database_url.startswith("sqlite"):
     connect_args = {"check_same_thread": False}
+elif database_url.startswith("postgresql"):
+    connect_args = {}
 
 engine = create_engine(
-    _settings.database_url,
+    database_url,
     connect_args=connect_args,
     pool_pre_ping=True,
     future=True,
 )
 
-if _settings.database_url.startswith("sqlite"):
+if database_url.startswith("sqlite"):
 
     @event.listens_for(Engine, "connect")
     def _set_sqlite_pragma(dbapi_connection, connection_record):  # pragma: no cover
@@ -66,7 +69,7 @@ def init_db() -> None:
     backend_dir = Path(__file__).resolve().parents[2]  # .../backend
     cfg = Config(str(backend_dir / "alembic.ini"))
 
-    if not tables:
+    if not (set(tables) - {"alembic_version"}):
         command.upgrade(cfg, "head")
     elif "alembic_version" not in tables:
         # Only adopt create_all databases whose canonical lifecycle schema
@@ -83,6 +86,7 @@ def init_db() -> None:
             "activity_logs": {"task_id", "task_step_id", "attempt_id"},
             "schedules": {"schedule_expression"},
             "notifications": {"occurrence_id"},
+            "schedule_occurrences": {"user_id", "task_template", "notify_only"},
         }
         missing: list[str] = []
         for table_name, expected in required_columns.items():
@@ -94,8 +98,7 @@ def init_db() -> None:
                 f"{table_name}.{column}" for column in sorted(expected - actual)
             )
         for table_name in (
-            "task_step_attempts", "approval_revisions",
-            "schedule_occurrences", "scheduler_leases",
+            "task_step_attempts", "approval_revisions", "scheduler_leases",
         ):
             if table_name not in tables:
                 missing.append(f"{table_name} (table)")

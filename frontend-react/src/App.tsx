@@ -1,31 +1,33 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  api, logoutSession, restoreSession, setToken, setUnauthorizedHandler,
+  api, ApiError, getToken, logoutSession, restoreSession, setToken, setUnauthorizedHandler,
 } from "./lib/api";
 import { translator, readStoredLocale, type Locale } from "./lib/i18n";
-import type { Conversation, Task, User, ViewName, ThemeName, OllamaRouteEvent } from "./lib/types";
+import type {
+  AppSettings, Conversation, Task, User, ViewName, ThemeName, OllamaRouteEvent,
+} from "./lib/types";
+import { ChatView } from "./views/ChatView";
+import { DashboardView } from "./views/DashboardView";
+import { TasksView } from "./views/TasksView";
+import { MemoryView } from "./views/MemoryView";
+import { DocumentsView } from "./views/DocumentsView";
+import { SettingsView } from "./views/SettingsView";
+import { WorkspaceView } from "./views/WorkspaceView";
+import { IntegrationsView } from "./views/IntegrationsView";
+import { RecentsView } from "./views/RecentsView";
+import { SchedulesView } from "./views/SchedulesView";
+import { CalendarView } from "./views/CalendarView";
+import { CreativeStudioView } from "./views/CreativeStudioView";
+import { PeopleView } from "./views/PeopleView";
+import { RealEstateView } from "./views/RealEstateView";
+import { OrganizationsView } from "./views/OrganizationsView";
+import { BillingView } from "./views/BillingView";
+import { DevicesView } from "./views/DevicesView";
+import { IdeaProjectsView } from "./views/IdeaProjectsView";
 import { NotificationBell } from "./components/NotificationBell";
 import { RightSidebar } from "./components/RightSidebar";
 import { navIcons } from "./components/SidebarIcons";
-
-const ChatView = lazy(() => import("./views/ChatView").then((m) => ({ default: m.ChatView })));
-const DashboardView = lazy(() => import("./views/DashboardView").then((m) => ({ default: m.DashboardView })));
-const TasksView = lazy(() => import("./views/TasksView").then((m) => ({ default: m.TasksView })));
-const MemoryView = lazy(() => import("./views/MemoryView").then((m) => ({ default: m.MemoryView })));
-const DocumentsView = lazy(() => import("./views/DocumentsView").then((m) => ({ default: m.DocumentsView })));
-const SettingsView = lazy(() => import("./views/SettingsView").then((m) => ({ default: m.SettingsView })));
-const WorkspaceView = lazy(() => import("./views/WorkspaceView").then((m) => ({ default: m.WorkspaceView })));
-const IntegrationsView = lazy(() => import("./views/IntegrationsView").then((m) => ({ default: m.IntegrationsView })));
-const RecentsView = lazy(() => import("./views/RecentsView").then((m) => ({ default: m.RecentsView })));
-const SchedulesView = lazy(() => import("./views/SchedulesView").then((m) => ({ default: m.SchedulesView })));
-const CalendarView = lazy(() => import("./views/CalendarView").then((m) => ({ default: m.CalendarView })));
-const CreativeStudioView = lazy(() => import("./views/CreativeStudioView").then((m) => ({ default: m.CreativeStudioView })));
-const PeopleView = lazy(() => import("./views/PeopleView").then((m) => ({ default: m.PeopleView })));
-const IdeaProjectsView = lazy(() => import("./views/IdeaProjectsView").then((m) => ({ default: m.IdeaProjectsView })));
-const DevicesView = lazy(() => import("./views/DevicesView").then((m) => ({ default: m.DevicesView })));
-const RemoteDeviceCompanion = lazy(() =>
-  import("./components/RemoteDeviceCompanion").then((m) => ({ default: m.RemoteDeviceCompanion })),
-);
+import { RemoteDeviceCompanion } from "./components/RemoteDeviceCompanion";
 
 type NavIconKey = keyof typeof navIcons;
 
@@ -37,11 +39,14 @@ const NAV: { view: ViewName; icon: NavIconKey; key: string }[] = [
   { view: "calendar", icon: "calendar", key: "calendarNav" },
   { view: "memory", icon: "memory", key: "notesMemory" },
   { view: "workspace", icon: "workspace", key: "workspaceNav" },
-  { view: "ideas", icon: "ideas", key: "ideasNav" },
+  { view: "ideaProjects", icon: "ideaProjects", key: "ideaProjectsNav" },
   { view: "documents", icon: "documents", key: "filesNav" },
   { view: "integrations", icon: "integrations", key: "integrations" },
   { view: "devices", icon: "devices", key: "devicesAccess" },
   { view: "people", icon: "people", key: "peopleTitle" },
+  { view: "realEstate", icon: "realEstate", key: "realEstateTitle" },
+  { view: "organizations", icon: "organizations", key: "organizationsTitle" },
+  { view: "billing", icon: "billing", key: "billingTitle" },
   { view: "settings", icon: "settings", key: "settings" },
   { view: "history", icon: "history", key: "historyNav" },
   { view: "creative", icon: "creative", key: "creativeStudio" },
@@ -51,9 +56,11 @@ const SIDEBAR_VIEWS = new Set<ViewName>(["chat", "dashboard"]);
 
 export default function App() {
   const [locale, setLocale] = useState<Locale>(readStoredLocale);
+  const localeChangeVersion = useRef(0);
   const t = translator(locale);
   const [user, setUser] = useState<User | null>(null);
   const [booted, setBooted] = useState(false);
+  const [authRestoreError, setAuthRestoreError] = useState("");
   const [view, setView] = useState<ViewName>("chat");
   const [taskFocusId, setTaskFocusId] = useState<string | null>(null);
   const [taskFocusKey, setTaskFocusKey] = useState(0);
@@ -61,6 +68,10 @@ export default function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [convError, setConvError] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
+  const [isMobileNav, setIsMobileNav] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement>(null);
+  const primaryNavRef = useRef<HTMLElement>(null);
+  const previousNavOpen = useRef(false);
   const [rightSidebarOpen, setRightSidebarOpen] = useState(
     () => !window.matchMedia("(max-width: 1000px)").matches,
   );
@@ -88,86 +99,150 @@ export default function App() {
     toastTimer.current = window.setTimeout(() => setToastMsg(null), 3800);
   }, []);
 
-  const clearUserSession = useCallback(() => {
+  const clearSessionState = useCallback(() => {
     setUser(null);
     setConversations([]);
-    setTasks([]);
     setActive(null);
     setNavOpen(false);
   }, []);
 
   const logout = useCallback(async () => {
-    const revokeSession = logoutSession();
-    clearUserSession();
     try {
-      await revokeSession;
-    } catch (error) {
-      toast(`Signed out locally, but server session revocation failed: ${(error as Error).message}`, true);
+      await logoutSession();
+      clearSessionState();
+    } catch (err) {
+      toast(`Could not log out: ${(err as Error).message}`, true);
     }
-  }, [clearUserSession, toast]);
+  }, [clearSessionState, toast]);
 
   useEffect(() => {
-    setUnauthorizedHandler(clearUserSession);
-  }, [clearUserSession]);
+    setUnauthorizedHandler(clearSessionState);
+    return () => setUnauthorizedHandler(() => {});
+  }, [clearSessionState]);
+
+  useEffect(() => {
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === "jalora_token" && !event.newValue) clearSessionState();
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, [clearSessionState]);
+
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 820px)");
+    const updateMobileNav = () => {
+      setIsMobileNav(media.matches);
+      setNavOpen(false);
+    };
+    updateMobileNav();
+    media.addEventListener("change", updateMobileNav);
+    return () => media.removeEventListener("change", updateMobileNav);
+  }, []);
+
+  useEffect(() => {
+    const wasOpen = previousNavOpen.current;
+    previousNavOpen.current = navOpen;
+    if (!isMobileNav) return;
+    if (navOpen) {
+      primaryNavRef.current?.querySelector("button")?.focus();
+    } else if (wasOpen) {
+      menuButtonRef.current?.focus();
+    }
+  }, [isMobileNav, navOpen]);
+
+  useEffect(() => {
+    if (!isMobileNav || !navOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setNavOpen(false);
+    };
+    document.addEventListener("keydown", closeOnEscape);
+    return () => document.removeEventListener("keydown", closeOnEscape);
+  }, [isMobileNav, navOpen]);
 
   useEffect(() => {
     document.body.setAttribute("data-theme", theme);
     localStorage.setItem("jalora_theme", theme);
   }, [theme]);
 
+  useEffect(() => {
+    const content = document.querySelector(".content");
+    if (!content) return;
+    const revealObserver = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add("is-visible");
+            revealObserver.unobserve(entry.target);
+          }
+        });
+      },
+      { root: content, threshold: 0.08 },
+    );
+    const prepareRevealElements = () => {
+      content.querySelectorAll(
+        "section, article, .panel, .re-property-card",
+      ).forEach((element) => {
+        if (!element.classList.contains("jalora-reveal")) {
+          element.classList.add("jalora-reveal");
+          revealObserver.observe(element);
+        }
+      });
+    };
+    prepareRevealElements();
+    const mutationObserver = new MutationObserver(prepareRevealElements);
+    mutationObserver.observe(content, { childList: true, subtree: true });
+    return () => {
+      mutationObserver.disconnect();
+      revealObserver.disconnect();
+    };
+  }, [view]);
+
   const toggleTheme = () => {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   };
 
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       try {
-        if (await restoreSession()) {
-          setUser(await api<User>("/api/auth/me"));
+        if (!getToken() && !(await restoreSession())) return;
+        const me = await api<User>("/api/auth/me");
+        if (!cancelled) setUser(me);
+      } catch (err) {
+        if (!cancelled) {
+          setAuthRestoreError(
+            err instanceof ApiError && err.status === 401
+              ? err.message
+              : "Could not restore your session. Check your connection and try again.",
+          );
         }
-      } catch {
-        /* Invalid credentials are cleared by api(); transient failures keep them for retry. */
       } finally {
-        setBooted(true);
+        if (!cancelled) setBooted(true);
       }
     })();
+    return () => { cancelled = true; };
   }, []);
 
-  // Keep the status in sync when the backend starts or recovers after this view mounts.
+  // Backend reachability probe: surface a banner + toast when the API is
+  // down (e.g. dev server not started or a port-8000 conflict). One-shot on mount.
   useEffect(() => {
     let cancelled = false;
-    let outageReported = false;
-    const probe = async () => {
+    (async () => {
       try {
         const r = await fetch("/api/health", { cache: "no-store" });
-        if (cancelled) return;
-        if (r.ok) {
-          setBackendDown(false);
-          outageReported = false;
-        } else {
+        if (!r.ok && !cancelled) {
           setBackendDown(true);
-          if (!outageReported) {
-            toast("Backend unreachable — start the dev server and refresh.", true);
-            outageReported = true;
-          }
+          toast("Backend unreachable — start the dev server and refresh.", true);
         }
       } catch {
         if (!cancelled) {
           setBackendDown(true);
-          if (!outageReported) {
-            toast("Backend unreachable — start the dev server and refresh.", true);
-            outageReported = true;
-          }
+          toast("Backend unreachable — start the dev server and refresh.", true);
         }
       }
-    };
-    void probe();
-    const timer = window.setInterval(() => { void probe(); }, 30000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [toast]);
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   // OAuth callbacks redirect back to the SPA with a status query param. Handle
   // them globally so the toast fires and the relevant view opens regardless of
@@ -184,23 +259,15 @@ export default function App() {
         const email = params.get("email");
         toast(email ? `${t("gmailConnected")}: ${email}` : t("gmailConnected"));
       } else {
-        const reason = params.get("reason");
-        const detail = reason === "access_denied"
-          ? ` ${t("googleOAuthAccessDenied")}`
-          : "";
-        toast(`${t("gmailConnectError")}${detail}`, true);
+        toast(t("gmailConnectError"), true);
       }
       setView("integrations");
     } else if (integration === "connected") {
       const label = provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : "";
       toast(`${label} ${t("integrationConnected")}`.trim());
-      setView("integrations");
+      setView(provider === "calendar" ? "calendar" : "integrations");
     } else {
-      const reason = params.get("reason");
-      const detail = reason === "access_denied"
-        ? ` ${t("googleOAuthAccessDenied")}`
-        : "";
-      toast(`${t("integrationConnectError")}${detail}`, true);
+      toast(t("integrationConnectError"), true);
       setView("integrations");
     }
     window.history.replaceState({}, "", window.location.pathname);
@@ -222,6 +289,31 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    const versionAtLoad = localeChangeVersion.current;
+    void api<Pick<AppSettings, "locale">>("/api/settings")
+      .then((settings) => {
+        if (
+          cancelled
+          || versionAtLoad !== localeChangeVersion.current
+          || (settings.locale !== "en" && settings.locale !== "sw")
+        ) return;
+        setLocale(settings.locale);
+        localStorage.setItem("jalora_locale", settings.locale);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          toast(
+            `${translator(readStoredLocale())("localeLoadFailed")} ${(err as Error).message}`,
+            true,
+          );
+        }
+      });
+    return () => { cancelled = true; };
+  }, [user, toast]);
+
+  useEffect(() => {
     if (user) loadConversations();
   }, [user, loadConversations]);
 
@@ -238,10 +330,23 @@ export default function App() {
     const id = window.setInterval(tick, 15000);
     return () => { cancelled = true; window.clearInterval(id); };
   }, [user]);
-  const changeLocale = (next: Locale) => {
+  const changeLocale = async (next: Locale) => {
+    localeChangeVersion.current += 1;
     setLocale(next);
     localStorage.setItem("jalora_locale", next);
-    toast(translator(next)("langChanged"));
+    if (!user) {
+      toast(translator(next)("langChanged"));
+      return;
+    }
+    try {
+      await api<AppSettings>("/api/settings", {
+        method: "PATCH",
+        body: { locale: next },
+      });
+      toast(translator(next)("langChanged"));
+    } catch (err) {
+      toast(`${translator(next)("localeSaveFailed")} ${(err as Error).message}`, true);
+    }
   };
 
   const stopAll = async () => {
@@ -327,28 +432,19 @@ export default function App() {
     setNavOpen(false);
   };
 
-  if (!booted) {
-    return (
-      <div className="startup-loading" role="status">
-        <span className="startup-spinner" aria-hidden="true" />
-        <span>Restoring your Jalora session…</span>
-      </div>
-    );
-  }
+  if (!booted) return null;
 
   if (window.location.pathname === "/device-companion") {
-    return (
-      <Suspense fallback={<div className="view-loading" role="status">Loading device companion…</div>}>
-        <RemoteDeviceCompanion onExit={() => { window.location.href = "/"; }} />
-      </Suspense>
-    );
+    return <RemoteDeviceCompanion onExit={() => { window.location.href = "/"; }} />;
   }
 
   if (!user) {
     return (
       <AuthScreen
         t={t}
+        sessionError={authRestoreError}
         onLoggedIn={async (u) => {
+          setAuthRestoreError("");
           setUser(u);
           setActive(null);
           setChatReset((n) => n + 1);
@@ -364,8 +460,19 @@ export default function App() {
           Backend unreachable — start the dev server (scripts\dev_run.bat) and refresh.
         </div>
       )}
-      {navOpen && <div className="sidebar-backdrop" onClick={() => setNavOpen(false)} />}
-      <aside className={`sidebar ${navOpen ? "open" : ""}`}>
+      {isMobileNav && navOpen && (
+        <button
+          type="button"
+          className="sidebar-backdrop"
+          aria-label={t("closeMenu")}
+          onClick={() => setNavOpen(false)}
+        />
+      )}
+      <aside
+        className={`sidebar ${navOpen ? "open" : ""}`}
+        aria-hidden={isMobileNav && !navOpen ? "true" : undefined}
+        inert={isMobileNav && !navOpen}
+      >
         {/* Brand — SVG logo + name + subtitle */}
         <div className="brand">
           <div className="brand-logo">
@@ -390,13 +497,19 @@ export default function App() {
         <div className="nav-divider"></div>
 
         {/* Navigation items */}
-        <div className="nav-section">
+        <nav
+          id="primary-navigation"
+          className="nav-section"
+          aria-label={t("primaryNavigation")}
+          ref={primaryNavRef}
+        >
           {NAV.map(({ view: v, icon: iconKey, key: i18nKey }) => {
             const Icon = navIcons[iconKey];
             return (
               <button
                 key={v}
                 className={`nav-item ${view === v ? "active" : ""}`}
+                aria-current={view === v ? "page" : undefined}
                 onClick={() => { setView(v); setNavOpen(false); }}
               >
                 <Icon className="nav-icon" />
@@ -404,7 +517,7 @@ export default function App() {
               </button>
             );
           })}
-        </div>
+        </nav>
 
         {/* Sidebar bottom — profile + theme toggle */}
         <div className="sidebar-bottom">
@@ -449,9 +562,12 @@ export default function App() {
           <div className="topbar-left">
             <button
               className="nav-toggle mobile-menu"
+              ref={menuButtonRef}
               aria-label={t("menu")}
+              aria-controls="primary-navigation"
+              aria-expanded={isMobileNav && navOpen}
               title={t("menu")}
-              onClick={() => setNavOpen(true)}
+              onClick={() => setNavOpen((open) => !open)}
             >
               ☰
             </button>
@@ -487,7 +603,6 @@ export default function App() {
         </header>
 
         <div className="content">
-        <Suspense fallback={<div className="view-loading" role="status">Loading your workspace…</div>}>
         {view === "chat" && (
           <ChatView
             key={`chat:${chatKey}:${chatReset}`}
@@ -531,9 +646,7 @@ export default function App() {
             onOpenTask={focusTask}
           />
         )}
-        {view === "calendar" && (
-          <CalendarView t={t} onToast={toast} onOpenTask={focusTask} />
-        )}
+        {view === "calendar" && <CalendarView t={t} onToast={toast} />}
         {view === "memory" && <MemoryView t={t} onToast={toast} />}
         {view === "documents" && <DocumentsView t={t} onToast={toast} />}
         {view === "workspace" && (
@@ -543,7 +656,7 @@ export default function App() {
             onOpenRun={(runId) => void openRun(runId)}
           />
         )}
-        {view === "ideas" && (
+        {view === "ideaProjects" && (
           <IdeaProjectsView
             t={t}
             onToast={toast}
@@ -554,6 +667,9 @@ export default function App() {
         {view === "integrations" && <IntegrationsView t={t} onToast={toast} />}
         {view === "devices" && <DevicesView t={t} onToast={toast} />}
         {view === "people" && <PeopleView t={t} onToast={toast} />}
+        {view === "realEstate" && <RealEstateView t={t} onToast={toast} />}
+        {view === "organizations" && <OrganizationsView t={t} onToast={toast} />}
+        {view === "billing" && <BillingView t={t} onToast={toast} />}
         {view === "recents" && (
           <RecentsView
             t={t}
@@ -584,7 +700,6 @@ export default function App() {
           <SettingsView t={t} locale={locale} onLocale={changeLocale} onToast={toast} theme={theme} toggleTheme={toggleTheme} />
         )}
         {view === "creative" && <CreativeStudioView toast={toast} />}
-        </Suspense>
       </div>
       </main>
 
@@ -605,32 +720,107 @@ export default function App() {
 }
 
 function AuthScreen({
-  t, onLoggedIn,
+  t, sessionError, onLoggedIn,
 }: {
   t: (k: string) => string;
+  sessionError?: string;
   onLoggedIn: (u: User) => Promise<void>;
 }) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [name, setName] = useState("");
+  const [mfaCode, setMfaCode] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [publicMode, setPublicMode] = useState(false);
+  const [publicQuery, setPublicQuery] = useState("");
+  const [publicListings, setPublicListings] = useState<Array<Record<string, unknown>>>([]);
+  const [publicLoading, setPublicLoading] = useState(false);
+  const [publicSelected, setPublicSelected] = useState<Record<string, unknown> | null>(null);
+  const [publicName, setPublicName] = useState("");
+  const [publicEmail, setPublicEmail] = useState("");
+  const [publicPhone, setPublicPhone] = useState("");
+  const [publicMessage, setPublicMessage] = useState("");
+  const [publicStatus, setPublicStatus] = useState("");
+
+  const searchPublicListings = async () => {
+    setPublicLoading(true);
+    setPublicStatus("");
+    try {
+      const params = new URLSearchParams();
+      if (publicQuery.trim()) params.set("q", publicQuery.trim());
+      const response = await fetch(
+        `/api/real-estate/public/listings${params.size ? `?${params.toString()}` : ""}`,
+      );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error((data as { message?: string }).message || "Property search failed.");
+      setPublicListings(Array.isArray(data.listings) ? data.listings : []);
+      setPublicSelected(null);
+    } catch (searchError) {
+      setPublicStatus(searchError instanceof Error ? searchError.message : "Property search failed.");
+    } finally {
+      setPublicLoading(false);
+    }
+  };
+
+  const submitPublicEnquiry = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!publicSelected) {
+      setPublicStatus("Select a property before sending an enquiry.");
+      return;
+    }
+    if (!publicName.trim()) {
+      setPublicStatus("Enter your name.");
+      return;
+    }
+    setPublicLoading(true);
+    setPublicStatus("");
+    try {
+      const response = await fetch(
+        `/api/real-estate/public/listings/${String(publicSelected.id)}/enquiries`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: publicName.trim(),
+            email: publicEmail.trim(),
+            phone: publicPhone.trim(),
+            message: publicMessage.trim(),
+          }),
+        },
+      );
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(
+          ((data as { error?: { details?: string } }).error?.details)
+          || "Could not record the enquiry.",
+        );
+      }
+      setPublicStatus("Enquiry recorded locally. External delivery is not claimed.");
+      setPublicMessage("");
+    } catch (enquiryError) {
+      setPublicStatus(enquiryError instanceof Error ? enquiryError.message : "Could not record the enquiry.");
+    } finally {
+      setPublicLoading(false);
+    }
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError("");
     try {
-      const data = await api<{
-        access_token: string;
-        refresh_token?: string | null;
-        user: User;
-      }>(
+      const data = await api<{ access_token: string; user: User }>(
         `/api/auth/${mode}`,
-        { method: "POST", body: mode === "register" ? { email, password, name } : { email, password } },
+        {
+          method: "POST",
+          body: mode === "register"
+            ? { email, password, name }
+            : { email, password, mfa_code: mfaCode || undefined },
+        },
       );
-      setToken(data.access_token, data.refresh_token);
+      setToken(data.access_token);
       await onLoggedIn(data.user);
     } catch (err) {
       setError((err as Error).message || t("failed"));
@@ -644,6 +834,72 @@ function AuthScreen({
       <div className="auth-card">
         <div className="auth-brand"><span className="auth-logo">◆</span> JALORA AI</div>
         <p className="auth-tagline">{t("tagline")}</p>
+        {sessionError && <div className="auth-error" role="alert">{sessionError}</div>}
+        <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+          <button type="button" className={publicMode ? "btn" : "btn primary"} onClick={() => setPublicMode(false)}>
+            Account access
+          </button>
+          <button type="button" className={publicMode ? "btn primary" : "btn"} onClick={() => {
+            setPublicMode(true);
+            if (publicListings.length === 0) void searchPublicListings();
+          }}>
+            Explore public properties
+          </button>
+        </div>
+        {publicMode ? (
+          <section aria-label="Public property discovery" style={{ display: "grid", gap: 10 }}>
+            <h3 style={{ margin: 0 }}>Discover Jalora properties</h3>
+            <p style={{ color: "var(--text-dim)", fontSize: 13, margin: 0 }}>
+              Public active Jalora listings only. Exact addresses and private owner details are not shown.
+            </p>
+            <div style={{ display: "flex", gap: 8 }}>
+              <input
+                aria-label="Public property search"
+                placeholder="City, title or property"
+                value={publicQuery}
+                onChange={(event) => setPublicQuery(event.target.value)}
+                style={{ flex: 1 }}
+              />
+              <button type="button" className="btn primary" disabled={publicLoading} onClick={() => void searchPublicListings()}>
+                {publicLoading ? "Searching…" : "Search"}
+              </button>
+            </div>
+            {publicStatus && <div role="status" style={{ color: "var(--text-dim)", fontSize: 13 }}>{publicStatus}</div>}
+            <div style={{ display: "grid", gap: 8, maxHeight: 260, overflowY: "auto" }}>
+              {publicListings.map((listing) => (
+                <button
+                  type="button"
+                  key={String(listing.id)}
+                  className={publicSelected?.id === listing.id ? "btn primary" : "btn"}
+                  onClick={() => setPublicSelected(listing)}
+                  style={{ textAlign: "left" }}
+                >
+                  <strong>{String(listing.title || "Property")}</strong>
+                  <div style={{ fontSize: 12 }}>
+                    {[listing.city, listing.locality].filter(Boolean).join(", ") || "Location not provided"}
+                    {" · "}{listing.currency ? String(listing.currency) : ""} {listing.price == null ? "Price not provided" : Number(listing.price).toLocaleString()}
+                  </div>
+                </button>
+              ))}
+              {!publicLoading && publicListings.length === 0 && (
+                <p style={{ color: "var(--text-dim)", fontSize: 13 }}>No public active listings match this search.</p>
+              )}
+            </div>
+            {publicSelected && (
+              <form onSubmit={submitPublicEnquiry} style={{ display: "grid", gap: 8, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                <strong>Enquire about {String(publicSelected.title || "this property")}</strong>
+                <input placeholder="Your name" value={publicName} onChange={(event) => setPublicName(event.target.value)} />
+                <input placeholder="Email (optional)" type="email" value={publicEmail} onChange={(event) => setPublicEmail(event.target.value)} />
+                <input placeholder="Phone (optional)" value={publicPhone} onChange={(event) => setPublicPhone(event.target.value)} />
+                <textarea placeholder="Your message" value={publicMessage} onChange={(event) => setPublicMessage(event.target.value)} rows={3} />
+                <button type="submit" className="btn primary" disabled={publicLoading}>
+                  {publicLoading ? "Recording…" : "Record enquiry"}
+                </button>
+              </form>
+            )}
+          </section>
+        ) : (
+        <>
         <form onSubmit={submit}>
           {mode === "register" && (
             <div className="field">
@@ -666,11 +922,62 @@ function AuthScreen({
               value={password} onChange={(e) => setPassword(e.target.value)}
             />
           </div>
+          {mode === "login" && (
+            <div className="field">
+              <input
+                type="text"
+                inputMode="numeric"
+                name="mfa_code"
+                placeholder="Authenticator code (if enabled)"
+                maxLength={6}
+                value={mfaCode}
+                onChange={(event) => setMfaCode(event.target.value)}
+              />
+            </div>
+          )}
           <button type="submit" className="btn primary block" disabled={busy}>
             {mode === "login" ? t("loginInstead") : t("createAccount")}
           </button>
           {error && <div className="auth-error">{error}</div>}
         </form>
+        {mode === "login" && (
+          <div className="auth-switch">
+            <a
+              href="#"
+              className="link"
+              onClick={async (event) => {
+                event.preventDefault();
+                if (!email.trim()) {
+                  setError("Enter your account email first.");
+                  return;
+                }
+                try {
+                  const result = await api<{ reset_token?: string; delivery: string }>(
+                    "/api/auth/forgot-password",
+                    { method: "POST", body: { email: email.trim() } },
+                  );
+                  if (result.reset_token) {
+                    const newPassword = window.prompt("Development reset token received. Enter a new password");
+                    if (newPassword) {
+                      await api("/api/auth/reset-password", {
+                        method: "POST",
+                        body: { token: result.reset_token, new_password: newPassword },
+                      });
+                      setError("");
+                      window.alert("Password reset. Please log in again.");
+                    }
+                  } else {
+                    setError("If an account exists, reset instructions are available.");
+                  }
+                } catch (err) {
+                  setError((err as Error).message || "Password reset unavailable.");
+                }
+              }}
+            >
+              Forgot password
+            </a>
+          </div>
+        )}
         <div className="auth-switch">
           <span>{mode === "login" ? t("noAccount") : t("haveAccount")}</span>
           <a
@@ -681,6 +988,8 @@ function AuthScreen({
             {mode === "login" ? t("createAccount") : t("loginInstead")}
           </a>
         </div>
+        </>
+        )}
       </div>
     </div>
   );

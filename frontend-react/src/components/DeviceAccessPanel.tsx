@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { QRCodeSVG } from "qrcode.react";
 import { api } from "../lib/api";
 
 type Device = {
@@ -7,10 +8,18 @@ type Device = {
   platform: string;
   status: string;
   connectivity: "online" | "offline" | "unknown";
-  command_poll_status: "active" | "stale" | "unknown" | "offline";
+  screen_control_status: "available" | "not_checking_in" | "unavailable";
+  registration_status: "paired" | "revoked";
   scopes: string[];
   last_seen_at: string | null;
-  last_command_poll_at: string | null;
+  screen_poller_seen_at: string | null;
+  last_location: {
+    latitude: number;
+    longitude: number;
+    accuracy_m: number | null;
+    reported_at: string;
+    captured_at: string;
+  } | null;
 };
 
 type PairRequest = {
@@ -28,21 +37,23 @@ type RemoteCommand = {
   device_id: string;
   action: string;
   url: string;
-  arguments?: Record<string, unknown>;
   status: string;
-  protocol_status?: string;
-  delivery_count?: number;
-  error_code?: string | null;
-  receipt?: {
-    status?: string;
-    evidence?: {
-      browser_open_receipt?: boolean;
-      operation_result?: Record<string, unknown>;
-      accessible_controls?: Array<Record<string, unknown>>;
-      reason?: string;
-    };
-  } | null;
   created_at: string;
+};
+
+type ScreenCommand = {
+  id: string;
+  device_id: string;
+  action: string;
+  status: string;
+  created_at: string;
+  completed_at: string | null;
+  delivered_at: string | null;
+  execution_started_at: string | null;
+  verification_started_at: string | null;
+  retry_count: number;
+  last_error: string | null;
+  result_text?: string | null;
 };
 
 type DeviceMessage = {
@@ -79,6 +90,16 @@ function currentBrowserPlatform(): DevicePlatform {
   return "linux";
 }
 
+function androidPairingDeepLink(pairingUrl: string): string {
+  const deepLink = new URL("intent://pair");
+  deepLink.searchParams.set("pairing_url", pairingUrl);
+  return `${deepLink.toString()}#Intent;scheme=jalora-companion;package=com.jalora.companion;S.browser_fallback_url=${encodeURIComponent(pairingUrl)};end`;
+}
+
+function needsAndroidCompanion(scopes: string[]): boolean {
+  return scopes.includes("remote.screen.control") || scopes.includes("location.report");
+}
+
 export function DeviceAccessPanel({
   onToast,
 }: {
@@ -92,21 +113,14 @@ export function DeviceAccessPanel({
     `Current ${platformLabels[defaultPlatform]} device`,
   );
   const [platform, setPlatform] = useState(defaultPlatform);
-  const [scopes, setScopes] = useState<string[]>(
-    defaultPlatform === "android"
-      ? [
-          "remote.browser.open_url",
-          "android.apps.launch",
-          "android.screen.read",
-          "android.screen.control",
-        ]
-      : ["remote.browser.open_url"],
-  );
+  const [scopes, setScopes] = useState<string[]>(["remote.browser.open_url"]);
   const [consentConfirmed, setConsentConfirmed] = useState(false);
   const [pairRequest, setPairRequest] = useState<PairRequest | null>(null);
   const [pairRequestId, setPairRequestId] = useState("");
   const [pairCurrentBrowser, setPairCurrentBrowser] = useState(false);
   const [remoteCommands, setRemoteCommands] = useState<RemoteCommand[]>([]);
+  const [screenCommands, setScreenCommands] = useState<ScreenCommand[]>([]);
+  const [screenResults, setScreenResults] = useState<Record<string, string>>({});
   const [selectedRemoteDevice, setSelectedRemoteDevice] = useState("");
   const [remoteUrl, setRemoteUrl] = useState("");
   const [busy, setBusy] = useState(false);
@@ -115,16 +129,19 @@ export function DeviceAccessPanel({
 
   const load = useCallback(async () => {
     try {
-      const [deviceRows, messageRows, commandRows, permissions] = await Promise.all([
+      const [deviceRows, messageRows, commandRows, screenCommandRows, permissions] =
+        await Promise.all([
         api<Device[]>("/api/devices"),
         api<DeviceMessage[]>("/api/devices/inbox"),
         api<RemoteCommand[]>("/api/devices/remote-command-history"),
+        api<ScreenCommand[]>("/api/devices/screen-command-history"),
         api<{ scopes: PermissionOption[] }>("/api/devices/scopes"),
       ]);
       setDevices(deviceRows);
       setPermissionOptions(permissions.scopes);
       setMessages(messageRows);
       setRemoteCommands(commandRows);
+      setScreenCommands(screenCommandRows);
       setSelectedRemoteDevice((current) =>
         current || deviceRows.find((device) =>
           device.status === "active" && device.scopes.includes("remote.browser.open_url"),
@@ -149,31 +166,25 @@ export function DeviceAccessPanel({
   }, [load]);
 
   const toggleScope = (scope: string) => {
-    setScopes((current) => {
-      const next = new Set(current);
-      if (next.has(scope)) {
-        next.delete(scope);
-        if (scope.endsWith(".apps.launch")) {
-          next.delete(scope.replace(".apps.launch", ".screen.read"));
-          next.delete(scope.replace(".apps.launch", ".screen.control"));
-        } else if (scope.endsWith(".screen.read")) {
-          next.delete(scope.replace(".screen.read", ".screen.control"));
-        } else if (scope === "messages.read") {
-          next.delete("messages.send");
-        }
-      } else {
-        next.add(scope);
-        if (scope.endsWith(".screen.read")) {
-          next.add(scope.replace(".screen.read", ".apps.launch"));
-        } else if (scope.endsWith(".screen.control")) {
-          next.add(scope.replace(".screen.control", ".screen.read"));
-          next.add(scope.replace(".screen.control", ".apps.launch"));
-        } else if (scope === "messages.send") {
-          next.add("messages.read");
-        }
-      }
-      return [...next];
-    });
+    setScopes((current) =>
+      current.includes(scope)
+        ? current.filter((value) => value !== scope)
+        : [...current, scope],
+    );
+  };
+
+  const readScreenCommandResult = async (command: ScreenCommand) => {
+    try {
+      const result = await api<ScreenCommand>(
+        `/api/devices/screen-commands/${encodeURIComponent(command.id)}`,
+      );
+      setScreenResults((current) => ({
+        ...current,
+        [command.id]: result.result_text || "No readable screen text was returned.",
+      }));
+    } catch (error) {
+      onToast((error as Error).message, true);
+    }
   };
 
   const pairDevice = async (currentBrowser: boolean) => {
@@ -212,7 +223,11 @@ export function DeviceAccessPanel({
           `/api/devices/pair-requests/${encodeURIComponent(pairRequestId)}`,
         );
         if (cancelled) return;
-        setPairRequest((current) => current ? { ...current, ...status } : current);
+        setPairRequest((current) => current ? {
+          ...current,
+          ...status,
+          pairing_url: status.status === "pending" ? current.pairing_url : "",
+        } : current);
         if (status.status === "approved") await load();
       } catch (error) {
         if (!cancelled) onToast((error as Error).message, true);
@@ -253,28 +268,6 @@ export function DeviceAccessPanel({
       onToast((error as Error).message, true);
     } finally {
       setBusy(false);
-    }
-  };
-
-  const cancelRemoteCommand = async (command: RemoteCommand) => {
-    if (!window.confirm(
-      command.protocol_status === "running"
-        ? "The device may already be performing this action. Request cancellation and mark the outcome uncertain?"
-        : "Cancel this remote request before the device executes it?",
-    )) return;
-    try {
-      const result = await api<{
-        status: string;
-        cancellation_confirmed: boolean;
-      }>(`/api/devices/remote-command-history/${command.id}/cancel`, {
-        method: "POST",
-      });
-      onToast(result.cancellation_confirmed
-        ? "Remote request cancelled before execution."
-        : "Cancellation cannot be confirmed after execution started; the result is marked uncertain.");
-      await load();
-    } catch (error) {
-      onToast((error as Error).message, true);
     }
   };
 
@@ -366,16 +359,22 @@ export function DeviceAccessPanel({
     }
   };
 
+  const nativeCompanionPairing = pairRequest
+    ? needsAndroidCompanion(pairRequest.scopes)
+    : false;
+  const androidDeepLink = pairRequest && nativeCompanionPairing
+    ? androidPairingDeepLink(pairRequest.pairing_url)
+    : "";
+
   return (
     <div className="panel device-access-panel">
-      <h3>Pair another device</h3>
+      <h3>Another device — remote companion pairing</h3>
       <p className="muted small">
-        Choose whether to pair the browser/device you are using now or a different
-        device. The target approves the short-lived pairing request once. On
-        Android, Jalora can open and operate installed apps without selecting
-        each app or approving every action on the phone. Android still requires
-        its Accessibility service to be enabled once for screen access. Windows
-        app controls remain limited to apps selected in its companion.
+        Choose a device and permissions. Android screen control requires the
+        installed Jalora Companion and one-time Android Accessibility permission;
+        after setup, supported tasks can be started from Jalora web. This browser
+        companion can open approved public web links only; it cannot read screens
+        or control other apps.
       </p>
 
       <div className="form-grid">
@@ -396,22 +395,13 @@ export function DeviceAccessPanel({
               const nextPlatform = event.target.value;
               if (isDevicePlatform(nextPlatform)) {
                 setPlatform(nextPlatform);
-                setScopes((current) => {
-                  const next = current.filter((scope) =>
-                    (!scope.startsWith("windows.") || nextPlatform === "windows")
-                    && (!scope.startsWith("android.") || nextPlatform === "android"),
+                if (nextPlatform !== "android") {
+                  setScopes((current) =>
+                    current.filter((scope) =>
+                      scope !== "remote.screen.control" && scope !== "location.report",
+                    ),
                   );
-                  if (nextPlatform === "android") {
-                    return [...new Set([
-                      ...next,
-                      "remote.browser.open_url",
-                      "android.apps.launch",
-                      "android.screen.read",
-                      "android.screen.control",
-                    ])];
-                  }
-                  return next;
-                });
+                }
               }
             }}
           >
@@ -426,8 +416,8 @@ export function DeviceAccessPanel({
       <div className="column gap">
         {permissionOptions
           .filter((permission) =>
-            (!permission.id.startsWith("windows.") || platform === "windows")
-            && (!permission.id.startsWith("android.") || platform === "android"),
+            (permission.id !== "remote.screen.control" || platform === "android")
+            && (permission.id !== "location.report" || platform === "android"),
           )
           .map((permission) => (
           <label className="row gap" key={permission.id}>
@@ -439,6 +429,22 @@ export function DeviceAccessPanel({
             {permission.label}
           </label>
           ))}
+        {platform === "android" && scopes.includes("remote.screen.control") && (
+          <p className="muted small">
+            Screen access requires Jalora Companion and one-time Android
+            Accessibility permission. Screen-changing actions require explicit
+            confirmation in Jalora; the native service does not bypass Android
+            permissions or control the phone while it is locked.
+          </p>
+        )}
+        {platform === "android" && scopes.includes("location.report") && (
+          <p className="muted small">
+            The Android companion asks for approximate location permission only
+            after approval. While its foreground service is active, it reports
+            last-known coordinates and capture time to this account. Revoke the
+            device or Android location permission to stop reporting.
+          </p>
+        )}
       </div>
       <label className="row gap">
         <input
@@ -452,17 +458,21 @@ export function DeviceAccessPanel({
         <button
           className="btn small primary"
           disabled={busy || !deviceName.trim() || !consentConfirmed || scopes.length === 0}
-          onClick={() => void pairDevice(true)}
+          onClick={() => void pairDevice(!needsAndroidCompanion(scopes))}
         >
-          Pair this browser/device
+          {needsAndroidCompanion(scopes)
+            ? "Create Android companion pairing request"
+            : "Pair this browser/device"}
         </button>
-        <button
-          className="btn small"
-          disabled={busy || !deviceName.trim() || !consentConfirmed || scopes.length === 0}
-          onClick={() => void pairDevice(false)}
-        >
-          Pair a different device
-        </button>
+        {!needsAndroidCompanion(scopes) && (
+          <button
+            className="btn small"
+            disabled={busy || !deviceName.trim() || !consentConfirmed || scopes.length === 0}
+            onClick={() => void pairDevice(false)}
+          >
+            Pair a different device
+          </button>
+        )}
       </div>
 
       {pairRequest && (
@@ -473,16 +483,54 @@ export function DeviceAccessPanel({
           <p>
             {pairCurrentBrowser
               ? "Open the approval page in another tab in this browser, then approve the request there:"
-              : `Open this link on ${pairRequest.name} to review and approve the request:`}
+              : nativeCompanionPairing
+                ? `On ${pairRequest.name}, scan the QR code or open the Jalora Companion link below:`
+                : `Open this link on ${pairRequest.name} to review and approve the request:`}
           </p>
-          <a
-            href={pairRequest.pairing_url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="btn small"
-          >
-            {pairCurrentBrowser ? "Open approval on this device" : "Open pairing link"}
-          </a>
+          {nativeCompanionPairing && (
+            <p className="muted small">
+              Install Jalora Companion first. The link carries only this
+              short-lived, single-use pairing request; the device token is
+              issued to the app only after you review the requesting account
+              and approve the permissions. This project has no Play Store
+              installer; obtain the APK from your Jalora administrator or
+              official release package.
+            </p>
+          )}
+          {androidDeepLink && (
+            <div className="android-pairing">
+              <QRCodeSVG
+                value={androidDeepLink}
+                size={220}
+                level="M"
+                title="One-time Jalora Android pairing QR code"
+              />
+              <div className="column gap">
+                <a
+                  href={androidDeepLink}
+                  className="btn small primary"
+                  aria-label="Open pairing request in Jalora Android Companion"
+                >
+                  Open in Jalora Android Companion
+                </a>
+                <p className="muted small">
+                  Use this button on the Android phone, or scan the QR code
+                  with that phone. If Companion is not installed, install it
+                  from your Jalora administrator or release package first.
+                </p>
+              </div>
+            </div>
+          )}
+          {!nativeCompanionPairing && (
+            <a
+              href={pairRequest.pairing_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn small"
+            >
+              {pairCurrentBrowser ? "Open approval on this device" : "Open pairing link"}
+            </a>
+          )}
           <input
             readOnly
             value={pairRequest.pairing_url}
@@ -498,12 +546,19 @@ export function DeviceAccessPanel({
               );
             }}
           >
-            Copy pairing link
+            {nativeCompanionPairing
+              ? "Copy one-time fallback link"
+              : "Copy pairing link"}
           </button>
         </div>
       )}
 
       <h4>Paired remote devices</h4>
+      <p className="muted small">
+        Online means the companion recently reached the Jalora backend; it does
+        not mean that phone screen control is available while locked. A new
+        pairing stays unknown until its first authenticated heartbeat.
+      </p>
       {devices.length === 0 ? (
         <p className="muted small">No devices paired.</p>
       ) : (
@@ -511,33 +566,37 @@ export function DeviceAccessPanel({
           <div className="provider-row" key={device.id}>
             <div>
               <div className="name">
-                {device.name} · {device.platform} · {
-                  device.connectivity === "online"
-                    ? "online (recently reachable)"
-                    : device.connectivity === "offline"
-                      ? "offline (no recent contact)"
-                      : "unknown (awaiting first contact)"
-                }
-                {device.platform === "android" &&
-                  ` · command poll ${
-                      device.command_poll_status === "active"
-                        ? "active"
-                        : device.command_poll_status === "stale"
-                          ? "stale"
-                          : device.command_poll_status === "offline"
-                            ? "unavailable"
-                            : "not yet observed"
-                  }`}
+                {device.name} · {device.platform} · {device.connectivity}
               </div>
               <div className="model">
                 {device.status === "revoked" ? "revoked" : "paired"} · {(device.scopes || []).join(", ")}
                 {device.last_seen_at
-                  ? ` · Last active ${new Date(device.last_seen_at).toLocaleString()}`
+                  ? ` · Last heartbeat ${new Date(device.last_seen_at).toLocaleString()}`
                   : ""}
-                {device.last_command_poll_at
-                  ? ` · Last command poll ${new Date(device.last_command_poll_at).toLocaleString()}`
+                {device.screen_control_status !== "unavailable"
+                  ? ` · Command polling ${device.screen_control_status === "available" ? "available" : "not polling"}`
+                  : ""}
+                {device.screen_poller_seen_at
+                  ? ` · Last successful command poll ${new Date(device.screen_poller_seen_at).toLocaleString()}`
                   : ""}
               </div>
+                {device.scopes.includes("location.report") && (
+                  <div className="model">
+                    {device.last_location
+                      ? `Last location ${device.last_location.latitude.toFixed(4)}, ${device.last_location.longitude.toFixed(4)} · ±${device.last_location.accuracy_m === null ? "unknown" : `${Math.round(device.last_location.accuracy_m)}m`} · captured ${new Date(device.last_location.captured_at).toLocaleString()}`
+                      : "No location report received yet."}
+                  </div>
+                )}
+              {device.platform === "android" &&
+                device.scopes.includes("remote.screen.control") && (
+                <div className="model">
+                  Required: Jalora Companion and Android Accessibility; screen
+                  tasks also require an unlocked phone.
+                  {device.status === "active" &&
+                    device.screen_control_status === "not_checking_in" &&
+                    " Polling normally restores when Android reconnects the service; check Accessibility settings and battery restrictions if it remains stale."}
+                </div>
+              )}
             </div>
             {device.status !== "revoked" && (
               <button
@@ -551,10 +610,56 @@ export function DeviceAccessPanel({
         ))
       )}
 
+      <h4>Recent Android screen-control actions</h4>
+      <p className="muted small">
+        Heartbeat and command polling are separate signals. After one-time
+        pairing and Accessibility authorization, the service polls automatically
+        when Android keeps it connected; the phone must be unlocked for screen
+        actions. If several phones are available, Jalora asks which one to use.
+        Screen-changing actions require confirmation in Jalora. Command status
+        separates delivery, execution, verification, and completion.
+        Read results are one-time and screen text is cleared after retrieval.
+      </p>
+      {screenCommands.length === 0 ? (
+        <p className="muted small">No screen-control commands yet.</p>
+      ) : (
+        <div className="column gap">
+          {screenCommands.slice(0, 10).map((command) => (
+            <div className="provider-row" key={command.id}>
+              <div>
+                <div className="name">
+                  {devices.find((device) => device.id === command.device_id)?.name
+                    || "Android device"} · {command.action} · {command.status}
+                </div>
+                <div className="model">
+                  {new Date(command.created_at).toLocaleString()}
+                  {` · delivery attempts ${command.retry_count}`}
+                </div>
+                {command.last_error && (
+                  <div className="model">{command.last_error}</div>
+                )}
+                {screenResults[command.id] && (
+                  <pre className="small">{screenResults[command.id]}</pre>
+                )}
+              </div>
+              {command.status === "completed" &&
+                !(command.id in screenResults) && (
+                <button
+                  className="btn small"
+                  onClick={() => void readScreenCommandResult(command)}
+                >
+                  Read result once
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
       <h4>Open a web link on a paired device</h4>
       <p className="muted small">
-        The target companion must be connected. It displays the request and waits
-        for local approval before handing the external link to its browser.
+        The target companion page must be open. It will display the request and
+        wait for a local approval before opening the external link.
       </p>
       <div className="form-grid">
         <label>
@@ -598,48 +703,10 @@ export function DeviceAccessPanel({
               <div>
                 <div className="name">
                   {devices.find((device) => device.id === command.device_id)?.name || "Device"}
-                  {" · "}{command.url || command.action}
-                  {!command.url && command.arguments?.app_id
-                    ? ` · app ${String(command.arguments.app_id)}`
-                    : ""}
+                  {" · "}{command.url}
                 </div>
-                <div className="model">
-                  {command.protocol_status || command.status}
-                  {command.delivery_count ? ` · deliveries ${command.delivery_count}` : ""}
-                  {command.error_code ? ` · ${command.error_code}` : ""}
-                  {typeof command.receipt?.evidence?.operation_result?.status === "string"
-                    ? ` · ${command.receipt.evidence.operation_result.status}`
-                    : ""}
-                  {command.receipt?.evidence?.browser_open_receipt === true
-                    ? " · browser handoff reported"
-                    : ""}
-                </div>
-                {(command.receipt?.evidence?.accessible_controls?.length ||
-                  command.receipt?.evidence?.reason) ? (
-                  <details className="small">
-                    <summary>Device result</summary>
-                    <pre className="small">
-                      {JSON.stringify(
-                        command.receipt.evidence.accessible_controls ||
-                          command.receipt.evidence.reason,
-                        null,
-                        2,
-                      )}
-                    </pre>
-                  </details>
-                ) : null}
+                <div className="model">{command.status}</div>
               </div>
-              {["queued", "delivered", "running"].includes(command.protocol_status || "") && (
-                <button
-                  className="btn small danger"
-                  disabled={busy}
-                  onClick={() => void cancelRemoteCommand(command)}
-                >
-                  {command.protocol_status === "running"
-                    ? "Request cancellation"
-                    : "Cancel request"}
-                </button>
-              )}
             </div>
           ))}
         </div>

@@ -6,7 +6,7 @@ import secrets
 from typing import Sequence, Union
 
 import sqlalchemy as sa
-from alembic import op
+from alembic import context, op
 
 
 revision: str = "v1j_device_command_protocol"
@@ -131,49 +131,78 @@ def upgrade() -> None:
         sa.Column("expected_evidence", sa.JSON()),
         sa.Column("protocol_status", sa.String(16)),
     )
-    connection = op.get_bind()
-    rows = connection.execute(
-        sa.select(
-            commands.c.id,
-            commands.c.user_id,
-            commands.c.device_id,
-            commands.c.action,
-            commands.c.target_url,
-            commands.c.status,
-        )
-    ).mappings().all()
-    for row in rows:
-        arguments = {"url": row["target_url"]}
-        digest_payload = {
-            "action": row["action"],
-            "arguments": arguments,
-            "device_id": row["device_id"],
-            "required_scope": "remote.browser.open_url",
-            "run_id": None,
-            "task_id": None,
-            "task_step_id": None,
-            "user_id": row["user_id"],
-        }
-        payload_digest = hashlib.sha256(
-            json.dumps(
-                digest_payload, sort_keys=True, separators=(",", ":")
-            ).encode("utf-8")
-        ).hexdigest()
-        idempotency_key = hashlib.sha256(
-            f"legacy-device-command:{row['id']}".encode("utf-8")
-        ).hexdigest()
-        connection.execute(
-            sa.update(commands)
-            .where(commands.c.id == row["id"])
-            .values(
-                arguments=arguments,
-                command_nonce=secrets.token_urlsafe(32),
-                idempotency_key=idempotency_key,
-                payload_digest=payload_digest,
-                expected_evidence=["target_approval", "browser_open_receipt"],
-                protocol_status=_legacy_transport_status(row["status"]),
+    if context.is_offline_mode():
+        if op.get_context().dialect.name != "postgresql":
+            raise RuntimeError(
+                "Offline device-command backfill requires PostgreSQL."
+            )
+        op.execute(
+            sa.text(
+                """
+                UPDATE device_remote_commands
+                SET arguments = json_build_object('url', target_url),
+                    command_nonce = replace(gen_random_uuid()::text, '-', ''),
+                    idempotency_key = 'legacy-device-command:' || id,
+                    payload_digest = 'LEGACY_PENDING',
+                    expected_evidence = json_build_array(
+                        'target_approval', 'browser_open_receipt'
+                    ),
+                    protocol_status = CASE status
+                        WHEN 'opened' THEN 'succeeded'
+                        WHEN 'failed' THEN 'failed'
+                        WHEN 'rejected' THEN 'cancelled'
+                        WHEN 'cancelled' THEN 'cancelled'
+                        WHEN 'expired' THEN 'expired'
+                        WHEN 'approved' THEN 'uncertain'
+                        ELSE 'queued'
+                    END
+                """
             )
         )
+    else:
+        connection = op.get_bind()
+        rows = connection.execute(
+            sa.select(
+                commands.c.id,
+                commands.c.user_id,
+                commands.c.device_id,
+                commands.c.action,
+                commands.c.target_url,
+                commands.c.status,
+            )
+        ).mappings().all()
+        for row in rows:
+            arguments = {"url": row["target_url"]}
+            digest_payload = {
+                "action": row["action"],
+                "arguments": arguments,
+                "device_id": row["device_id"],
+                "required_scope": "remote.browser.open_url",
+                "run_id": None,
+                "task_id": None,
+                "task_step_id": None,
+                "user_id": row["user_id"],
+            }
+            payload_digest = hashlib.sha256(
+                json.dumps(
+                    digest_payload, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+            ).hexdigest()
+            idempotency_key = hashlib.sha256(
+                f"legacy-device-command:{row['id']}".encode("utf-8")
+            ).hexdigest()
+            connection.execute(
+                sa.update(commands)
+                .where(commands.c.id == row["id"])
+                .values(
+                    arguments=arguments,
+                    command_nonce=secrets.token_urlsafe(32),
+                    idempotency_key=idempotency_key,
+                    payload_digest=payload_digest,
+                    expected_evidence=["target_approval", "browser_open_receipt"],
+                    protocol_status=_legacy_transport_status(row["status"]),
+                )
+            )
 
     with op.batch_alter_table("device_remote_commands") as batch:
         batch.alter_column(

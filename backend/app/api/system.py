@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import os
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -17,14 +19,11 @@ from app.services import calendar as calendar_service
 from app.services.direct_action import execute_direct_action
 from app.services.model_router import ModelRouter
 from app.services.policy import decide_for_user
-from app.services.provider_state import (
-    disabled_for_preferences,
-    effective_provider_key_source,
-    KEY_REQUIRED_PROVIDERS,
-    overview,
-)
+from app.services.provider_health import snapshot as provider_health_snapshot
+from app.services.provider_state import PROVIDER_NAMES, normalize_disabled, overview
 from app.tools import registry
 
+logger = logging.getLogger("jalora")
 router = APIRouter(prefix="/api", tags=["system"])
 
 
@@ -41,6 +40,43 @@ def health(
     except Exception as exc:  # noqa: BLE001
         database = f"error: {type(exc).__name__}"
         response.status_code = 503
+        logger.warning(
+            "API request method=GET path=/api/health status=503 "
+            "detail=database_unavailable exception_type=%s",
+            type(exc).__name__,
+        )
+    redis_status = "not_configured"
+    if settings.redis_url:
+        try:
+            import redis
+
+            redis.Redis.from_url(settings.redis_url, socket_connect_timeout=2).ping()
+            redis_status = "ok"
+        except Exception as exc:  # noqa: BLE001
+            redis_status = f"error: {type(exc).__name__}"
+            response.status_code = 503
+            logger.warning(
+                "API request method=GET path=/api/health status=503 "
+                "detail=redis_unavailable exception_type=%s",
+                type(exc).__name__,
+            )
+    storage_paths = (
+        settings.data_dir,
+        settings.upload_dir,
+        settings.outputs_dir,
+        settings.workspaces_dir,
+    )
+    storage = (
+        "ok"
+        if all(path.is_dir() and os.access(path, os.W_OK) for path in storage_paths)
+        else "unavailable"
+    )
+    if storage != "ok":
+        response.status_code = 503
+        logger.error(
+            "API request method=GET path=/api/health status=503 "
+            "detail=storage_unavailable"
+        )
     from app.startup import startup_warnings
 
     capabilities = {
@@ -48,11 +84,6 @@ def health(
         "gmail_oauth": bool(settings.gmail_client_id and settings.gmail_client_secret),
         # The exact callback Google must have registered (public, not a secret).
         "gmail_redirect_uri": settings.gmail_callback_url,
-        # Google Calendar and Drive share the same OAuth client as Gmail.
-        "google_integrations_oauth": bool(
-            settings.gmail_client_id and settings.gmail_client_secret
-        ),
-        "google_integrations_redirect_uri": settings.oauth_callback_url,
         "email_provider": settings.email_provider or "auto",
         "twilio": bool(settings.twilio_account_sid and settings.twilio_auth_token),
         "telnyx": bool(settings.telnyx_api_key and settings.telnyx_account_sid),
@@ -78,10 +109,18 @@ def health(
         "maps_provider": settings.maps_provider or "auto",
         "weather_provider": settings.weather_provider or "auto",
         "translate_provider": settings.translate_provider or "auto",
+        "redis": redis_status,
+        "storage": storage,
     }
 
     return HealthResponse(
-        status="ok" if database == "ok" else "degraded",
+        status=(
+            "ok"
+            if database == "ok"
+            and redis_status in {"ok", "not_configured"}
+            and storage == "ok"
+            else "degraded"
+        ),
         version=settings.version,
         env=settings.env,
         database=database,
@@ -100,43 +139,38 @@ def providers(user: User = Depends(get_current_user)):
     preference, which is what routing actually honours.
     """
     settings = get_settings()
-    disabled = disabled_for_preferences(user.prefs)
+    disabled = normalize_disabled((user.prefs or {}).get("disabled_providers"))
     provider_status = overview(settings, disabled)
     stored_keys = (user.prefs or {}).get("provider_keys") or {}
+    for name in PROVIDER_NAMES:
+        info = provider_status.get(name)
+        if info is None:
+            continue
+        keyless = bool(info["keyless"])
+        jalora_key_configured = bool(info["configured"]) and not keyless
+        user_key_configured = bool(stored_keys.get(name))
+        info["jalora_key_configured"] = jalora_key_configured
+        info["user_key_configured"] = user_key_configured
+        info["configured"] = (
+            bool(info["configured"]) if keyless
+            else jalora_key_configured or user_key_configured
+        )
+        info["usable"] = info["configured"] and not info["disabled"]
+        info["local_only"] = name in {"ollama", "lmstudio", "jan"}
     for name, label in (("copilot", "GitHub Copilot SDK"), ("codex", "OpenAI Codex SDK")):
+        user_key_configured = bool(stored_keys.get(name))
+        is_disabled = name in disabled
         provider_status[name] = {
             "model": label,
-            "configured": False,
+            "configured": user_key_configured,
+            "jalora_key_configured": False,
+            "user_key_configured": user_key_configured,
             "keyless": False,
-            "disabled": name in disabled,
-            "usable": False,
+            "disabled": is_disabled,
+            "usable": user_key_configured and not is_disabled,
+            "local_only": False,
             "logo": name,
         }
-    developer_status = settings.provider_status()
-    preferences = user.prefs or {}
-    for name, info in provider_status.items():
-        supports_keys = name in KEY_REQUIRED_PROVIDERS
-        has_user_key = (
-            supports_keys
-            and isinstance(stored_keys, dict)
-            and bool(stored_keys.get(name))
-        )
-        developer_key_available = bool(
-            supports_keys
-            and developer_status.get(name, {}).get("configured")
-        )
-        source = effective_provider_key_source(
-            preferences,
-            name,
-            developer_key_available=developer_key_available,
-            user_key_available=has_user_key,
-        )
-        info["has_user_key"] = has_user_key
-        info["developer_key_available"] = developer_key_available
-        info["credential_source"] = source
-        if not info.get("keyless"):
-            info["configured"] = source is not None
-            info["usable"] = bool(source is not None and not info["disabled"])
     return {
         "providers": provider_status,
         "disabled_providers": disabled,
@@ -147,9 +181,14 @@ def providers(user: User = Depends(get_current_user)):
 async def provider_availability(model_router: ModelRouter = Depends(get_router)):
     """Live reachability checks (e.g. is Ollama actually running?)."""
     out = {}
+    health = provider_health_snapshot()
     for name in model_router.specs:
         out[name] = {
             "configured": model_router.is_configured(name),
+            "health": health.get(name, {
+                "status": "unknown",
+                "cooldown_seconds": 0,
+            }),
             **(await model_router.healthcheck(name) if model_router.is_configured(name) else {}),
         }
     return {"providers": out}

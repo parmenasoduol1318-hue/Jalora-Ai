@@ -7,8 +7,9 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 
 from app.api.creative._helpers import (
+    editable_project,
+    owned_asset,
     owned_clip,
-    owned_project,
     owned_track,
     require_creative,
     serialize_clip,
@@ -35,7 +36,7 @@ _DEFAULT_TRANSFORM = {"x": 0, "y": 0, "scale": 1.0, "rotation": 0, "opacity": 1.
 @router.post("/projects/{project_id}/tracks", status_code=status.HTTP_201_CREATED)
 def create_track(project_id: str, req: TrackCreateRequest,
                  db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    project = owned_project(db, user, project_id)
+    project = editable_project(db, user, project_id)
     if req.track_index is None:
         req.track_index = (max([t.track_index for t in project.tracks], default=-1) + 1)
     track = TimelineTrack(
@@ -124,7 +125,33 @@ def save_timeline(project_id: str, req: TimelineSaveRequest,
     Existing tracks/clips are removed and re-created from the payload so the
     editor can persist an entire timeline state in one call.
     """
-    project = owned_project(db, user, project_id)
+    project = editable_project(db, user, project_id)
+    client_track_ids = [track.get("id") for track in req.tracks]
+    if (
+        any(not isinstance(track_id, str) or not track_id for track_id in client_track_ids)
+        or len(set(client_track_ids)) != len(client_track_ids)
+    ):
+        raise BadRequestError(
+            "Each submitted timeline track must have a unique ID.",
+            "INVALID_TRACK_ID",
+        )
+    client_track_id_set = set(client_track_ids)
+    clips = [
+        clip
+        for track in req.tracks
+        for clip in track.get("clips", [])
+    ] + req.clips
+    for clip in clips:
+        asset_id = clip.get("asset_id")
+        if asset_id:
+            owned_asset(db, user, asset_id)
+    for clip in req.clips:
+        if clip.get("track_id") not in client_track_id_set:
+            raise BadRequestError(
+                "Each top-level clip must reference a track in this timeline.",
+                "INVALID_TRACK",
+            )
+
     for track in list(project.tracks):
         db.delete(track)
     db.flush()
@@ -149,9 +176,7 @@ def save_timeline(project_id: str, req: TimelineSaveRequest,
             db.add(_clip_from_payload(track.id, cdata))
     # clips posted at the top level (with track_id reference)
     for cdata in req.clips:
-        track_id = created_tracks.get(cdata.get("track_id"), cdata.get("track_id"))
-        if track_id and db.get(TimelineTrack, track_id):
-            db.add(_clip_from_payload(track_id, cdata))
+        db.add(_clip_from_payload(created_tracks[cdata["track_id"]], cdata))
     db.commit()
     db.refresh(project)
     from app.api.creative._helpers import serialize_project

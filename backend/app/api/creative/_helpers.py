@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import mimetypes
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
+from sqlalchemy import or_
 from fastapi import Depends
 from sqlalchemy.orm import Session
 
@@ -19,6 +21,7 @@ from app.errors import (
     ServiceUnavailableError,
 )
 from app.models.creative import (
+    BrandKit,
     CreativeProject,
     CreativeProjectShare,
     CreativeProjectVersion,
@@ -40,6 +43,8 @@ _MEDIA_TYPE_MAP = {
               ".opus": "audio/opus"},
     "video": {".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime",
               ".mkv": "video/x-matroska", ".m4v": "video/x-m4v", ".avi": "video/x-msvideo"},
+    "model": {".glb": "model/gltf-binary", ".gltf": "model/gltf+json",
+              ".obj": "text/plain", ".stl": "model/stl"},
 }
 
 
@@ -72,13 +77,45 @@ def owned_project(db: Session, user: User, project_id: str) -> CreativeProject:
     project = db.get(CreativeProject, project_id)
     if project is None:
         raise NotFoundError("Project not found.", "PROJECT_NOT_FOUND")
-    if project.user_id != user.id:
-        share = (db.query(CreativeProjectShare)
-                 .filter(CreativeProjectShare.project_id == project_id,
-                         CreativeProjectShare.shared_with_user_id == user.id)
-                 .first())
-        if share is None:
-            raise ForbiddenError("You do not have access to this project.", "NOT_OWNER")
+    if project.user_id == user.id:
+        return project
+    share = (db.query(CreativeProjectShare)
+             .filter(
+                 CreativeProjectShare.project_id == project_id,
+                 CreativeProjectShare.shared_with_user_id == user.id,
+                 or_(
+                     CreativeProjectShare.expires_at.is_(None),
+                     CreativeProjectShare.expires_at
+                     > datetime.now(timezone.utc).replace(tzinfo=None),
+                 ),
+             )
+             .first())
+    if share is None:
+        raise NotFoundError("Project not found.", "PROJECT_NOT_FOUND")
+    return project
+
+
+def editable_project(db: Session, user: User, project_id: str) -> CreativeProject:
+    project = owned_project(db, user, project_id)
+    if project.user_id == user.id:
+        return project
+    share = (db.query(CreativeProjectShare)
+             .filter(
+                 CreativeProjectShare.project_id == project_id,
+                 CreativeProjectShare.shared_with_user_id == user.id,
+                 CreativeProjectShare.role == "editor",
+                 or_(
+                     CreativeProjectShare.expires_at.is_(None),
+                     CreativeProjectShare.expires_at
+                     > datetime.now(timezone.utc).replace(tzinfo=None),
+                 ),
+             )
+             .first())
+    if share is None:
+        raise ForbiddenError(
+            "An active editor share is required to modify this project.",
+            "PROJECT_EDIT_FORBIDDEN",
+        )
     return project
 
 
@@ -91,11 +128,18 @@ def owned_asset(db: Session, user: User, asset_id: str) -> MediaAsset:
     return asset
 
 
+def owned_brand_kit(db: Session, user: User, brand_kit_id: str) -> BrandKit:
+    kit = db.get(BrandKit, brand_kit_id)
+    if kit is None or kit.user_id != user.id:
+        raise NotFoundError("Brand kit not found.", "BRAND_KIT_NOT_FOUND")
+    return kit
+
+
 def owned_track(db: Session, user: User, track_id: str) -> TimelineTrack:
     track = db.get(TimelineTrack, track_id)
     if track is None:
         raise NotFoundError("Track not found.", "TRACK_NOT_FOUND")
-    owned_project(db, user, track.project_id)
+    editable_project(db, user, track.project_id)
     return track
 
 
@@ -103,7 +147,7 @@ def owned_clip(db: Session, user: User, clip_id: str) -> TimelineClip:
     clip = db.get(TimelineClip, clip_id)
     if clip is None:
         raise NotFoundError("Clip not found.", "CLIP_NOT_FOUND")
-    owned_project(db, user, clip.track.project_id)
+    editable_project(db, user, clip.track.project_id)
     return clip
 
 

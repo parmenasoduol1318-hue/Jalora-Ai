@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 
 from fastapi import APIRouter, Depends, File, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, get_db, get_router
+from app.api.deps import get_current_user, get_current_user_for_asset, get_db, get_router
+from app.config import get_settings
 from app.errors import (
     BadRequestError,
     ForbiddenError,
@@ -18,16 +20,15 @@ from app.models.user import User
 from app.schemas import DocumentOut, DocumentQueryResponse
 from app.services.direct_action import execute_direct_action
 from app.services.document_service import (
-    MAX_BYTES_BY_EXTENSION,
     MAX_UPLOAD_BYTES,
-    analyze_tabular_document,
     prepare_document_upload,
     retrieve_for_document,
     search_files,
+    validate_upload,
 )
 from app.services.model_router import ModelRouter
 from app.services.policy import decide_for_user
-from app.services.provider_state import disabled_for_preferences
+from app.services.provider_state import normalize_disabled
 from app.tools import registry
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
@@ -51,20 +52,9 @@ async def upload_document(file: UploadFile = File(...),
                           user: User = Depends(get_current_user),
                           db: Session = Depends(get_db),
                           model_router: ModelRouter = Depends(get_router)):
-    extension = (file.filename or "").rsplit(".", 1)
-    ext = f".{extension[-1].lower()}" if len(extension) == 2 else ""
-    byte_limit = MAX_BYTES_BY_EXTENSION.get(ext, MAX_UPLOAD_BYTES)
-    content = await file.read(byte_limit + 1)
-    if len(content) > byte_limit:
-        limit = (
-            f"{byte_limit // (1024 * 1024)} MB"
-            if byte_limit >= 1024 * 1024
-            else f"{byte_limit} bytes"
-        )
-        raise BadRequestError(
-            f"File exceeds the {limit} upload limit for this type.",
-            "FILE_TOO_LARGE",
-        )
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise BadRequestError("File exceeds the 25 MB upload limit.", "FILE_TOO_LARGE")
     if not content:
         raise BadRequestError("The uploaded file is empty.", "EMPTY_FILE")
     doc = await prepare_document_upload(
@@ -127,15 +117,23 @@ async def search_documents(q: str, user: User = Depends(get_current_user)):
     return {"query": q, "results": await search_files(user_id=user.id, query=q)}
 
 
-@router.post("/{document_id}/analyze", response_model=dict)
-def analyze_document(
+@router.get("/{document_id}/file")
+def get_document_file(
     document_id: str,
-    user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user_for_asset),
     db: Session = Depends(get_db),
 ):
-    """Run bounded, deterministic statistics on an owned CSV/XLSX upload."""
-    return analyze_tabular_document(
-        db, user_id=user.id, document_id=document_id,
+    document = db.get(Document, document_id)
+    if document is None or document.user_id != user.id:
+        raise NotFoundError("Document not found.")
+    path = get_settings().upload_dir / f"{document.id}{validate_upload(document.filename)}"
+    if not path.is_file():
+        raise NotFoundError("Uploaded document file not found.", "DOCUMENT_FILE_NOT_FOUND")
+    return FileResponse(
+        path,
+        media_type=document.mime_type,
+        filename=document.filename,
+        content_disposition_type="attachment",
     )
 
 
@@ -215,7 +213,8 @@ async def query_document(document_id: str, payload: dict,
     ]
     route = model_router.route(
         message=question, complexity="complex",
-        disabled=disabled_for_preferences(user.prefs),
+        disabled=normalize_disabled((user.prefs or {}).get("disabled_providers")),
+        require_private=bool((user.prefs or {}).get("local_model_only", False)),
     )
     model = model_router.get_model(route)
     result = await model.ainvoke(messages)

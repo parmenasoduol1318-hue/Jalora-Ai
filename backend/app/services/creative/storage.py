@@ -31,6 +31,7 @@ _ALLOWED_IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff",
 _ALLOWED_VIDEO_EXT = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
 _ALLOWED_AUDIO_EXT = {".mp3", ".wav", ".aac", ".flac", ".ogg", ".m4a", ".opus"}
 _ALLOWED_TEXT_EXT = {".srt", ".vtt", ".txt", ".json"}
+_ALLOWED_MODEL_EXT = {".glb", ".gltf", ".obj", ".stl"}
 
 
 def creative_dir(user_id: str) -> Path:
@@ -84,6 +85,8 @@ def sniff_and_classify(filename: str, content: bytes) -> tuple[str, str]:
         return "audio", ext
     if ext in _ALLOWED_TEXT_EXT:
         return "text", ext
+    if ext in _ALLOWED_MODEL_EXT:
+        return "model", ext
     raise ValueError(f"unsupported file type: {filename!r}")
 
 

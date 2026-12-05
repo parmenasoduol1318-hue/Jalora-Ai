@@ -67,6 +67,7 @@ async def explain_math(
     disabled: Any = None,
     level: str | None = None,
     show_working: bool | None = None,
+    require_private: bool = False,
 ) -> str:
     """Return a model explanation followed by the verified answer block.
 
@@ -90,9 +91,10 @@ async def explain_math(
     try:
         route = router.route(
             message=question,
-            provider_override=provider_override,
-            model_override=model_override,
+            provider_override=None if require_private else provider_override,
+            model_override=None if require_private else model_override,
             disabled=disabled,
+            require_private=require_private,
         )
         model = router.get_model(route)
     except ModelNotConfiguredError:

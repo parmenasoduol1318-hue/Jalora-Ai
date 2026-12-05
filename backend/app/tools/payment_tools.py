@@ -1,8 +1,8 @@
 """Payment tools (A§ payments & travel).
 
-`send_payment` is a STRICT action — it moves real money and requires explicit
-user approval + extra scrutiny (see ``app/tools/base.py``).  Mock-first: without
-a configured Stripe account it returns an immediate deterministic receipt.
+`send_payment` is a STRICT action and requires explicit user approval. Mock
+receipts are simulations; Jalora reports them as such and does not claim money
+was moved.
 """
 from __future__ import annotations
 
@@ -18,8 +18,10 @@ def _user_id() -> str:
 
 async def send_payment(recipient: str, amount: float, currency: str = "usd",
                        description: str = "") -> ToolResult:
-    """Send money to a recipient (phone, email, contact name, or account id).
-    Always pauses for your explicit confirmation before any funds are moved.
+    """Request a payment to a recipient.
+
+    Live payments are unavailable until Jalora can verify the recipient
+    destination. Mock mode returns a simulation and moves no money.
     """
     if not recipient or not str(recipient).strip():
         return ToolResult.fail(
@@ -36,9 +38,22 @@ async def send_payment(recipient: str, amount: float, currency: str = "usd",
         )
     except payments.PaymentError as exc:
         return ToolResult.fail(exc.code, exc.detail, message=exc.detail)
+    if receipt.provider == "mock":
+        return ToolResult.ok(
+            f"SIMULATED payment only: no money was moved. "
+            f"Would pay {receipt.amount} {receipt.currency} to {receipt.to}.",
+            receipt.as_dict(),
+        )
+    if receipt.status != "succeeded":
+        return ToolResult.fail(
+            "PAYMENT_NOT_COMPLETED",
+            f"The provider reported payment status {receipt.status}; "
+            "no successful payment is confirmed.",
+            data=receipt.as_dict(),
+        )
     return ToolResult.ok(
-        f"Payment of {receipt.amount} {receipt.currency} queued to {receipt.to} "
-        f"via {receipt.provider} ({receipt.receipt_id}).",
+        f"The provider confirmed payment of {receipt.amount} "
+        f"{receipt.currency} to {receipt.to}.",
         receipt.as_dict(),
     )
 

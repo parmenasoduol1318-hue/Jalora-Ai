@@ -17,11 +17,11 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, UploadFile, WebSocket
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, validate_access_token_session
 from app.auth.security import decode_access_token
 from app.config import get_settings
 from app.database.session import SessionLocal
-from app.errors import BadRequestError, ServiceUnavailableError
+from app.errors import AuthError, BadRequestError, ServiceUnavailableError
 from app.models.call import Call
 from app.models.user import User
 from app.schemas import TranscribeOut, VoiceConfigOut
@@ -101,11 +101,10 @@ async def live_call_websocket(websocket: WebSocket) -> None:
     """Live in-app two-way voice call (Phase 1).
 
     Auth is via ``?token=<jwt>`` (browsers cannot set headers on WebSockets).
-    The     client sends a ``start`` control after its microphone and playback context
-    are ready, then binary PCM16 @ 16 kHz frames plus JSON control messages
-    (``end`` to finish an utterance, ``text`` for typed input, ``confirm`` for
-    tool approvals, ``hangup`` to end). The server streams transcript, call
-    state, tool and PCM16 audio events. See ``app.services.voice_session``.
+    The client sends binary PCM16 @ 16 kHz frames plus JSON control messages
+    (``end`` to finish a push-to-talk utterance, ``text`` for typed input,
+    ``confirm`` for tool approvals, ``hangup`` to end); the server streams back
+    transcript, tool and PCM16 audio events. See ``app.services.voice_session``.
     """
     settings = get_settings()
     if not getattr(settings, "voice_enabled", True):
@@ -115,12 +114,12 @@ async def live_call_websocket(websocket: WebSocket) -> None:
     token = websocket.query_params.get("token", "")
     try:
         payload = decode_access_token(token)
-    except Exception:  # noqa: BLE001 - any decode failure = unauthenticated
+        with SessionLocal() as db:
+            validate_access_token_session(payload, db)
+            user = db.get(User, str(payload.get("sub", "")))
+    except AuthError:
         await websocket.close(code=1008)  # policy violation
         return
-    user_id = str(payload.get("sub", ""))
-    with SessionLocal() as db:
-        user = db.get(User, user_id)
     if user is None or not user.is_active:
         await websocket.close(code=1008)
         return
@@ -153,8 +152,7 @@ async def live_call_websocket(websocket: WebSocket) -> None:
         router=voice_session_service.get_model_router(),
     )
     try:
-        await session.prepare()
-        started = False
+        await session.start()
         while True:
             try:
                 message = await websocket.receive()
@@ -164,8 +162,7 @@ async def live_call_websocket(websocket: WebSocket) -> None:
             if mtype == "websocket.disconnect":
                 break
             if message.get("bytes") is not None:
-                if started:
-                    await session.handle_audio(message["bytes"])
+                await session.handle_audio(message["bytes"])
                 continue
             raw = message.get("text")
             if not raw:
@@ -179,15 +176,6 @@ async def live_call_websocket(websocket: WebSocket) -> None:
             if data.get("type") in ("hangup", "stop"):
                 await session.close("hangup")
                 break
-            if data.get("type") == "start" and not started:
-                purpose = str(data.get("purpose") or "").strip()
-                if purpose:
-                    session.purpose = purpose
-                await session.start()
-                started = True
-                continue
-            if not started:
-                continue
             await session.handle_control(data)
     finally:
         await session.close("disconnect")

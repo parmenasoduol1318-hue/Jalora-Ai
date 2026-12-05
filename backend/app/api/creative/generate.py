@@ -3,15 +3,21 @@ from __future__ import annotations
 
 import time
 import uuid
+import csv
+import io
+import html
+import math
+import json
 from collections import defaultdict
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, File, UploadFile, status
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.creative._helpers import (
+    editable_project,
     owned_asset,
-    owned_project,
     persist_bytes,
     require_creative,
     serialize_asset,
@@ -39,6 +45,20 @@ from app.services.creative.providers import FALLBACK_CODES as _FALLBACK_CODES
 # In-memory per-user rate-limit windows for image generation.
 # (Production with multiple workers should back this with Redis.)
 _image_rate_buckets: dict[str, list[float]] = defaultdict(list)
+
+
+class VisualizationSeries(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    values: list[float]
+
+
+class VisualizationRequest(BaseModel):
+    chart_type: str = Field(pattern="^(table|bar|line|pie|scatter|area|3d_line|3d_scatter|3d_surface)$")
+    title: str = Field(default="Untitled visualization", max_length=255)
+    labels: list[str] = Field(default_factory=list, max_length=500)
+    series: list[VisualizationSeries] = Field(default_factory=list, max_length=20)
+    project_id: str | None = Field(default=None, max_length=36)
+
 
 
 @router.get("/capabilities")
@@ -204,7 +224,7 @@ def generate_image(req: ImageGenerationRequest, db: Session = Depends(get_db),
                    settings: Settings = Depends(get_settings)):
     _check_image_rate_limit(user, settings)
     if req.project_id:
-        owned_project(db, user, req.project_id)
+        editable_project(db, user, req.project_id)
     ref = _resolve_ref(db, user, req.reference_asset_id)
     mask = _resolve_ref(db, user, req.mask_asset_id)
     return _sync_generate("image", req, db, user, settings,
@@ -216,7 +236,7 @@ def generate_audio(req: AudioGenerationRequest, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user),
                    settings: Settings = Depends(get_settings)):
     if req.project_id:
-        owned_project(db, user, req.project_id)
+        editable_project(db, user, req.project_id)
     return _sync_generate("audio", req, db, user, settings, project_id=req.project_id)
 
 
@@ -225,7 +245,7 @@ def generate_video(req: VideoGenerationRequest, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user),
                    settings: Settings = Depends(get_settings)):
     if req.project_id:
-        owned_project(db, user, req.project_id)
+        editable_project(db, user, req.project_id)
     ref = _resolve_ref(db, user, req.reference_asset_id)
     provider = providers.resolve_provider("video", req.provider, settings)
     gen_request = providers.GenRequest(
@@ -254,6 +274,365 @@ def generate_video(req: VideoGenerationRequest, db: Session = Depends(get_db),
         "provider": req.provider, "model": req.model, "reference_image": ref,
     })
     return {"success": True, "job": serialize_generation_job(job)}
+
+
+@router.post("/visualize/csv")
+async def visualize_csv(
+    file: UploadFile = File(...),
+    project_id: str | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+):
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise BadRequestError("Upload a CSV file.", "VISUALIZATION_CSV_REQUIRED")
+    content = await file.read()
+    max_bytes = max(1, settings.creative_max_upload_mb) * 1024 * 1024
+    if len(content) > max_bytes:
+        raise BadRequestError("CSV upload exceeds the configured size limit.", "VISUALIZATION_CSV_TOO_LARGE")
+    try:
+        text = content.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise BadRequestError("CSV must be UTF-8 encoded.", "VISUALIZATION_CSV_ENCODING") from exc
+
+    try:
+        rows = list(csv.reader(io.StringIO(text)))
+    except csv.Error as exc:
+        raise BadRequestError("The uploaded CSV could not be parsed.", "VISUALIZATION_CSV_PARSE") from exc
+    if not rows or not rows[0]:
+        raise BadRequestError("CSV has no header row.", "VISUALIZATION_CSV_HEADER")
+    if len(rows) > 1001:
+        raise BadRequestError("CSV supports at most 1000 data rows per visualization.", "VISUALIZATION_CSV_ROWS")
+    if len(rows[0]) > 500:
+        raise BadRequestError("CSV supports at most 500 columns.", "VISUALIZATION_CSV_COLUMNS")
+    if project_id:
+        editable_project(db, user, project_id)
+
+    headers = [str(value).strip() or f"Column {index + 1}" for index, value in enumerate(rows[0])]
+    data_rows = rows[1:]
+    columns = []
+    for column_index, header in enumerate(headers):
+        values = [row[column_index].strip() if column_index < len(row) else "" for row in data_rows]
+        non_empty = [value for value in values if value]
+        numeric_values = []
+        for value in non_empty:
+            try:
+                numeric_values.append(float(value))
+            except ValueError:
+                pass
+        numeric = bool(non_empty) and len(numeric_values) == len(non_empty)
+        missing = sum(1 for value in values if not value)
+        columns.append({
+            "name": header,
+            "type": "number" if numeric else "text",
+            "missing": missing,
+            "numeric_count": len(numeric_values),
+        })
+
+    labels = [row[0].strip() if row else "" for row in data_rows]
+    asset = persist_bytes(
+        db,
+        user.id,
+        content,
+        f"data_{uuid.uuid4().hex[:8]}_{Path(file.filename).stem[:80]}.csv",
+        file_type="text",
+        source="uploaded",
+        subdir="uploads",
+        project_id=project_id,
+        metadata={
+            "kind": "table",
+            "source": "uploaded_csv",
+            "original_filename": file.filename,
+            "row_count": len(data_rows),
+            "column_count": len(headers),
+            "columns": columns,
+        },
+    )
+    return {
+        "success": True,
+        "asset": serialize_asset(asset),
+        "labels": labels[:500],
+        "columns": columns,
+        "row_count": len(data_rows),
+        "column_count": len(headers),
+        "preview": [row[:500] for row in data_rows[:10]],
+    }
+
+
+@router.post("/visualize/analyze")
+def analyze_visualization_asset(
+    payload: dict,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    asset_id = str(payload.get("asset_id") or "").strip()
+    if not asset_id:
+        raise BadRequestError("asset_id is required.", "VISUALIZATION_ASSET_REQUIRED")
+    asset = owned_asset(db, user, asset_id)
+    path = storage.resolve(user.id, asset.file_path)
+    if not path.exists():
+        raise NotFoundError("Uploaded CSV file is missing.", "VISUALIZATION_FILE_MISSING")
+    if path.suffix.lower() != ".csv":
+        raise BadRequestError("The asset is not a CSV file.", "VISUALIZATION_NOT_CSV")
+
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+        rows = list(csv.reader(io.StringIO(text)))
+    except (UnicodeDecodeError, csv.Error, OSError) as exc:
+        raise BadRequestError("The uploaded CSV could not be analyzed.", "VISUALIZATION_ANALYSIS_FAILED") from exc
+    if not rows or not rows[0]:
+        raise BadRequestError("CSV has no header row.", "VISUALIZATION_CSV_HEADER")
+
+    headers = [str(value).strip() or f"Column {index + 1}" for index, value in enumerate(rows[0])]
+    data_rows = rows[1:]
+    summaries = []
+    for column_index, header in enumerate(headers):
+        raw_values = [row[column_index].strip() if column_index < len(row) else "" for row in data_rows]
+        missing = sum(1 for value in raw_values if not value)
+        numeric_values = []
+        for value in raw_values:
+            if not value:
+                continue
+            try:
+                numeric_values.append(float(value))
+            except ValueError:
+                break
+        else:
+            if numeric_values:
+                ordered = sorted(numeric_values)
+                midpoint = len(ordered) // 2
+                median = (
+                    ordered[midpoint]
+                    if len(ordered) % 2
+                    else (ordered[midpoint - 1] + ordered[midpoint]) / 2
+                )
+                summaries.append({
+                    "name": header,
+                    "type": "number",
+                    "count": len(numeric_values),
+                    "missing": missing,
+                    "minimum": ordered[0],
+                    "maximum": ordered[-1],
+                    "mean": sum(numeric_values) / len(numeric_values),
+                    "median": median,
+                })
+                continue
+        text_count = sum(1 for value in raw_values if value)
+        summaries.append({
+            "name": header,
+            "type": "text",
+            "count": text_count,
+            "missing": missing,
+            "distinct": len(set(value for value in raw_values if value)),
+        })
+
+    return {
+        "success": True,
+        "asset_id": asset.id,
+        "row_count": len(data_rows),
+        "column_count": len(headers),
+        "summaries": summaries,
+    }
+
+
+def _escape_svg_text(value: str) -> str:
+    return html.escape(str(value), quote=True)
+
+
+@router.post("/visualize")
+def create_visualization(
+    req: VisualizationRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if req.project_id:
+        editable_project(db, user, req.project_id)
+    if not req.series:
+        raise BadRequestError("Provide at least one data series.", "VISUALIZATION_SERIES_REQUIRED")
+    longest = max((len(series.values) for series in req.series), default=0)
+    if longest == 0:
+        raise BadRequestError("Provide at least one data value.", "VISUALIZATION_VALUES_REQUIRED")
+    labels = list(req.labels)
+    if len(labels) < longest:
+        labels += [str(index + 1) for index in range(len(labels), longest)]
+    labels = labels[:longest]
+
+    if req.chart_type.startswith("3d_"):
+        payload = {
+            "kind": req.chart_type,
+            "title": req.title,
+            "axes": {
+                "x": "Period / label",
+                "y": "Value",
+                "z": "Series",
+            },
+            "labels": labels,
+            "series": [
+                {"name": series.name, "values": list(series.values[:longest])}
+                for series in req.series
+            ],
+            "source": "actual_user_data",
+            "z_mapping": "Categorical series position; no Z values are fabricated",
+        }
+        data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        asset = persist_bytes(
+            db,
+            user.id,
+            data,
+            f"chart_{req.chart_type}_{uuid.uuid4().hex[:8]}_data.json",
+            file_type="text",
+            source="generated",
+            subdir="generated",
+            project_id=req.project_id,
+            metadata={
+                "kind": req.chart_type,
+                "title": req.title,
+                "source": "actual_user_data",
+                "z_mapping": "Categorical series position",
+            },
+        )
+        return {"success": True, "kind": req.chart_type, "asset": serialize_asset(asset)}
+
+    if req.chart_type == "table":
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(["Label", *[series.name for series in req.series]])
+        for index, label in enumerate(labels):
+            writer.writerow([label, *[
+                series.values[index] if index < len(series.values) else ""
+                for series in req.series
+            ]])
+        data = buffer.getvalue().encode("utf-8")
+        asset = persist_bytes(
+            db,
+            user.id,
+            data,
+            f"table_{uuid.uuid4().hex[:8]}.csv",
+            file_type="text",
+            source="generated",
+            subdir="generated",
+            project_id=req.project_id,
+            metadata={"kind": "table", "title": req.title, "source": "user_data"},
+        )
+        return {"success": True, "kind": "table", "asset": serialize_asset(asset)}
+
+    width, height = 960, 540
+    left, right, top, bottom = 90, 40, 60, 90
+    plot_width = width - left - right
+    plot_height = height - top - bottom
+    all_values = [value for series in req.series for value in series.values[:longest]]
+    min_value = min([*all_values, 0.0])
+    max_value = max([*all_values, 1.0])
+    span = max_value - min_value or 1.0
+    palette = ["#20c997", "#087cff", "#f59f00", "#845ef7", "#fa5252", "#15aabf"]
+
+    def x_pos(index: int) -> float:
+        if longest <= 1:
+            return left + plot_width / 2
+        return left + (plot_width * index / (longest - 1))
+
+    def y_pos(value: float) -> float:
+        return top + plot_height - ((value - min_value) / span * plot_height)
+
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#07111f"/>',
+        f'<text x="{left}" y="34" fill="#edf5ff" font-family="Segoe UI,Arial" font-size="22" font-weight="700">{_escape_svg_text(req.title)}</text>',
+    ]
+    for tick in range(5):
+        value = min_value + span * tick / 4
+        y = top + plot_height - plot_height * tick / 4
+        svg.append(f'<line x1="{left}" y1="{y:.1f}" x2="{width-right}" y2="{y:.1f}" stroke="#25384f" stroke-width="1"/>')
+        svg.append(f'<text x="{left-12}" y="{y+5:.1f}" text-anchor="end" fill="#91a5bf" font-family="Segoe UI,Arial" font-size="12">{value:.1f}</text>')
+
+    if req.chart_type == "pie":
+        cx, cy, radius = 480, 290, 180
+        positive_total = sum(max(value, 0.0) for series in req.series for value in series.values[:longest])
+        offset = -math.pi / 2
+        for series_index, series in enumerate(req.series):
+            value = sum(max(value, 0.0) for value in series.values[:longest])
+            angle = (value / positive_total * math.tau) if positive_total else 0
+            x1, y1 = cx + radius * math.cos(offset), cy + radius * math.sin(offset)
+            x2, y2 = cx + radius * math.cos(offset + angle), cy + radius * math.sin(offset + angle)
+            large = 1 if angle > math.pi else 0
+            color = palette[series_index % len(palette)]
+            svg.append(f'<path d="M {cx} {cy} L {x1:.1f} {y1:.1f} A {radius} {radius} 0 {large} 1 {x2:.1f} {y2:.1f} Z" fill="{color}" opacity="0.92"/>')
+            offset += angle
+    else:
+        bar_width = plot_width / max(longest * max(len(req.series), 1), 1) * 0.62
+        for series_index, series in enumerate(req.series):
+            color = palette[series_index % len(palette)]
+            points = []
+            for index, value in enumerate(series.values[:longest]):
+                x = x_pos(index)
+                y = y_pos(value)
+                points.append(f"{x:.1f},{y:.1f}")
+                if req.chart_type in ("bar", "area"):
+                    group_width = bar_width * len(req.series)
+                    bar_x = left + (plot_width * index / longest) + series_index * bar_width + (plot_width / longest - group_width) / 2
+                    bar_y = y
+                    bar_height = top + plot_height - y
+                    svg.append(f'<rect x="{bar_x:.1f}" y="{bar_y:.1f}" width="{bar_width*0.82:.1f}" height="{bar_height:.1f}" rx="3" fill="{color}" opacity="0.88"/>')
+                elif req.chart_type in ("line", "scatter"):
+                    svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5" fill="{color}"/>')
+            if req.chart_type in ("line", "area") and len(points) > 1:
+                svg.append(f'<polyline points="{" ".join(points)}" fill="{color if req.chart_type == "area" else "none"}" stroke="{color}" stroke-width="4" fill-opacity="0.28"/>')
+
+    for index, label in enumerate(labels):
+        x = x_pos(index)
+        svg.append(f'<text x="{x:.1f}" y="{height-bottom+32}" text-anchor="middle" fill="#91a5bf" font-family="Segoe UI,Arial" font-size="12">{_escape_svg_text(label)}</text>')
+    legend_y = 44
+    for series_index, series in enumerate(req.series):
+        legend_x = left + series_index * 150
+        color = palette[series_index % len(palette)]
+        svg.append(f'<rect x="{legend_x}" y="{legend_y-10}" width="12" height="12" rx="2" fill="{color}"/>')
+        svg.append(f'<text x="{legend_x+18}" y="{legend_y}" fill="#c9d7ea" font-family="Segoe UI,Arial" font-size="12">{_escape_svg_text(series.name)}</text>')
+    svg.append("</svg>")
+    data = "\n".join(svg).encode("utf-8")
+    asset = persist_bytes(
+        db,
+        user.id,
+        data,
+        f"chart_{req.chart_type}_{uuid.uuid4().hex[:8]}.svg",
+        file_type="image",
+        source="generated",
+        subdir="generated",
+        project_id=req.project_id,
+        metadata={"kind": "chart", "chart_type": req.chart_type, "title": req.title, "source": "actual_user_data"},
+    )
+    return {"success": True, "kind": req.chart_type, "asset": serialize_asset(asset)}
+
+
+@router.post("/3d/validate")
+def validate_3d_asset(
+    payload: dict,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    asset_id = str(payload.get("asset_id") or "").strip()
+    if not asset_id:
+        raise BadRequestError("asset_id is required.", "THREE_D_ASSET_REQUIRED")
+    asset = owned_asset(db, user, asset_id)
+    suffix = Path(asset.filename).suffix.lower()
+    supported = suffix in {".glb", ".gltf", ".obj", ".stl"}
+    if not supported:
+        raise BadRequestError(
+            "The asset format is not supported by the 3D viewer.",
+            "THREE_D_FORMAT_UNSUPPORTED",
+        )
+    path = storage.resolve(user.id, asset.file_path)
+    if not path.is_file():
+        raise NotFoundError("3D asset file not found.", "THREE_D_ASSET_FILE_NOT_FOUND")
+    if suffix == ".glb" and path.stat().st_size < 20:
+        raise BadRequestError("The GLB file is too small or invalid.", "THREE_D_ASSET_INVALID")
+    return {
+        "success": True,
+        "asset": serialize_asset(asset),
+        "supported": supported,
+        "format": suffix.lstrip("."),
+        "generation_available": False,
+        "disclaimer": "This validates an uploaded 3D asset. Text/image-to-3D provider generation is not claimed.",
+    }
 
 
 @router.post("/generate/estimate")

@@ -8,7 +8,12 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from app.agents.intent import classify_intent
-from app.services.memory_capture import extract_explicit_memory
+from app.services.memory_capture import (
+    extract_explicit_memory,
+    extract_named_project_memory,
+    extract_project_memory,
+    extract_project_memory_supersession,
+)
 
 
 def _token(client, email="phaseb@test.com"):
@@ -150,7 +155,317 @@ def test_memory_capture_extraction():
     assert extract_explicit_memory("") is None
 
 
-def test_explicit_memory_capture_stores_recall(client, fake_router):
+def test_project_memory_capture_requires_explicit_decision_or_update():
+    assert extract_project_memory(
+        "We decided to use PostgreSQL for customer records."
+    ) == "We decided to use PostgreSQL for customer records."
+    assert extract_project_memory(
+        "Project requirement: users can delete their uploaded files."
+    ) == "Project requirement: users can delete their uploaded files."
+    assert extract_project_memory(
+        "Maybe we should use PostgreSQL for customer records."
+    ) is None
+    assert extract_project_memory("We discussed PostgreSQL today.") is None
+
+
+def test_project_memory_capture_recognizes_explicit_replacement():
+    assert extract_project_memory_supersession(
+        "We changed the database from PostgreSQL to SQLite."
+    ) == ("PostgreSQL", "We changed the database from PostgreSQL to SQLite.")
+    assert extract_project_memory_supersession(
+        "Maybe change the database from PostgreSQL to SQLite."
+    ) is None
+
+
+def test_named_project_memory_requires_explicit_project_and_update():
+    assert extract_named_project_memory(
+        "Project Atlas: We decided to use PostgreSQL for customer records."
+    ) == (
+        "Atlas",
+        "We decided to use PostgreSQL for customer records.",
+    )
+    assert extract_named_project_memory(
+        "Project Atlas: Maybe PostgreSQL would work."
+    ) is None
+
+
+def test_project_memory_is_saved_and_recalled_only_in_its_project(
+        client, fake_router, monkeypatch):
+    from sqlalchemy import select
+
+    from app.database.session import SessionLocal
+    from app.models.memory import Memory
+    from app.services import chat_service, memory_service
+
+    headers = _token(client, "project-memory@test.com")
+    atlas = client.post(
+        "/api/conversations",
+        json={"title": "Atlas project", "project": "Project Atlas"},
+        headers=headers,
+    ).json()
+    fake_router.script.append(AIMessage(content="I saved the project decision."))
+    captured = client.post(
+        "/api/chat",
+        json={
+            "conversation_id": atlas["id"],
+            "message": "We decided to use PostgreSQL for customer records.",
+        },
+        headers=headers,
+    )
+    assert captured.status_code == 200, captured.text
+    with SessionLocal() as db:
+        atlas_memory = db.scalar(
+            select(Memory).where(
+                Memory.user_id == client.get(
+                    "/api/auth/me", headers=headers
+                ).json()["id"],
+                Memory.kind == "project",
+            )
+        )
+        assert atlas_memory is not None
+        assert atlas_memory.meta["topic"] == "Project Atlas"
+        assert atlas_memory.meta["source_conversation_id"] == atlas["id"]
+
+        nebula_memory, refusal = asyncio.run(memory_service.add_memory_async(
+            db,
+            user_id=atlas_memory.user_id,
+            content="Project Nebula: We decided to use PostgreSQL for customer records.",
+            kind="project",
+            source="user",
+            meta={"topic": "Project Nebula"},
+        ))
+        assert refusal is None
+        assert nebula_memory is not None
+
+    prompt_contexts = []
+    monkeypatch.setattr(
+        chat_service,
+        "build_system_prompt",
+        lambda **kwargs: prompt_contexts.append(kwargs["memory_context"]) or "test prompt",
+    )
+    atlas_followup = client.post(
+        "/api/conversations",
+        json={"title": "Atlas follow-up", "project": "Project Atlas"},
+        headers=headers,
+    ).json()
+    fake_router.script.append(AIMessage(content="Atlas uses PostgreSQL."))
+    recalled_atlas = client.post(
+        "/api/chat",
+        json={
+            "conversation_id": atlas_followup["id"],
+            "message": "What database did we choose for customer records?",
+        },
+        headers=headers,
+    )
+    assert recalled_atlas.status_code == 200, recalled_atlas.text
+    assert "Project Atlas" in prompt_contexts[-1]
+    assert "Project Nebula" not in prompt_contexts[-1]
+
+    nebula_followup = client.post(
+        "/api/conversations",
+        json={"title": "Nebula follow-up", "project": "Project Nebula"},
+        headers=headers,
+    ).json()
+    fake_router.script.append(AIMessage(content="Nebula uses PostgreSQL."))
+    recalled_nebula = client.post(
+        "/api/chat",
+        json={
+            "conversation_id": nebula_followup["id"],
+            "message": "What database did we choose for customer records?",
+        },
+        headers=headers,
+    )
+    assert recalled_nebula.status_code == 200, recalled_nebula.text
+    assert "Project Nebula" in prompt_contexts[-1]
+    assert "Project Atlas" not in prompt_contexts[-1]
+
+
+def test_explicit_project_prefix_persists_conversation_scope(
+        client, fake_router, monkeypatch):
+    from sqlalchemy import select
+
+    from app.database.session import SessionLocal
+    from app.models.conversation import Conversation
+    from app.models.memory import Memory
+    from app.services import chat_service
+
+    headers = _token(client, "named-project-memory@test.com")
+    conversation = client.post(
+        "/api/conversations",
+        json={"title": "Project discussion"},
+        headers=headers,
+    ).json()
+    fake_router.script.append(AIMessage(content="I saved the Atlas decision."))
+    first = client.post(
+        "/api/chat",
+        json={
+            "conversation_id": conversation["id"],
+            "message": (
+                "Project Atlas: We decided to use PostgreSQL for customer records."
+            ),
+        },
+        headers=headers,
+    )
+    assert first.status_code == 200
+
+    user_id = client.get("/api/auth/me", headers=headers).json()["id"]
+    with SessionLocal() as db:
+        stored_conversation = db.get(Conversation, conversation["id"])
+        memory = db.scalar(
+            select(Memory).where(
+                Memory.user_id == user_id,
+                Memory.kind == "project",
+            )
+        )
+        assert stored_conversation is not None
+        assert stored_conversation.project == "Atlas"
+        assert memory is not None
+        assert memory.meta["topic"] == "Atlas"
+
+    prompt_contexts = []
+    monkeypatch.setattr(
+        chat_service,
+        "build_system_prompt",
+        lambda **kwargs: prompt_contexts.append(kwargs["memory_context"]) or "test prompt",
+    )
+    fake_router.script.append(AIMessage(content="We chose PostgreSQL."))
+    followup = client.post(
+        "/api/chat",
+        json={
+            "conversation_id": conversation["id"],
+            "message": "Which database did we choose?",
+        },
+        headers=headers,
+    )
+    assert followup.status_code == 200
+    assert "Project Atlas" in prompt_contexts[-1]
+
+
+def test_project_memory_replaces_only_the_named_prior_decision(
+        client, fake_router):
+    from sqlalchemy import select
+
+    from app.database.session import SessionLocal
+    from app.models.memory import Memory
+    from app.services import memory_service
+
+    headers = _token(client, "project-memory-replacement@test.com")
+    project = client.post(
+        "/api/conversations",
+        json={"title": "Atlas project", "project": "Project Atlas"},
+        headers=headers,
+    ).json()
+    fake_router.script.append(AIMessage(content="I saved the decision."))
+    first = client.post(
+        "/api/chat",
+        json={
+            "conversation_id": project["id"],
+            "message": "We decided to use PostgreSQL for customer records.",
+        },
+        headers=headers,
+    )
+    assert first.status_code == 200
+
+    user_id = client.get("/api/auth/me", headers=headers).json()["id"]
+    with SessionLocal() as db:
+        requirement, refusal = asyncio.run(memory_service.add_memory_async(
+            db,
+            user_id=user_id,
+            content="Project Atlas: Project requirement: retain PostgreSQL audit logs.",
+            kind="project",
+            source="user",
+            meta={"topic": "Project Atlas"},
+        ))
+        assert refusal is None
+        assert requirement is not None
+        unrelated_project, refusal = asyncio.run(memory_service.add_memory_async(
+            db,
+            user_id=user_id,
+            content="Project Nebula: We decided to use PostgreSQL for event storage.",
+            kind="project",
+            source="user",
+            meta={"topic": "Project Nebula"},
+        ))
+        assert refusal is None
+        assert unrelated_project is not None
+
+    fake_router.script.append(AIMessage(content="I updated the database decision."))
+    replacement = client.post(
+        "/api/chat",
+        json={
+            "conversation_id": project["id"],
+            "message": "We changed the database from PostgreSQL to SQLite.",
+        },
+        headers=headers,
+    )
+    assert replacement.status_code == 200
+
+    with SessionLocal() as db:
+        memories = list(db.scalars(
+            select(Memory).where(
+                Memory.user_id == user_id,
+                Memory.kind == "project",
+            )
+        ))
+    contents = [memory.content for memory in memories]
+    assert any("changed the database from PostgreSQL to SQLite" in text for text in contents)
+    assert any("retain PostgreSQL audit logs" in text for text in contents)
+    assert any("Project Nebula: We decided to use PostgreSQL" in text for text in contents)
+    assert not any("decided to use PostgreSQL for customer records" in text for text in contents)
+
+
+def test_project_memory_capture_respects_disable_and_sensitive_filters(
+        client, fake_router):
+    headers = _token(client, "project-memory-privacy@test.com")
+    project = client.post(
+        "/api/conversations",
+        json={"title": "Private project", "project": "Private project"},
+        headers=headers,
+    ).json()
+    disabled = client.put(
+        "/api/memory/settings",
+        json={"memory_enabled": False},
+        headers=headers,
+    )
+    assert disabled.status_code == 200
+
+    fake_router.script.append(AIMessage(content="Understood."))
+    response = client.post(
+        "/api/chat",
+        json={
+            "conversation_id": project["id"],
+            "message": "We decided to keep records for 30 days.",
+        },
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert client.get("/api/memory", headers=headers).json() == []
+
+    enabled = client.put(
+        "/api/memory/settings",
+        json={"memory_enabled": True},
+        headers=headers,
+    )
+    assert enabled.status_code == 200
+    fake_router.script.append(AIMessage(content="I can't store credentials."))
+    sensitive = client.post(
+        "/api/chat",
+        json={
+            "conversation_id": project["id"],
+            "message": "Project requirement: the password is not-a-real-password.",
+        },
+        headers=headers,
+    )
+    assert sensitive.status_code == 200
+    assert client.get("/api/memory", headers=headers).json() == []
+
+
+def test_explicit_memory_capture_stores_recall(client, fake_router, monkeypatch):
+    from sqlalchemy import select
+
+    from app.database.session import SessionLocal
+    from app.models.memory import Memory
+
     fake_router.script.append(AIMessage(content="Noted! I'll remember that."))
     headers = _token(client, "mem@test.com")
 
@@ -162,6 +477,31 @@ def test_explicit_memory_capture_stores_recall(client, fake_router):
 
     mems = client.get("/api/memory", headers=headers).json()
     assert any("favorite color is blue" in m["content"] for m in mems)
+    with SessionLocal() as db:
+        stored = db.scalar(
+            select(Memory).where(
+                Memory.content == "my favorite color is blue"
+            )
+        )
+        assert stored is not None
+        assert stored.meta["source_conversation_id"] == resp.json()["conversation_id"]
+
+    from app.services import chat_service
+
+    captured_prompt = {}
+    monkeypatch.setattr(
+        chat_service,
+        "build_system_prompt",
+        lambda **kwargs: captured_prompt.update(kwargs) or "test prompt",
+    )
+    fake_router.script.append(AIMessage(content="Your favorite color is blue."))
+    recalled = client.post(
+        "/api/chat",
+        json={"message": "What is my favorite color?"},
+        headers=headers,
+    )
+    assert recalled.status_code == 200, recalled.text
+    assert "my favorite color is blue" in captured_prompt["memory_context"]
 
 
 def test_memory_capture_refuses_sensitive(client, fake_router):

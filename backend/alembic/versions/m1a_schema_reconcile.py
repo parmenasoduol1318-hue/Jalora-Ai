@@ -34,18 +34,13 @@ def _fks(table: str) -> set[str]:
 
 
 def upgrade() -> None:
-    # -- columns the models declare but no migration ever added ----------------
-    if "meta" not in _cols("memories"):
+    offline = bool(getattr(op.get_context(), "as_sql", False))
+    if offline:
         op.add_column("memories", sa.Column("meta", sa.JSON(), nullable=True))
-
-    if "progress" not in _cols("documents"):
         op.add_column(
             "documents",
             sa.Column("progress", sa.Integer(), nullable=False, server_default="0"),
         )
-
-    # -- foreign keys the models declare but earlier create_table calls omitted -
-    if "fk_feedback_user_id_users" not in _fks("feedback"):
         with op.batch_alter_table("feedback") as batch_op:
             batch_op.create_foreign_key(
                 "fk_feedback_user_id_users", "users", ["user_id"], ["id"]
@@ -53,27 +48,58 @@ def upgrade() -> None:
             batch_op.create_foreign_key(
                 "fk_feedback_task_id_tasks", "tasks", ["task_id"], ["id"]
             )
-
-    if "fk_refresh_tokens_user_id_users" not in _fks("refresh_tokens"):
         with op.batch_alter_table("refresh_tokens") as batch_op:
             batch_op.create_foreign_key(
                 "fk_refresh_tokens_user_id_users", "users", ["user_id"], ["id"]
             )
-
-    if "fk_workflow_patterns_user_id_users" not in _fks("workflow_patterns"):
         with op.batch_alter_table("workflow_patterns") as batch_op:
             batch_op.create_foreign_key(
                 "fk_workflow_patterns_user_id_users", "users", ["user_id"], ["id"]
             )
-
-    # -- indexes the models declare (created_at lookups) -----------------------
-    if "ix_feedback_created_at" not in _indexes("feedback"):
         op.create_index("ix_feedback_created_at", "feedback", ["created_at"])
-
-    if "ix_workflow_patterns_created_at" not in _indexes("workflow_patterns"):
         op.create_index(
             "ix_workflow_patterns_created_at", "workflow_patterns", ["created_at"]
         )
+    else:
+        # -- columns the models declare but no migration ever added ----------------
+        if "meta" not in _cols("memories"):
+            op.add_column("memories", sa.Column("meta", sa.JSON(), nullable=True))
+
+        if "progress" not in _cols("documents"):
+            op.add_column(
+                "documents",
+                sa.Column("progress", sa.Integer(), nullable=False, server_default="0"),
+            )
+
+        # -- foreign keys and indexes the earlier models omitted -----------------
+        if "fk_feedback_user_id_users" not in _fks("feedback"):
+            with op.batch_alter_table("feedback") as batch_op:
+                batch_op.create_foreign_key(
+                    "fk_feedback_user_id_users", "users", ["user_id"], ["id"]
+                )
+                batch_op.create_foreign_key(
+                    "fk_feedback_task_id_tasks", "tasks", ["task_id"], ["id"]
+                )
+
+        if "fk_refresh_tokens_user_id_users" not in _fks("refresh_tokens"):
+            with op.batch_alter_table("refresh_tokens") as batch_op:
+                batch_op.create_foreign_key(
+                    "fk_refresh_tokens_user_id_users", "users", ["user_id"], ["id"]
+                )
+
+        if "fk_workflow_patterns_user_id_users" not in _fks("workflow_patterns"):
+            with op.batch_alter_table("workflow_patterns") as batch_op:
+                batch_op.create_foreign_key(
+                    "fk_workflow_patterns_user_id_users", "users", ["user_id"], ["id"]
+                )
+
+        if "ix_feedback_created_at" not in _indexes("feedback"):
+            op.create_index("ix_feedback_created_at", "feedback", ["created_at"])
+
+        if "ix_workflow_patterns_created_at" not in _indexes("workflow_patterns"):
+            op.create_index(
+                "ix_workflow_patterns_created_at", "workflow_patterns", ["created_at"]
+            )
 
     # -- integrations.scopes/config are non-nullable in the model --------------
     op.execute("UPDATE integrations SET scopes = '[]' WHERE scopes IS NULL")

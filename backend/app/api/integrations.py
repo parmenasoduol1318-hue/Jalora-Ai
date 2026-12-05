@@ -193,29 +193,43 @@ async def oauth_callback(request: Request, provider: str = Query(""),
                          error: str = Query("")):
     """Generic OAuth redirect target for every non-Gmail provider.
 
-    Verifies the CSRF ``state`` before any token exchange, then Fernet-encrypts
-    and stores the tokens on the Integration row.
+    Resolves the provider from the CSRF ``state`` because OAuth providers
+    generally return only ``code`` and ``state``, then Fernet-encrypts and
+    stores the tokens on the Integration row.
     """
     browser = _wants_html(request)
     provider = (provider or "").strip().lower()
-    if not state:
+
+    def _fail(reason: str):
         if browser:
             return _spa_redirect(integration="error", provider=provider,
-                                 reason="missing_state")
-        raise JaloraError(400, "MISSING_STATE", "OAuth state is required.")
+                                 reason=reason)
+        raise JaloraError(400, "OAUTH_ERROR",
+                          f"{provider or 'provider'} OAuth failed: {reason}")
 
+    if error:
+        if not provider and state:
+            db = SessionLocal()
+            try:
+                row = _match_oauth_state(db, "", state)
+                provider = row.provider
+            except JaloraError:
+                pass
+            finally:
+                db.close()
+        return _fail(error)
+    if not code:
+        return _fail("missing_code")
+    if not state:
+        return _fail("missing_state")
+    if provider and (
+        provider == "gmail" or not oauth_service.is_oauth_provider(provider)
+    ):
+        return _fail("unknown_provider")
     db = SessionLocal()
-    row = None
     try:
         row = _match_oauth_state(db, provider, state)
         provider = row.provider
-        if error:
-            raise JaloraError(400, "OAUTH_DENIED",
-                              f"{provider} OAuth failed: {error}")
-        if not code:
-            raise JaloraError(400, "MISSING_CODE",
-                              f"{provider} OAuth callback is missing a code.")
-
         payload = await oauth_service.exchange_code(provider, code)
         access = payload.get("access_token")
         account = await oauth_service.fetch_account(provider, access) if access else ""
@@ -225,13 +239,9 @@ async def oauth_callback(request: Request, provider: str = Query(""),
         return {"success": True, "provider": provider, "status": "connected",
                 "account": account}
     except (JaloraError, oauth_service.OAuthError) as exc:
-        if row is not None and row.status != "connected":
-            _mark_oauth_error(db, row)
         if browser:
             return _spa_redirect(integration="error", provider=provider,
-                                 reason=error or str(
-                                     getattr(exc, "code", "oauth_error")
-                                 ))
+                                 reason=str(getattr(exc, "code", "oauth_error")))
         raise
     finally:
         db.close()
@@ -240,44 +250,38 @@ async def oauth_callback(request: Request, provider: str = Query(""),
 def _match_oauth_state(db: Session, provider: str, state: str) -> Integration:
     if not state:
         raise BadRequestError("Missing OAuth state.", "MISSING_STATE")
-    if provider and (
-        not oauth_service.is_oauth_provider(provider) or provider == "gmail"
-    ):
-        raise BadRequestError("Unknown OAuth provider.", "UNKNOWN_PROVIDER")
     target = email_service.oauth_state_hash(state)
-    candidates = (
-        (provider,)
-        if provider
-        else tuple(name for name in oauth_service.OAUTH_SERVICES if name != "gmail")
+    statement = select(Integration).where(
+        Integration.provider.in_(tuple(
+            provider_name for provider_name in oauth_service.OAUTH_SERVICES
+            if provider_name != "gmail"
+        )),
+        Integration.status != "connected",
     )
-    rows = db.scalars(
-        select(Integration).where(
-            Integration.provider.in_(candidates),
-            Integration.status != "connected",
-        )
-    ).all()
+    if provider:
+        statement = statement.where(Integration.provider == provider)
+    rows = db.scalars(statement).all()
     if not rows:
         raise BadRequestError(
             "No pending OAuth flow found; start the connection again.",
             "NO_PENDING_FLOW",
         )
+    matches = []
     for row in rows:
         if hmac.compare_digest(
                 str((row.config or {}).get("oauth_state_hash", "")), target):
-            return row
+            matches.append(row)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ForbiddenError(
+            "OAuth state matched multiple integrations; start a new connection.",
+            "AMBIGUOUS_STATE",
+        )
     raise ForbiddenError(
         "OAuth state does not match; the flow may have been tampered with.",
         "INVALID_STATE",
     )
-
-
-def _mark_oauth_error(db: Session, row: Integration) -> None:
-    config = dict(row.config or {})
-    config.pop("oauth_state_hash", None)
-    row.config = config
-    row.status = "error"
-    db.add(row)
-    db.commit()
 
 
 @router.post("/gmail/start", response_model=GmailStartOut)
@@ -365,7 +369,8 @@ def _wants_html(request: Request) -> bool:
 
 def _spa_redirect(**params: str) -> RedirectResponse:
     """Send the browser back to the SPA with a status the UI can toast."""
-    base = get_settings().spa_base_url
+    settings = get_settings()
+    base = (settings.frontend_base_url or settings.public_base_url).rstrip("/")
     query = urlencode({k: v for k, v in params.items() if v})
     return RedirectResponse(f"{base}/?{query}", status_code=302)
 

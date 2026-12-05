@@ -2,8 +2,11 @@
 
 Production-grade multimodal, memory-enabled, tool-using AI assistant.
 
-**FastAPI + LangGraph + LangChain + React/TypeScript frontend.** The backend serves
-the production build from `frontend-react/dist`; use Vite for local frontend work.
+**FastAPI + LangGraph + LangChain + React/TypeScript frontend.** In the current
+Render + Vercel deployment, open <https://jalora-ai.vercel.app> for the SPA;
+<https://jalora-ai.onrender.com> is the API service and its root returns status
+JSON. The Dockerfile also builds and serves the SPA from `frontend-react/dist`
+for a single-container deployment. Use Vite for local frontend work.
 
 ---
 
@@ -16,7 +19,7 @@ the production build from `frontend-react/dist`; use Vite for local frontend wor
 | 3 | Migrations, observability, task history, approvals, and provider integrations | Partially implemented; provider behavior depends on configured services |
 | 4 | Multimodal input and media tools | Partial; engines depend on local packages or configured providers |
 | 5 | Communications, documents, browser, calendar, and device capabilities | Partial; individual tools and APIs exist, but capability coverage and shared execution vary |
-| 6 | Native Windows/Android companions and broad app automation | Companion source and scoped protocol are implemented; signed distribution and physical-device acceptance remain blocked. Pairing is not unrestricted device access. |
+| 6 | Native remote Windows/Android companions and broad app automation | Not implemented; browser pairing is not remote desktop access |
 
 Do not rely on older test counts or pass claims; run the commands below to
 establish current results.
@@ -118,23 +121,35 @@ account required. See `backend/.env.example` for every `JALORA_VOICE_*`/
 `JALORA_TELNYX_*` setting.
 
 
-## Quickstart (Docker)
+## Local Docker Compose
 
 ```bash
 cd jalora
-export JALORA_JWT_SECRET=$(openssl rand -hex 32)
+# Create an untracked root .env and set the Compose variables listed below.
 docker compose up --build
 ```
 
-Open http://localhost:8000/. State persists in named volumes. For Postgres set
-`JALORA_DATABASE_URL=postgresql+psycopg://user:pass@db:5432/jalora` and
-`pip install "psycopg[binary]"` (see `docker-compose.yml` comments).
+Create `.env` with `JALORA_ENV=development`, `POSTGRES_DB=jalora`,
+`POSTGRES_USER=jalora`, and a unique local-only `POSTGRES_PASSWORD` (a URL-safe
+value can be generated with `python -c "import secrets; print(secrets.token_urlsafe(24))"`). Use that same value in
+`JALORA_DATABASE_URL=postgresql+psycopg://jalora:<URL-encoded-password>@db:5432/jalora`.
+Also set `JALORA_JWT_SECRET` to the output of
+`python -c "import secrets; print(secrets.token_urlsafe(48))"` and
+`JALORA_CREDENTIALS_ENCRYPTION_KEY` to the output of
+`python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+Set `JALORA_CORS_ORIGINS`, `JALORA_PUBLIC_BASE_URL`, and
+`JALORA_FRONTEND_BASE_URL` to `http://localhost:8000`. Keep `.env` private;
+these local values must not be reused in production. Compose persists database,
+Redis, uploads, generated files, and workspaces in named volumes. For a
+production deployment, use the exact HTTPS origins and provider-managed secrets described in
+[`docs/DEPLOYMENT-REFERENCE.md`](docs/DEPLOYMENT-REFERENCE.md). No PostgreSQL
+client package installation is needed on the host; the application image
+installs its declared `psycopg` dependency.
 
 ## Tests
 
 ```powershell
 cd jalora\backend
-..\.venv\Scripts\pip.exe install -r requirements-test.txt
 ..\.venv\Scripts\python.exe -m pytest tests -q
 ```
 
@@ -167,10 +182,11 @@ Browser (frontend-react/) ── SSE / JSON ──► FastAPI (backend/app)
   max-steps wrap-up, STOP handling, and **approval pause/resume** (Level 3/4
   tools persist graph state and wait for an explicit approve/reject, resumed with
   `entry="tools"`).
-- **Chat task continuity** — closing the browser stream detaches event delivery
-  without cancelling the active run; persisted task/chat results remain available
-  when the user returns. This process-local execution does not survive a backend
-  process shutdown or restart.
+- **Chat task continuity** — SSE sends periodic keepalives; disconnecting the
+  browser detaches event delivery without cancelling the active run. If the
+  stream ends before a terminal event, the frontend checks the persisted task
+  before reporting an outcome. Execution remains process-local and does not
+  survive a backend shutdown or restart.
 - **Tools** (`tools/`) — structured `ToolResult {success, message, data, error}`
   envelope for every tool; permission levels AUTO / NOTIFY / CONFIRM / STRICT;
   registry metadata discovers task-relevant capabilities and the model selects

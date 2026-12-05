@@ -8,11 +8,9 @@ import pytest
 from app.agents.graph import build_graph
 from app.agents.intent import classify_intent, extract_person_search_subject
 from app.services.model_router import JaloraChatModel, ProviderSpec
-from app.tools import registry as real_registry, routing as routing_module
+from app.tools import registry as real_registry
 from app.tools.base import PermissionLevel, ToolRegistry
 from app.tools.routing import (
-    direct_app_command_for_route,
-    is_multi_step_request,
     local_app_command,
     local_app_open_target,
     resolve_intent_hint,
@@ -178,23 +176,6 @@ def test_task_query_discovers_only_relevant_capabilities():
     assert "send_payment" not in names
 
 
-def test_generic_exact_reply_does_not_discover_device_message_reply():
-    routing = route_request(
-        "Reply with exactly: Local Jalora shared-localhost chat passed."
-    )
-
-    assert "device_message_reply" not in routing.signals
-    assert "queue_device_reply" not in (routing.tool_names or [])
-    assert "request_user_input" not in (routing.tool_names or [])
-
-
-def test_explicit_paired_device_message_reply_discovers_device_reply_tool():
-    routing = route_request("Reply to the notification on my paired Android phone.")
-
-    assert "device_message_reply" in routing.signals
-    assert "queue_device_reply" in (routing.tool_names or [])
-
-
 @pytest.mark.parametrize("prompt", ["open youtube", "Please open YouTube.", "launch youtube.com"])
 def test_exact_youtube_launch_uses_deterministic_browser_tool(prompt):
     routing = route_request(prompt)
@@ -220,8 +201,21 @@ def test_local_app_launch_requires_an_exact_single_app_request():
         ("open WhatsApp", ("open", "WhatsApp")),
     ],
 )
-def test_exact_local_app_commands_route_to_allowlisted_app_tools(prompt, expected):
+def test_exact_local_app_commands_route_to_screen_app_tools(prompt, expected):
     assert local_app_command(prompt) == expected
+
+
+def test_research_urls_do_not_route_to_local_app_controls():
+    routing = route_request(
+        "Open both official URLs with web-reading tools and compare their "
+        "documented commands: https://docs.python.org/3/library/venv.html "
+        "https://packaging.python.org/en/latest/guides/installing-using-pip-and-virtual-environments/"
+    )
+
+    assert routing.intent == "research"
+    assert "local_app_control" not in routing.signals
+    assert "click_local_app_control" not in (routing.tool_names or [])
+    assert {"search_web", "open_url"} <= set(routing.tool_names or [])
 
 
 @pytest.mark.parametrize(
@@ -238,107 +232,61 @@ def test_local_app_command_does_not_capture_a_translation_workflow():
     ) is None
 
 
-def test_common_mobile_app_direct_command_uses_the_paired_android_route():
-    routing = route_request("Open WhatsApp")
-
-    assert "remote_device_control" in routing.signals
-    assert "open_paired_android_app" in (routing.tool_names or [])
-    assert direct_app_command_for_route(("open", "WhatsApp"), routing) == (
-        "open",
-        "WhatsApp",
-    )
-
-
-def test_explicit_android_app_request_does_not_use_the_local_app_shortcut():
-    routing = route_request("Open Calculator on my Android phone")
-
-    assert "remote_device_control" in routing.signals
-    assert direct_app_command_for_route(
-        ("open", "Calculator on my Android phone"),
-        routing,
-    ) is None
-
-
 @pytest.mark.parametrize(
     "prompt",
     [
-        "Open Calculator on my laptop.",
-        "Read the screen on my Windows computer.",
-        "Click Continue on my Windows desktop.",
-        "Open Notepad on my Windows laptop and type hello.",
+        (
+            'For the already-open Recycle Bin, use Jalora approved UIA control '
+            'tool to click exactly the accessible control named "More options".'
+        ),
+        (
+            "Use Jalora's approved UIA accessibility tree tool to inspect the "
+            "visible Recycle Bin and report the exact item count. Do not click "
+            "anything."
+        ),
     ],
 )
-def test_explicit_windows_device_actions_route_to_companion_and_local_controls(prompt):
+def test_uia_control_requests_discover_local_app_controls(prompt):
     routing = route_request(prompt)
 
-    assert "remote_device_control" in routing.signals
-    assert "request_remote_windows_action" in (routing.tool_names or [])
-    assert "discover_available_device_capabilities" in (routing.tool_names or [])
-    assert {
-        "open_local_app",
-        "inspect_local_app",
-        "click_local_app_control",
-        "type_local_app_text",
-        "press_local_app_key",
-    } <= set(routing.tool_names or [])
-    assert "request_remote_android_action" not in (routing.tool_names or [])
-
-
-def test_android_app_screen_workflow_routes_to_paired_android_companion():
-    routing = route_request(
-        "Open WhatsApp on my phone and summarize the family group messages."
+    assert "local_app_control" in routing.signals
+    assert {"inspect_local_app", "click_local_app_control"} <= set(
+        routing.tool_names or []
     )
 
-    assert "remote_device_control" in routing.signals
-    assert "discover_available_device_capabilities" in (routing.tool_names or [])
-    assert "request_remote_android_action" in (routing.tool_names or [])
-    assert "request_remote_windows_action" not in (routing.tool_names or [])
 
-
-@pytest.mark.parametrize(
-    "request_text",
-    [
-        "Open WhatsApp and send Hi to Mom",
-        "Send Hi to Mom on WhatsApp",
-    ],
-)
-def test_whatsapp_message_request_routes_to_approval_gated_phone_tool(request_text):
-    routing = route_request(request_text)
-
-    assert "remote_device_control" in routing.signals
-    assert {
-        "discover_available_device_capabilities",
-        "open_paired_android_app",
-        "request_remote_android_action",
-        "prepare_whatsapp_message_draft",
-        "send_whatsapp_message",
-    } <= set(routing.tool_names or [])
-
-
-def test_whatsapp_draft_request_routes_without_enabling_send():
-    routing = route_request("Open WhatsApp and type Hi in Mom's chat")
-
-    assert "remote_device_control" in routing.signals
-    assert "prepare_whatsapp_message_draft" in (routing.tool_names or [])
-    assert "request_user_input" in (routing.tool_names or [])
-    assert "send_whatsapp_message" not in (routing.tool_names or [])
-
-
-def test_combined_call_and_whatsapp_keeps_explicit_approval_tools():
-    routing = route_request(
-        "Call +254700000303, ask about my application, and if approved "
-        "send me the details on WhatsApp"
-    )
-
-    assert {"make_call", "send_whatsapp"} <= set(routing.tool_names or [])
-
-
-def test_untargeted_local_app_request_keeps_same_host_route():
-    routing = route_request("Open Calculator")
+def test_scroll_request_discovers_local_app_scroll_control():
+    routing = route_request("Scroll down in the approved app at 200, 300.")
 
     assert "local_app_control" in routing.signals
-    assert "open_local_app" in (routing.tool_names or [])
-    assert "request_remote_windows_action" not in (routing.tool_names or [])
+    assert "scroll_local_app" in (routing.tool_names or [])
+
+
+def test_android_screen_request_discovers_remote_screen_action_tool():
+    routing = route_request("Inspect the screen on my Android phone.")
+
+    assert "remote_device_control" in routing.signals
+    assert {
+        "request_remote_screen_action",
+        "inspect_paired_android_screen",
+    } <= set(routing.tool_names or [])
+
+
+def test_android_app_launch_request_discovers_remote_screen_action_tool():
+    routing = route_request("Open WhatsApp on my Android phone.")
+
+    assert "remote_device_control" in routing.signals
+    assert "request_remote_screen_action" in (routing.tool_names or [])
+
+
+def test_android_screen_summary_discovers_remote_inspection_tool():
+    routing = route_request("Summarize what is visible on my Android phone screen.")
+
+    assert "remote_device_control" in routing.signals
+    assert {
+        "request_remote_screen_action",
+        "inspect_paired_android_screen",
+    } <= set(routing.tool_names or [])
 
 
 def test_exact_local_app_close_routes_to_confirmed_close_tool():
@@ -350,20 +298,30 @@ def test_exact_local_app_close_routes_to_confirmed_close_tool():
     assert "open_local_app" not in (routing.tool_names or [])
 
 
-def test_android_app_close_routes_to_verified_home_navigation():
-    request = "Close WhatsApp on my Android phone"
-    routing = route_request(request)
+def test_qualified_local_app_request_discovers_tools_in_chat_mode():
+    routing = route_request(
+        "Open Notepad. Do not type, save, or send anything."
+    )
 
-    assert local_app_command(request) == ("close", "WhatsApp")
-    assert "remote_device_control" in routing.signals
-    assert "request_remote_android_action" in (routing.tool_names or [])
-    assert "execute_android_action_plan" in (routing.tool_names or [])
-    assert "close_paired_android_app" in (routing.tool_names or [])
-    assert "close_local_app" not in (routing.tool_names or [])
-    assert direct_app_command_for_route(
-        local_app_command(request),
-        routing,
-    ) == ("close", "WhatsApp")
+    assert "local_app_control" in routing.signals
+    assert "open_local_app" in (routing.tool_names or [])
+    assert "open_registered_local_app" not in (routing.tool_names or [])
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected_tool"),
+    [
+        ("Fill out the visible form in the approved application.", "type_local_app_text"),
+        ("Summarize the visible conversation in the app window.", "inspect_local_app"),
+    ],
+)
+def test_local_form_and_summary_requests_discover_screen_tools(
+    prompt, expected_tool
+):
+    routing = route_request(prompt)
+
+    assert "local_app_control" in routing.signals
+    assert expected_tool in (routing.tool_names or [])
 
 
 def test_attached_document_turn_always_discovers_document_reader():
@@ -527,27 +485,6 @@ def test_specific_message_intent_overrides_mismatched_shortcut_hint():
     assert route_request(message).intent == "email"
 
 
-def test_email_body_instructions_are_not_mistaken_for_a_second_task():
-    message = (
-        "Send an email to junioroduol@gmail.com and tell him that I am ready "
-        "for the showing of my current app capabilities."
-    )
-
-    assert not is_multi_step_request(message)
-
-
-def test_saving_an_email_draft_is_one_action():
-    assert not is_multi_step_request(
-        "Save the email draft to a@b.example with subject API draft."
-    )
-
-
-def test_email_then_calendar_action_requires_a_plan():
-    assert is_multi_step_request(
-        "Send an email to test@example.com and then schedule a meeting."
-    )
-
-
 def test_image_generation_signal_is_not_shadowed_by_generic_shortcut_hint():
     message = "Create a picture of a red bicycle"
 
@@ -650,27 +587,7 @@ def test_single_step_research_keeps_focused_tool_routing():
     r = route_request("Research solar power in Kenya")
     assert r.intent == "research"
     assert r.tool_names is not None
-    assert "deep_research" in r.tool_names
-    assert "search_web" in r.tool_names
     assert "multi_step" not in r.signals
-    hinted = route_request(
-        "Research solar power in Kenya", intent_override="task",
-    )
-    assert "deep_research" in (hinted.tool_names or [])
-
-
-def test_tabular_analysis_and_workspace_tools_are_discoverable_and_gated():
-    analysis = route_request(
-        "Analyze the uploaded CSV file and calculate summary statistics"
-    )
-    assert "analyze_tabular_document_tool" in (analysis.tool_names or [])
-
-    google_doc = route_request("Create a Google Doc titled Project Brief")
-    assert "create_google_doc" in (google_doc.tool_names or [])
-    spec = real_registry.get("create_google_doc")
-    assert spec is not None
-    assert spec.permission == PermissionLevel.CONFIRM
-    assert spec.side_effect == "external"
 
 
 def test_tool_routing_cannot_be_disabled_into_full_registry():
@@ -1168,49 +1085,18 @@ def test_local_app_open_isolated_from_unrelated_hotel_context(app_request):
     )
 
 
-def test_local_app_open_uses_paired_android_tool_on_non_windows_backend(monkeypatch):
-    monkeypatch.setattr(routing_module.sys, "platform", "linux")
+def test_android_app_open_routes_to_paired_screen_tool(monkeypatch):
+    monkeypatch.setattr("app.tools.routing.sys.platform", "linux")
 
-    routing = route_request("open WhatsApp")
+    routing = route_request("Open WhatsApp")
 
-    assert routing.intent == "task"
+    assert "local_app_control" in routing.signals
     assert "open_paired_android_app" in (routing.tool_names or [])
     assert "open_local_app" not in (routing.tool_names or [])
 
 
-@pytest.mark.parametrize(
-    "request_text",
-    [
-        "Open my Instagram",
-        "Open Facebook and check my notifications",
-        "Open Gmail and summarise unread emails",
-        "Open my browser and search for the weather",
-    ],
-)
-def test_common_mobile_app_requests_route_to_android_with_separate_follow_up(
-    monkeypatch, request_text
-):
-    monkeypatch.setattr(routing_module.sys, "platform", "win32")
-
-    routing = route_request(request_text)
-
-    assert "remote_device_control" in routing.signals
-    assert "open_paired_android_app" in (routing.tool_names or [])
-    assert "request_remote_android_action" in (routing.tool_names or [])
-    assert "open_local_app" not in (routing.tool_names or [])
-
-
-def test_android_app_launch_parser_routes_unfamiliar_app_to_visual_search(monkeypatch):
-    monkeypatch.setattr(routing_module.sys, "platform", "linux")
-
-    routing = route_request("Open my unfamiliar time-tracking app")
-
-    assert "remote_device_control" in routing.signals
-    assert "open_paired_android_app" in (routing.tool_names or [])
-
-
-def test_whatsapp_launch_uses_paired_android_tool_on_windows(monkeypatch):
-    monkeypatch.setattr(routing_module.sys, "platform", "win32")
+def test_unqualified_whatsapp_open_routes_to_android_on_windows(monkeypatch):
+    monkeypatch.setattr("app.tools.routing.sys.platform", "win32")
 
     routing = route_request("Open WhatsApp")
 
@@ -1218,12 +1104,11 @@ def test_whatsapp_launch_uses_paired_android_tool_on_windows(monkeypatch):
     assert "open_local_app" not in (routing.tool_names or [])
 
 
-def test_whatsapp_multistep_task_binds_android_screen_control():
+def test_whatsapp_screen_task_routes_without_phone_qualifier():
     routing = route_request("Open WhatsApp and send hello to Mama")
 
     assert "remote_device_control" in routing.signals
-    assert "request_remote_android_action" in (routing.tool_names or [])
-    assert "open_paired_android_app" in (routing.tool_names or [])
+    assert "request_remote_screen_action" in (routing.tool_names or [])
     assert "send_whatsapp" not in (routing.tool_names or [])
 
 

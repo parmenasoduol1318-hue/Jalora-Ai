@@ -1,35 +1,22 @@
 """Payments adapter (A§ payments & travel).
 
-Mock-first: funds are sent via Stripe Connect only when the deployment is
-configured with Stripe OAuth credentials *and* the user has a connected
-``stripe`` integration (i.e. they completed the OAuth Connect redirect).  In
-every other case a deterministic offline mock returns an immediate receipt, so
-payments work in tests and offline demos.
-
-The real Stripe path uses ``httpx`` directly (no ``stripe`` SDK dependency) and
-only runs when real credentials + a connected account are present.  Plaintext
-tokens are read back through the Fernet vault only at call time and are never
-returned by any API.
+Mock mode is deterministic and never moves money. Live Stripe transfers are
+unavailable until Jalora can resolve and verify a recipient destination and
+confirm the provider's final transfer status.
 """
 from __future__ import annotations
 
 import hashlib
-import logging
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.database.session import SessionLocal
 from app.models.integration import Integration
-from app.services.credential_store import fernet_decrypt
-from app.services.oauth import OAuthError, ensure_access_token
 
-logger = logging.getLogger("jalora.payments")
-
-STRIPE_API_URL = "https://api.stripe.com/v1"
 _AMOUNT_SCALE = 100  # major currency units -> minor units (cents)
 
 
@@ -49,7 +36,7 @@ class PaymentReceipt:
     amount: int  # minor units (cents)
     currency: str  # e.g. "usd"
     receipt_id: str  # deterministic for the mock
-    status: str  # "succeeded" | "queued" | "failed"
+    status: str  # "simulated" | provider-reported status
     description: str = ""
 
     def as_dict(self) -> dict:
@@ -70,7 +57,15 @@ def _norm_currency(currency: str) -> str:
 
 
 def _to_cents(amount) -> int:
-    return max(0, int(round(float(amount) * _AMOUNT_SCALE)))
+    try:
+        value = Decimal(str(amount))
+        if not value.is_finite():
+            raise ValueError("Amount must be finite.")
+        return int(
+            (value * _AMOUNT_SCALE).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise ValueError("Amount must be a finite number.") from exc
 
 
 def _fingerprint(*parts) -> str:
@@ -116,54 +111,7 @@ class _MockPayments:
             self._SALT, recipient, amount_cents, currency, description)
         return PaymentReceipt(
             provider="mock", to=recipient, amount=amount_cents, currency=currency,
-            receipt_id=rid, status="succeeded", description=description,
-        )
-
-
-class _Stripe:
-    """Minimal Stripe Connect client (long-lived access tokens, A§34)."""
-
-    def __init__(self, db: Session, integration: Integration):
-        self.db = db
-        self.integration = integration
-
-    @property
-    def _cfg(self) -> dict:
-        return self.integration.config or {}
-
-    async def _access(self) -> str:
-        # Stripe Connect access tokens are long-lived (marked far-future on
-        # store so ensure_access_token returns the cached token without refresh).
-        return await ensure_access_token(self.db, self.integration)
-
-    async def send_payment(self, recipient: str, amount_cents: int, currency: str,
-                           description: str) -> PaymentReceipt:
-        access = await self._access()
-        data = {
-            "amount": str(amount_cents),
-            "currency": currency,
-            "description": description,
-            "automatic_payment_methods[enabled]": "true",
-        }
-        headers = {
-            "Authorization": f"Bearer {access}",
-            "User-Agent": "JaloraAI/0.1",
-            "Accept": "application/json",
-        }
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(f"{STRIPE_API_URL}/payment_intents",
-                                     data=data, headers=headers)
-        if resp.status_code >= 400:
-            raise PaymentError(
-                "PROVIDER_ERROR",
-                f"Stripe HTTP {resp.status_code}: {resp.text[:300]}",
-            )
-        payload = resp.json() if resp.content else {}
-        rid = str(payload.get("id") or "pi_" + _fingerprint(
-            "stripe", recipient, amount_cents, currency, description))
-        return PaymentReceipt(
-            provider="stripe", to=recipient, amount=amount_cents, currency=currency,
-            receipt_id=rid, status="succeeded", description=description,
+            receipt_id=rid, status="simulated", description=description,
         )
 
 
@@ -172,8 +120,7 @@ _MOCK = _MockPayments()
 
 async def send_payment(*, user_id: str, recipient: str, amount,
                        currency: str = "usd", description: str = "") -> PaymentReceipt:
-    """Send money to a recipient (phone/email/name/account id).  Mocks when Stripe
-    is not configured or the user hasn't connected their account."""
+    """Simulate offline requests; reject live payments without verified payees."""
     if not recipient or not str(recipient).strip():
         raise PaymentError("INVALID_RECIPIENT", "A recipient is required.")
     try:
@@ -188,14 +135,11 @@ async def send_payment(*, user_id: str, recipient: str, amount,
     try:
         provider = resolve_provider(db, user_id=user_id)
         if provider == "stripe":
-            row = get_integration(db, user_id=user_id, provider="stripe")
-            if row is None or row.status != "connected":
-                raise PaymentError(
-                    "STRIPE_NOT_CONNECTED",
-                    "Connect your Stripe account to send payments.",
-                )
-            receipt = await _Stripe(db, row).send_payment(
-                recipient, amount_cents, currency, description)
+            raise PaymentError(
+                "RECIPIENT_DESTINATION_UNSUPPORTED",
+                "Live payments are unavailable: Jalora cannot yet verify a "
+                "recipient payment destination. No payment was attempted.",
+            )
         else:
             receipt = _MOCK.send_payment(recipient, amount_cents, currency, description)
         return receipt

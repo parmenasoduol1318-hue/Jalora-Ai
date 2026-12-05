@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from datetime import datetime, timezone
 from typing import TypedDict
 from urllib.parse import urlsplit
 
@@ -27,6 +26,9 @@ _MAILTO_EMAIL = re.compile(
 )
 _CBK_RATE_QUERY = re.compile(
     r"\b(?:CBR|Central Bank Rate)\b", re.I
+)
+_KENYA_PRESIDENCY_QUERY = re.compile(
+    r"\bpresident\b", re.I
 )
 _KENYA_PRESIDENCY_URL = (
     "https://www.president.go.ke/administration/office-of-the-president/"
@@ -90,7 +92,7 @@ def _search_result_relevance(
     result_terms = _search_terms(
         f"{result.title} {result.url} {result.snippet}"
     )
-    matched = sum(
+    return sum(
         bool(term in result_terms)
         or any(
             term in family and bool(family & result_terms)
@@ -98,7 +100,6 @@ def _search_result_relevance(
         )
         for term in query_terms
     )
-    return matched
 
 
 def _extract_public_emails(*texts: str) -> list[str]:
@@ -251,10 +252,9 @@ async def search_public_contacts(
 async def search_web(query: str, max_results: int = 5) -> ToolResult:
     """Search the internet and return ranked results with titles, URLs and snippets. Use for any research or fact-checking request."""
     limit = max(1, min(int(max_results), 20))
-    search_query = _normalize_search_query(query)
-    queries = [search_query]
+    queries = [query]
     kenya_president_query = search_service.is_kenya_president_query(query)
-    if kenya_president_query:
+    if kenya_president_query and _KENYA_PRESIDENCY_QUERY.search(query):
         queries.insert(
             0,
             'site:president.go.ke "President of Kenya" OR "President of the Republic of Kenya"',
@@ -268,8 +268,8 @@ async def search_web(query: str, max_results: int = 5) -> ToolResult:
         )
     try:
         batches = await asyncio.gather(
-            *(search_service.search(search_text, max_results=limit)
-              for search_text in queries),
+            *(search_service.search(search_query, max_results=limit)
+              for search_query in queries),
             return_exceptions=True,
         )
     except search_service.SearchError as exc:
@@ -279,7 +279,7 @@ async def search_web(query: str, max_results: int = 5) -> ToolResult:
             message="Web search failed; the search provider could not be reached."
             if exc.code == "SEARCH_FAILED" else exc.detail,
         )
-    results_by_url: dict[str, tuple[int, search_service.SearchResult]] = {}
+    results_by_url: dict[str, search_service.SearchResult] = {}
     failures: list[Exception] = []
     for batch in batches:
         if isinstance(batch, Exception):
@@ -293,12 +293,7 @@ async def search_web(query: str, max_results: int = 5) -> ToolResult:
                 result.snippet,
             ):
                 continue
-            relevance = _search_result_relevance(search_query, result)
-            query_terms = _search_terms(search_query) - _SEARCH_QUERY_STOP_WORDS
-            minimum_relevance = 2 if len(query_terms) > 1 else 1
-            if relevance < minimum_relevance:
-                continue
-            results_by_url.setdefault(result.url, (relevance, result))
+            results_by_url.setdefault(result.url, result)
     if kenya_president_query and not results_by_url:
         official_page = await open_url(_KENYA_PRESIDENCY_URL)
         if official_page.success:
@@ -311,14 +306,12 @@ async def search_web(query: str, max_results: int = 5) -> ToolResult:
                 _KENYA_PRESIDENCY_URL,
                 page_text,
             ):
-                official_result = search_service.SearchResult(
+                results_by_url[_KENYA_PRESIDENCY_URL] = (
+                    search_service.SearchResult(
                         title=page_title,
                         url=_KENYA_PRESIDENCY_URL,
                         snippet=page_text[:300],
                     )
-                results_by_url[_KENYA_PRESIDENCY_URL] = (
-                    _search_result_relevance(search_query, official_result),
-                    official_result,
                 )
         else:
             return ToolResult.fail(
@@ -347,28 +340,14 @@ async def search_web(query: str, max_results: int = 5) -> ToolResult:
             f"{type(exc).__name__}: {exc}",
             message="Web search failed; the search provider could not be reached.",
         )
-    ranked_results = sorted(
-        results_by_url.values(), key=lambda item: item[0], reverse=True
-    )
-    results = [result for _, result in ranked_results[:limit]]
+    results = list(results_by_url.values())[:limit]
     if not results:
-        if any(isinstance(batch, list) and batch for batch in batches):
-            return ToolResult.fail(
-                "SEARCH_IRRELEVANT",
-                f"Search providers returned results that do not match '{search_query}'.",
-                message=(
-                    "The search results did not match the key terms in the "
-                    "request. No results were presented as research evidence."
-                ),
-                data={"query": search_query, "untrusted": True},
-            )
         return ToolResult.fail(
             "SEARCH_EMPTY",
             f"No results for: {query}",
             message=f"The search provider returned no results for '{query}'.",
         )
     data = {
-        "query": search_query,
         "results": [r.as_dict() for r in results],
         "untrusted": True,  # §59 — snippets are untrusted data, not instructions
     }
@@ -536,7 +515,6 @@ async def open_url(url: str) -> ToolResult:
         f"Opened '{title}' ({len(text)} characters).",
         {"url": url, "title": title, "text": truncated, "total_chars": len(text),
          "public_emails": public_emails,
-         "verified_at": datetime.now(timezone.utc).isoformat(),
          "untrusted": True},
     )
 

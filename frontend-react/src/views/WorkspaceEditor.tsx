@@ -15,12 +15,16 @@
  * model is saved — never on every keystroke — so Monaco's own equality guard
  * keeps the cursor stable while the user types.
  */
-import { lazy, Suspense, useEffect } from "react";
+import {
+  Component, lazy, Suspense, useEffect, useState,
+  type KeyboardEvent as ReactKeyboardEvent, type ReactNode,
+} from "react";
 import loader from "@monaco-editor/loader";
 
 const MonacoEditor = lazy(() =>
   import("@monaco-editor/react").then((mod) => ({ default: mod.Editor })),
 );
+const MONACO_LOAD_TIMEOUT_MS = 8_000;
 
 /**
  * Pin Monaco's AMD loader to the jsDelivr CDN (reachable in this deployment).
@@ -57,6 +61,30 @@ export interface WorkspaceEditorProps {
   t: (key: string) => string;
 }
 
+interface MonacoLoadBoundaryProps {
+  children: ReactNode;
+  fallback: ReactNode;
+}
+
+class MonacoLoadBoundary extends Component<
+  MonacoLoadBoundaryProps,
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error("Monaco failed to load; using the plain text editor.", error);
+  }
+
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
+}
+
 const LANG: Record<string, string> = {
   ".ts": "typescript",
   ".tsx": "typescript",
@@ -88,19 +116,58 @@ function langFromPath(path: string): string {
   return LANG[ext.toLowerCase()] || "plaintext";
 }
 
-function EditorSkeleton({ value, t }: Pick<WorkspaceEditorProps, "value" | "t">) {
+function EditorFallback({
+  path,
+  value,
+  saving,
+  onChange,
+  onSave,
+  t,
+  loadFailed = false,
+}: WorkspaceEditorProps & { loadFailed?: boolean }) {
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s" && !saving) {
+      event.preventDefault();
+      onSave();
+    }
+  };
+
   return (
-    <textarea
-      className="ws-monaco-fallback"
-      value={value}
-      placeholder={t("wsMonacoLoading")}
-      spellCheck
-      readOnly
-    />
+    <>
+      {loadFailed ? (
+        <p className="ws-editor-fallback-notice" role="status">
+          {t("wsMonacoUnavailable")}
+        </p>
+      ) : (
+        <p className="ws-editor-fallback-notice" role="status">
+          {t("wsMonacoLoading")}
+        </p>
+      )}
+      <textarea
+        aria-label={`${t("wsEditor")} ${path}`}
+        className="ws-monaco-fallback"
+        value={value}
+        onChange={(event) => onChange(event.currentTarget.value)}
+        onKeyDown={handleKeyDown}
+        spellCheck={false}
+      />
+    </>
   );
 }
 
 export function WorkspaceEditor({ path, value, saving, onChange, onSave, t }: WorkspaceEditorProps) {
+  const [editorReady, setEditorReady] = useState(false);
+  const [loadTimedOut, setLoadTimedOut] = useState(false);
+
+  useEffect(() => {
+    if (!path || editorReady || loadTimedOut) return;
+    const timer = window.setTimeout(
+      () => setLoadTimedOut(true),
+      MONACO_LOAD_TIMEOUT_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [editorReady, loadTimedOut, path]);
+
   // Ctrl/Cmd+S save — mirrors the onKeyDown handler the textarea used to own.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -113,16 +180,40 @@ export function WorkspaceEditor({ path, value, saving, onChange, onSave, t }: Wo
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onSave, saving]);
 
+  const fallback = (
+    <EditorFallback
+      path={path}
+      value={value}
+      saving={saving}
+      onChange={onChange}
+      onSave={onSave}
+      t={t}
+      loadFailed={loadTimedOut}
+    />
+  );
+
+  if (!path) {
+    return <div className="ws-editor-empty" role="status">{t("wsEditorEmpty")}</div>;
+  }
+
+  if (loadTimedOut) return fallback;
+
   return (
-    <Suspense fallback={<EditorSkeleton value={value} t={t} />}>
-      <div className="ws-monaco">
-        <MonacoEditor
-          theme="vs-dark"
-          language={langFromPath(path)}
-          value={value}
-          onChange={onChange}
-        />
-      </div>
-    </Suspense>
+    <MonacoLoadBoundary
+      fallback={<EditorFallback {...{ path, value, saving, onChange, onSave, t }} loadFailed />}
+    >
+      <Suspense fallback={fallback}>
+        <div className="ws-monaco">
+          <MonacoEditor
+            theme="vs-dark"
+            language={langFromPath(path)}
+            value={value}
+            onChange={onChange}
+            loading={fallback}
+            onMount={() => setEditorReady(true)}
+          />
+        </div>
+      </Suspense>
+    </MonacoLoadBoundary>
   );
 }

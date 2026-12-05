@@ -1,7 +1,10 @@
 """Phase L audit completeness + secret redaction tests (§74/75)."""
 from __future__ import annotations
 
+import logging
+
 from app.services.audit import log_activity, redact
+from app.services.structured_logger import JSONFormatter
 from app.database.session import SessionLocal
 
 
@@ -45,6 +48,25 @@ def test_redact_nested_structures_with_new_patterns():
     assert out["config"]["aws_access_key"] == "***redacted***"
     assert out["config"]["region"] == "us-east-1"
     assert "***redacted***" in out["webhook"]
+
+
+def test_structured_log_formatter_redacts_message_extra_and_exception():
+    record = logging.LogRecord(
+        name="jalora.test",
+        level=logging.ERROR,
+        pathname=__file__,
+        lineno=1,
+        msg="request failed with Bearer abc123def456",
+        args=(),
+        exc_info=None,
+    )
+    record.api_key = "secret-api-key"
+
+    line = JSONFormatter().format(record)
+    assert "Bearer ***redacted***" in line
+    assert "abc123def456" not in line
+    assert "secret-api-key" not in line
+    assert "***redacted***" in line
 
 
 def test_log_activity_with_provider_and_error_code(client, auth_headers):

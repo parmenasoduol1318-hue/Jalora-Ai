@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import secrets
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.creative._helpers import (
     iso,
+    editable_project,
     owned_asset,
+    owned_brand_kit,
     owned_project,
     require_creative,
     serialize_project,
@@ -21,6 +24,7 @@ from app.api.creative._schemas import (
     ProjectCreateRequest,
     ProjectUpdateRequest,
     ShareCreateRequest,
+    ShareAcceptRequest,
     VersionCreateRequest,
 )
 from app.api.deps import get_current_user
@@ -60,6 +64,8 @@ def list_projects(db: Session = Depends(get_db), user: User = Depends(get_curren
 @router.post("/projects", status_code=status.HTTP_201_CREATED)
 def create_project(req: ProjectCreateRequest, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user)):
+    if req.brand_kit_id:
+        owned_brand_kit(db, user, req.brand_kit_id)
     settings_json = dict(req.settings_json or {})
     settings_json.setdefault("width", None)
     settings_json.setdefault("height", None)
@@ -90,7 +96,7 @@ def get_project(project_id: str, db: Session = Depends(get_db),
 @router.patch("/projects/{project_id}")
 def update_project(project_id: str, req: ProjectUpdateRequest,
                    db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    project = owned_project(db, user, project_id)
+    project = editable_project(db, user, project_id)
     data = req.model_dump(exclude_unset=True)
     if "thumbnail_asset_id" in data:
         asset_id = data.pop("thumbnail_asset_id")
@@ -99,6 +105,8 @@ def update_project(project_id: str, req: ProjectUpdateRequest,
             project.thumbnail_url = f"/api/creative/files/{asset_id}"
         else:
             project.thumbnail_url = None
+    if data.get("brand_kit_id"):
+        owned_brand_kit(db, user, data["brand_kit_id"])
     if "settings_json" in data and data["settings_json"] is not None:
         project.settings_json = data.pop("settings_json")
     for key, value in data.items():
@@ -170,7 +178,7 @@ def list_versions(project_id: str, db: Session = Depends(get_db),
 @router.post("/projects/{project_id}/versions", status_code=status.HTTP_201_CREATED)
 def create_version(project_id: str, req: VersionCreateRequest,
                    db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    project = owned_project(db, user, project_id)
+    project = editable_project(db, user, project_id)
     last = (db.query(CreativeProjectVersion)
             .filter(CreativeProjectVersion.project_id == project_id)
             .order_by(CreativeProjectVersion.version_no.desc()).first())
@@ -189,7 +197,7 @@ def create_version(project_id: str, req: VersionCreateRequest,
 @router.post("/projects/{project_id}/versions/{version_id}/restore")
 def restore_version(project_id: str, version_id: str, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):
-    project = owned_project(db, user, project_id)
+    project = editable_project(db, user, project_id)
     version = db.get(CreativeProjectVersion, version_id)
     if version is None or version.project_id != project_id:
         raise NotFoundError("Version not found.", "VERSION_NOT_FOUND")
@@ -249,16 +257,52 @@ def create_share(project_id: str, req: ShareCreateRequest,
         raise BadRequestError("Only the owner can share a project.", "NOT_OWNER")
     expires = None
     if req.expires_in_days:
-        expires = datetime.utcnow() + timedelta(days=req.expires_in_days)
+        expires = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(
+            days=req.expires_in_days
+        )
+    recipient_email = str(req.shared_with_email).strip().lower()
+    recipient = db.scalar(select(User).where(User.email == recipient_email))
     share = CreativeProjectShare(
         id=uuid.uuid4().hex, project_id=project_id, owner_id=user.id,
-        shared_with_email=req.shared_with_email, role=req.role or "viewer",
+        shared_with_email=recipient_email,
+        shared_with_user_id=recipient.id if recipient else None,
+        role=req.role,
         token=secrets.token_urlsafe(24), expires_at=expires,
     )
     db.add(share)
     db.commit()
     db.refresh(share)
     return {"success": True, "share": serialize_share(share)}
+
+
+@router.post("/shares/accept")
+def accept_share(req: ShareAcceptRequest, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
+    share = db.scalar(
+        select(CreativeProjectShare).where(CreativeProjectShare.token == req.token)
+    )
+    if share is None:
+        raise NotFoundError("Share invitation not found.", "SHARE_NOT_FOUND")
+    if share.expires_at and share.expires_at <= datetime.now(timezone.utc).replace(tzinfo=None):
+        raise BadRequestError("This share invitation has expired.", "SHARE_EXPIRED")
+    if (
+        share.shared_with_email
+        and str(share.shared_with_email).strip().lower() != str(user.email).strip().lower()
+    ):
+        raise BadRequestError("This invitation belongs to another account.", "SHARE_FORBIDDEN")
+    if share.shared_with_user_id and share.shared_with_user_id != user.id:
+        raise BadRequestError("This invitation belongs to another account.", "SHARE_FORBIDDEN")
+    share.shared_with_user_id = user.id
+    db.commit()
+    db.refresh(share)
+    project = db.get(CreativeProject, share.project_id)
+    if project is None:
+        raise NotFoundError("Shared project not found.", "PROJECT_NOT_FOUND")
+    return {
+        "success": True,
+        "share": serialize_share(share),
+        "project": serialize_project(project, detail=True),
+    }
 
 
 @router.delete("/projects/{project_id}/shares/{share_id}")

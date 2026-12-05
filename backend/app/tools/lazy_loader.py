@@ -138,6 +138,7 @@ def get_tools_to_import(eager: bool = False) -> list[str]:
             "app.tools.comms",
             "app.tools.memory_tools",
             "app.tools.document_tools",
+            "app.tools.file_organizer_tools",
             "app.tools.media_tools",
             "app.tools.generation_tools",
             "app.tools.creative_tools",

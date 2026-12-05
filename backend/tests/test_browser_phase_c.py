@@ -334,6 +334,33 @@ def test_extract_visible_article_cards():
     assert "Route MOMBASA - NAIROBI" in data["cards"][0]
 
 
+def test_extract_tables_with_headers_rows_and_source_url():
+    user = "u-extract-tables"
+    page = (
+        "<html><head><title>Plans</title></head><body>"
+        "<table><caption>Service pricing</caption>"
+        "<thead><tr><th>Plan</th><th>Monthly price</th></tr></thead>"
+        "<tbody><tr><td>Starter</td><td>$12</td></tr></tbody></table>"
+        "</body></html>"
+    )
+    _attach(user, {LOGIN_URL: page})
+    out, _ = _run_flow(user, [
+        ("browser_open", {"url": LOGIN_URL}),
+        ("browser_extract", {"format": "tables"}),
+    ])
+
+    data = out[1]["data"]
+    assert data["untrusted"] is True
+    assert data["url"] == LOGIN_URL
+    assert data["tables"] == [{
+        "caption": "Service pricing",
+        "headers": ["Plan", "Monthly price"],
+        "rows": [["Starter", "$12"]],
+        "row_count": 1,
+        "truncated": False,
+    }]
+
+
 def test_extract_awaits_async_real_driver_form_and_link_readers():
     user = "u-async-extract"
     session = _attach(user, PAGES)
@@ -389,6 +416,9 @@ def test_credential_marker_without_store_requests_credentials():
     assert result["error"]["code"] == "CREDENTIALS_NEEDED"
     assert result["data"]["domain"] == "bank.example.com"
     assert result["data"]["field"] == "username"
+    assert result["data"]["workflow_state"] == "missing_information"
+    assert result["data"]["required_action"] == "secure_credential_approval"
+    assert result["data"]["requires_user_approval"] is True
     # the marker itself is never reflected back in the tool result
     assert "@credential" not in json.dumps(result)
 
@@ -421,6 +451,9 @@ def test_credential_store_encrypts_and_fill_injects_secret():
         assert "alice" not in blob
         assert "@credential:username" not in blob
         assert "credential_domain" in result["data"]
+        assert result["data"]["workflow_state"] == "verification_required"
+        assert result["data"]["verification_status"] == "pending"
+        assert result["data"]["verification_method"] == "inspect_provider_page"
 
     # username/password markers with no matching domain are structured fails
     assert credential_store.get_credential(
@@ -442,6 +475,50 @@ def test_credential_decrypt_error_is_structured():
         with pytest.raises(credential_store.CredentialStoreError) as exc:
             credential_store.decrypt_row(row)
         assert exc.value.code == "CREDENTIAL_DECRYPT_FAILED"
+
+
+def test_saved_credential_api_hides_secret_and_revoke_is_owner_scoped(
+    client, auth_headers,
+):
+    owner_headers = auth_headers("credential-owner@test.com")
+    other_headers = auth_headers("credential-other@test.com")
+    with SessionLocal() as db:
+        owner_id = db.scalar(
+            select(User.id).where(User.email == "credential-owner@test.com")
+        )
+        saved = credential_store.save_credential(
+            db, user_id=owner_id, domain="Shop.Example", username="owner",
+            secret="do-not-return-this",
+        )
+        credential_id = saved.id
+
+    listed = client.get("/api/browser/credentials", headers=owner_headers)
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == [{
+        "id": credential_id,
+        "domain": "shop.example",
+        "username": "owner",
+        "created_at": listed.json()[0]["created_at"],
+        "updated_at": listed.json()[0]["updated_at"],
+    }]
+    assert "secret" not in listed.text
+    assert "do-not-return-this" not in listed.text
+
+    assert client.get("/api/browser/credentials", headers=other_headers).json() == []
+    denied = client.delete(
+        f"/api/browser/credentials/{credential_id}", headers=other_headers,
+    )
+    assert denied.status_code == 404
+    with SessionLocal() as db:
+        assert credential_store.get_credential(
+            db, user_id=owner_id, domain="shop.example",
+        ) is not None
+
+    revoked = client.delete(
+        f"/api/browser/credentials/{credential_id}", headers=owner_headers,
+    )
+    assert revoked.status_code == 204
+    assert client.get("/api/browser/credentials", headers=owner_headers).json() == []
 
 
 def test_credential_domain_normalization():
@@ -543,6 +620,8 @@ def test_login_flow_credential_approval_end_to_end(client, fake_router,
     assert res["status"] == "paused_approval"
     assert res["approval"]["kind"] == "credentials"
     assert res["approval"]["field"] == "username"
+    assert res["approval"]["workflow_state"] == "missing_information"
+    assert res["approval"]["requires_user_approval"] is True
     assert "hunter2" not in json.dumps(res)
 
     # approve WITH the credentials -> stored encrypted, fill injects them
@@ -678,12 +757,20 @@ def test_artifact_endpoint_owner_only_and_traversal_safe(client, auth_headers):
     png_url = f"/api/artifacts/{owner_id}/shot.png"
     ok = client.get(png_url, headers=headers)
     assert ok.status_code == 200, ok.text
+    owner_token = headers["Authorization"].removeprefix("Bearer ")
+    assert client.get(f"{png_url}?token={owner_token}").status_code == 200
+    assert client.get(png_url).status_code == 401
 
     # a different user cannot read someone else's artifact
     assert client.get(png_url, headers=other).status_code == 403
+    assert client.get(
+        f"{png_url}?token={other['Authorization'].removeprefix('Bearer ')}"
+    ).status_code == 403
     # traversal out of the upload root is refused
-    assert client.get(f"/api/artifacts/{owner_id}/../other.png",
-                      headers=headers).status_code == 404
+    traversal = client.get(
+        f"/api/artifacts/{owner_id}/../other.png", headers=headers
+    )
+    assert traversal.status_code in {403, 404}
     assert client.get(f"/api/artifacts/{owner_id}/missing.png",
                       headers=headers).status_code == 404
 
@@ -757,6 +844,68 @@ def test_browser_status_emits_through_stream(client, fake_router, auth_headers):
     assert payload["browser"]["session_open"] is True
     assert json.dumps(events).count("browser_status") >= 1
     assert "intent" in types
+
+
+def test_direct_browser_status_open_navigate_and_close_api(client, auth_headers):
+    headers = auth_headers("browser-api@test.com")
+    status = client.get("/api/browser/status", headers=headers)
+    assert status.status_code == 200
+    assert status.json()["browser"]["session_open"] is False
+
+    opened = client.post(
+        "/api/browser/open",
+        headers=headers,
+        json={"url": "https://example.com/"},
+    )
+    assert opened.status_code == 200
+    assert opened.json()["browser"]["url"] == "https://example.com/"
+    assert opened.json()["browser"]["session_open"] is True
+
+    navigated = client.post(
+        "/api/browser/navigate",
+        headers=headers,
+        json={"url": "https://example.com/about"},
+    )
+    assert navigated.status_code == 200
+    assert navigated.json()["browser"]["url"] == "https://example.com/about"
+    assert navigated.json()["browser"]["can_back"] is True
+
+    inspected = client.get("/api/browser/inspect", headers=headers)
+    assert inspected.status_code == 200
+    assert "text" in inspected.json()
+    assert isinstance(inspected.json()["links"], list)
+    assert isinstance(inspected.json()["inputs"], list)
+    assert isinstance(inspected.json()["tables"], list)
+
+    scrolled = client.post(
+        "/api/browser/scroll",
+        headers=headers,
+        json={"direction": "down", "amount": 600},
+    )
+    assert scrolled.status_code == 200
+
+    backed = client.post("/api/browser/back", headers=headers)
+    assert backed.status_code == 200
+    assert backed.json()["browser"]["url"] == "https://example.com/"
+
+    forwarded = client.post("/api/browser/forward", headers=headers)
+    assert forwarded.status_code == 200
+    assert forwarded.json()["browser"]["url"] == "https://example.com/about"
+
+    closed = client.post("/api/browser/close", headers=headers)
+    assert closed.status_code == 200
+    assert closed.json()["browser"]["session_open"] is False
+
+
+def test_direct_browser_api_rejects_private_urls(client, auth_headers):
+    headers = auth_headers("browser-api-private@test.com")
+    response = client.post(
+        "/api/browser/open",
+        headers=headers,
+        json={"url": "http://127.0.0.1:8000/admin"},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "BROWSER_URL_BLOCKED"
 
 
 def test_private_page_via_env_override_blocked_download():

@@ -10,7 +10,13 @@ import time
 from collections import deque
 from typing import Any
 
+from app.config import get_settings
+
 redis_lib = None  # lazily imported
+
+
+class RateLimitBackendUnavailable(RuntimeError):
+    """Raised when production cannot reach its shared rate-limit backend."""
 
 
 def _maybe_redis():
@@ -100,12 +106,20 @@ def get_rate_limiter(redis_url: str | None = None) -> "_InMemoryRateLimiter | _R
     Redis outages are handled explicitly so the app does not keep silently
     creating a "configured but unusable" limiter instance.
     """
+    if not redis_url and get_settings().is_production:
+        raise RateLimitBackendUnavailable(
+            "Redis must be configured for production rate limiting."
+        )
     if redis_url:
         try:
             limiter = _RedisRateLimiter(redis_url)
             limiter._r.ping()
             return limiter
-        except Exception:
+        except Exception as exc:
+            if get_settings().is_production:
+                raise RateLimitBackendUnavailable(
+                    "Redis is unavailable; production rate limiting cannot start."
+                ) from exc
             import logging
             logging.getLogger(__name__).warning(
                 "Redis rate limiter unavailable; falling back to in-memory.",
@@ -124,9 +138,13 @@ def check_rate_limit(
         return True
     try:
         return limiter.is_allowed(key, limit_per_min, window_seconds=60.0)
-    except Exception:
+    except Exception as exc:
         import logging
         logger = logging.getLogger(__name__)
+        if hasattr(limiter, "_r") and get_settings().is_production:
+            raise RateLimitBackendUnavailable(
+                "Redis is unavailable; production rate limiting cannot continue."
+            ) from exc
         logger.warning("Rate limiter backend failed; retrying with in-memory fallback.", exc_info=True)
         if hasattr(limiter, "_r"):
             fallback = getattr(limiter, "_fallback", None)

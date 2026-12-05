@@ -1,15 +1,12 @@
-"""Per-user provider disconnect: settings persistence + providers API.
+"""Per-user provider key selection and disconnect settings.
 
-Disconnecting a provider never touches the environment key — it only records
-the provider in the user's preferences so routing silently skips it.
+Provider credentials stay encrypted, and disconnecting only affects the
+current user's routing preference.
 """
 from __future__ import annotations
 
 from app.services.model_router import AUTO_PRIORITY
-from app.services.provider_state import (
-    PROVIDER_NAMES,
-    selected_user_provider_keys,
-)
+from app.services.provider_state import PROVIDER_NAMES
 
 
 def _auth_headers(client, email: str = "who@test.com"):
@@ -24,47 +21,7 @@ def test_provider_names_include_router_providers_and_workspace_agents():
     assert list(PROVIDER_NAMES[:-2]) == list(AUTO_PRIORITY)
     assert PROVIDER_NAMES[-2:] == ("copilot", "codex")
     assert "poolside" in PROVIDER_NAMES
-
-
-def test_selected_provider_keys_respect_credential_source_and_legacy_default():
-    keys = {"openai": "personal-openai", "groq": "personal-groq"}
-
-    assert selected_user_provider_keys(keys, {}) == keys
-    assert selected_user_provider_keys(keys, {
-        "provider_key_sources": {
-            "openai": "developer",
-            "groq": "user",
-        },
-    }) == {"groq": "personal-groq"}
-
-
-def test_nvidia_per_user_key_is_accepted_and_never_returned(client):
-    headers = _auth_headers(client, "nvidia-key@test.com")
-    saved = client.post(
-        "/api/settings/provider-key",
-        headers=headers,
-        json={"provider": "nvidia", "api_key": "nvidia-private-key"},
-    )
-    assert saved.status_code == 200, saved.text
-    assert "nvidia-private-key" not in saved.text
-    assert saved.json()["provider"] == "nvidia"
-
-    settings = client.get("/api/settings", headers=headers)
-    assert settings.status_code == 200
-    assert "nvidia" in settings.json()["provider_keys"]
-    keys = client.get("/api/settings/provider-keys", headers=headers)
-    assert keys.status_code == 200
-    assert any(
-        key["provider"] == "nvidia"
-        and key["url"] == "https://build.nvidia.com/"
-        for key in keys.json()
-    )
-
-    deleted = client.delete("/api/settings/provider-key/nvidia", headers=headers)
-    assert deleted.status_code == 200, deleted.text
-    assert "nvidia" not in client.get(
-        "/api/settings", headers=headers
-    ).json()["provider_keys"]
+    assert "nvidia" in PROVIDER_NAMES
 
 
 def test_poolside_per_user_key_is_accepted_and_never_returned(client):
@@ -87,117 +44,108 @@ def test_poolside_per_user_key_is_accepted_and_never_returned(client):
 
     deleted = client.delete("/api/settings/provider-key/poolside", headers=headers)
     assert deleted.status_code == 200, deleted.text
-    assert "poolside" not in client.get("/api/settings", headers=headers).json()["provider_keys"]
+    settings = client.get("/api/settings", headers=headers).json()
+    assert "poolside" not in settings["provider_keys"]
+    assert "poolside" in settings["disabled_providers"]
 
 
-def test_google_and_groq_accept_personal_keys_without_exposing_them(client):
-    headers = _auth_headers(client, "google-groq-keys@test.com")
-    credentials = {
-        "google": "google-user-secret",
-        "groq": "groq-user-secret",
-    }
+def test_nvidia_per_user_key_is_accepted_and_never_returned(client):
+    headers = _auth_headers(client, "nvidia-key@test.com")
+    saved = client.post(
+        "/api/settings/provider-key",
+        headers=headers,
+        json={"provider": "nvidia", "api_key": "nvidia-secret"},
+    )
+    assert saved.status_code == 200, saved.text
+    assert "nvidia-secret" not in saved.text
+    assert saved.json()["provider"] == "nvidia"
 
-    for provider, api_key in credentials.items():
-        saved = client.post(
-            "/api/settings/provider-key",
-            headers=headers,
-            json={"provider": provider, "api_key": api_key},
-        )
-        assert saved.status_code == 200, saved.text
-        assert api_key not in saved.text
+    settings = client.get("/api/settings", headers=headers)
+    assert settings.status_code == 200
+    assert "nvidia" in settings.json()["provider_keys"]
+    keys = client.get("/api/settings/provider-keys", headers=headers)
+    assert keys.status_code == 200
+    assert any(key["provider"] == "nvidia" for key in keys.json())
 
-    stored_names = client.get("/api/settings", headers=headers).json()["provider_keys"]
-    assert {"google", "groq"} <= set(stored_names)
-    assert client.get("/api/settings/provider-keys", headers=headers).status_code == 200
-
-    for provider, api_key in credentials.items():
-        removed = client.delete(
-            f"/api/settings/provider-key/{provider}", headers=headers
-        )
-        assert removed.status_code == 200, removed.text
-        assert api_key not in removed.text
-
-    remaining = set(client.get("/api/settings", headers=headers).json()["provider_keys"])
-    assert not {"google", "groq"} & remaining
+    deleted = client.delete("/api/settings/provider-key/nvidia", headers=headers)
+    assert deleted.status_code == 200, deleted.text
+    assert "nvidia" not in client.get(
+        "/api/settings", headers=headers
+    ).json()["provider_keys"]
 
 
-def test_provider_key_source_switches_between_personal_and_developer_keys(
-    client, monkeypatch,
-):
-    from app.api import settings as settings_api
+def test_groq_key_choice_is_reported_and_enables_provider(client):
+    headers = _auth_headers(client, "groq-key@test.com")
+    client.patch(
+        "/api/settings",
+        headers=headers,
+        json={"disabled_providers": ["groq"]},
+    )
+    saved = client.post(
+        "/api/settings/provider-key",
+        headers=headers,
+        json={"provider": "groq", "api_key": "groq-user-secret"},
+    )
+    assert saved.status_code == 200, saved.text
+    assert "groq-user-secret" not in saved.text
+
+    providers = client.get("/api/providers", headers=headers).json()["providers"]
+    assert providers["groq"]["jalora_key_configured"] is False
+    assert providers["groq"]["user_key_configured"] is True
+    assert providers["groq"]["configured"] is True
+    assert providers["groq"]["disabled"] is False
+    assert providers["groq"]["usable"] is True
+    assert "groq-user-secret" not in str(providers)
+
+
+def test_server_configured_key_is_available_as_a_distinct_source(client, monkeypatch):
     from app.api import system as system_api
-    from app.config import get_settings
 
-    settings = get_settings().model_copy(update={"openai_api_key": "developer-key"})
-    monkeypatch.setattr(settings_api, "get_settings", lambda: settings)
-    monkeypatch.setattr(system_api, "get_settings", lambda: settings)
-    headers = _auth_headers(client, "key-source@test.com")
+    class SettingsWithGroqKey:
+        @staticmethod
+        def provider_status():
+            return {"groq": {"model": "groq-test-model", "configured": True}}
+
+    monkeypatch.setattr(system_api, "get_settings", lambda: SettingsWithGroqKey())
+    headers = _auth_headers(client, "groq-shared-key@test.com")
+    groq = client.get("/api/providers", headers=headers).json()["providers"]["groq"]
+    assert groq["jalora_key_configured"] is True
+    assert groq["user_key_configured"] is False
+    assert groq["configured"] is True
+    assert groq["usable"] is True
 
     saved = client.post(
         "/api/settings/provider-key",
         headers=headers,
-        json={"provider": "openai", "api_key": "personal-key"},
+        json={"provider": "groq", "api_key": "groq-personal-secret"},
     )
     assert saved.status_code == 200, saved.text
-
-    status = client.get("/api/providers", headers=headers).json()["providers"]["openai"]
-    assert status["developer_key_available"] is True
-    assert status["has_user_key"] is True
-    assert status["credential_source"] == "user"
-
-    switched = client.patch(
-        "/api/settings/provider-key-source",
-        headers=headers,
-        json={"provider": "openai", "source": "developer"},
-    )
-    assert switched.status_code == 200, switched.text
-    assert switched.json()["credential_source"] == "developer"
-    assert "developer-key" not in switched.text
-
-    status = client.get("/api/providers", headers=headers).json()["providers"]["openai"]
-    assert status["credential_source"] == "developer"
-    assert status["usable"] is True
-
-    switched_back = client.patch(
-        "/api/settings/provider-key-source",
-        headers=headers,
-        json={"provider": "openai", "source": "user"},
-    )
-    assert switched_back.status_code == 200, switched_back.text
-    assert switched_back.json()["credential_source"] == "user"
-
-    removed = client.delete(
-        "/api/settings/provider-key/openai",
-        headers=headers,
-    )
-    assert removed.status_code == 200, removed.text
-    status = client.get("/api/providers", headers=headers).json()["providers"]["openai"]
-    assert status["has_user_key"] is False
-    assert status["credential_source"] == "developer"
+    deleted = client.delete("/api/settings/provider-key/groq", headers=headers)
+    assert deleted.status_code == 200, deleted.text
+    after_disconnect = client.get("/api/providers", headers=headers).json()["providers"]["groq"]
+    assert after_disconnect["jalora_key_configured"] is True
+    assert after_disconnect["user_key_configured"] is False
+    assert after_disconnect["disabled"] is True
+    assert after_disconnect["usable"] is False
 
 
-def test_provider_key_source_rejects_unavailable_credentials(client, monkeypatch):
-    from app.api import settings as settings_api
-    from app.config import Settings
+def test_local_runtimes_are_reported_local_only_and_reject_api_keys(client):
+    headers = _auth_headers(client, "local-provider@test.com")
+    providers = client.get("/api/providers", headers=headers).json()["providers"]
+    assert providers["ollama"]["local_only"] is True
+    assert providers["lmstudio"]["local_only"] is True
+    assert providers["jan"]["local_only"] is True
+    assert providers["ollama"]["jalora_key_configured"] is False
+    assert providers["lmstudio"]["jalora_key_configured"] is False
 
-    monkeypatch.setattr(settings_api, "get_settings", lambda: Settings(_env_file=None))
-    headers = _auth_headers(client, "missing-key-source@test.com")
-
-    developer = client.patch(
-        "/api/settings/provider-key-source",
-        headers=headers,
-        json={"provider": "openai", "source": "developer"},
-    )
-    assert developer.status_code == 400
-    assert developer.json()["error"]["code"] == "DEVELOPER_KEY_NOT_CONFIGURED"
-
-    personal = client.patch(
-        "/api/settings/provider-key-source",
-        headers=headers,
-        json={"provider": "openai", "source": "user"},
-    )
-    assert personal.status_code == 400
-    assert personal.json()["error"]["code"] == "PERSONAL_KEY_NOT_CONFIGURED"
+    for provider in ("ollama", "lmstudio"):
+        response = client.post(
+            "/api/settings/provider-key",
+            headers=headers,
+            json={"provider": provider, "api_key": "not-accepted"},
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == "KEYLESS_PROVIDER"
 
 
 def test_disconnect_reconnect_round_trip(client):
@@ -206,33 +154,47 @@ def test_disconnect_reconnect_round_trip(client):
         "disabled_providers": ["groq", "openai"],
     })
     assert resp.status_code == 200, resp.text
-    # Local inference is disabled by default, alongside the explicit cloud
-    # disconnects.
-    assert {"openai", "groq", "ollama", "lmstudio"} <= set(
-        resp.json()["disabled_providers"]
-    )
+    # Persisted in canonical routing-priority order, duplicates dropped.
+    assert resp.json()["disabled_providers"] == ["groq", "openai"]
 
     providers = client.get("/api/providers", headers=headers).json()
-    assert {"openai", "groq", "ollama", "lmstudio"} <= set(
-        providers["disabled_providers"]
-    )
+    assert providers["disabled_providers"] == ["groq", "openai"]
     assert providers["providers"]["openai"]["disabled"] is True
     assert providers["providers"]["openai"]["usable"] is False
     assert providers["providers"]["groq"]["disabled"] is True
-    assert providers["providers"]["ollama"]["disabled"] is True
-    assert providers["providers"]["ollama"]["usable"] is False
-    assert providers["providers"]["ollama"]["developer_key_available"] is False
-    assert providers["providers"]["ollama"]["credential_source"] is None
+    assert providers["providers"]["ollama"]["disabled"] is False
+    assert providers["providers"]["ollama"]["usable"] is True  # keyless
 
     resp2 = client.patch("/api/settings", headers=headers, json={
         "disabled_providers": [],
     })
     assert resp2.status_code == 200
-    assert set(resp2.json()["disabled_providers"]) == {"ollama", "lmstudio"}
+    assert resp2.json()["disabled_providers"] == []
     after = client.get("/api/providers", headers=headers).json()
     assert after["providers"]["openai"]["disabled"] is False
     assert after["providers"]["openai"]["usable"] is False  # no key in test env
-    assert after["providers"]["ollama"]["disabled"] is True
+
+
+def test_router_preferences_round_trip(client):
+    headers = _auth_headers(client, "router-preferences@test.com")
+    saved = client.patch("/api/settings", headers=headers, json={
+        "preferred_provider": "openrouter",
+        "model_name": "openrouter/free",
+        "free_models_only": True,
+        "manual_fallback": True,
+    })
+
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["preferred_provider"] == "openrouter"
+    assert saved.json()["model_name"] == "openrouter/free"
+    assert saved.json()["free_models_only"] is True
+    assert saved.json()["manual_fallback"] is True
+
+    cleared = client.patch("/api/settings", headers=headers, json={
+        "model_name": None,
+    })
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["model_name"] is None
 
 
 def test_unknown_provider_rejected(client):
@@ -254,48 +216,3 @@ def test_disabled_providers_are_per_user(client):
     assert da["providers"]["openai"]["disabled"] is True
     assert "openai" not in db["disabled_providers"]
     assert db["providers"]["openai"]["disabled"] is False
-    assert {"ollama", "lmstudio"} <= set(db["disabled_providers"])
-    assert {"ollama", "lmstudio"} <= set(da["disabled_providers"])
-
-
-def test_local_provider_can_be_opted_in_per_user(client):
-    headers = _auth_headers(client, "local-opt-in@test.com")
-    saved = client.patch(
-        "/api/settings",
-        headers=headers,
-        json={"preferred_provider": "lmstudio"},
-    )
-    assert saved.status_code == 200, saved.text
-    assert saved.json()["preferred_provider"] == "lmstudio"
-    assert "lmstudio" in saved.json()["enabled_local_providers"]
-    assert "lmstudio" not in saved.json()["disabled_providers"]
-    assert client.get("/api/providers", headers=headers).json()[
-        "providers"
-    ]["lmstudio"]["disabled"] is False
-
-    other_headers = _auth_headers(client, "local-default@test.com")
-    other = client.get("/api/settings", headers=other_headers)
-    assert other.status_code == 200
-    assert other.json()["preferred_provider"] == "auto"
-    assert {"ollama", "lmstudio"} <= set(other.json()["disabled_providers"])
-
-
-def test_local_provider_opt_in_is_per_user(client):
-    opted_in = _auth_headers(client, "local-enabled@test.com")
-    default = _auth_headers(client, "local-disabled@test.com")
-
-    saved = client.patch(
-        "/api/settings",
-        headers=opted_in,
-        json={"enabled_local_providers": ["ollama"]},
-    )
-    assert saved.status_code == 200, saved.text
-    assert saved.json()["enabled_local_providers"] == ["ollama"]
-    assert "ollama" not in saved.json()["disabled_providers"]
-    assert "lmstudio" in saved.json()["disabled_providers"]
-
-    enabled_status = client.get("/api/providers", headers=opted_in).json()
-    default_status = client.get("/api/providers", headers=default).json()
-    assert enabled_status["providers"]["ollama"]["disabled"] is False
-    assert default_status["providers"]["ollama"]["disabled"] is True
-    assert default_status["providers"]["lmstudio"]["disabled"] is True

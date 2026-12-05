@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
+
+import pytest
 from sqlalchemy import select
 
 from app.context import ToolContext, set_tool_context
@@ -167,7 +169,50 @@ def test_send_payment_mock_receipt(client, auth_headers):
     assert data["amount"] == 1000          # 10.00 major -> 1000 minor (cents)
     assert data["currency"] == "usd"
     assert data["receipt_id"].startswith("pymt_")
-    assert data["status"] == "succeeded"
+    assert data["status"] == "simulated"
+    assert "no money was moved" in result["message"].lower()
+
+
+def test_live_payment_fails_closed_without_verified_recipient_destination(
+        client, auth_headers, monkeypatch):
+    auth_headers()
+    _ctx(_first_user_id())
+    monkeypatch.setattr(payments, "resolve_provider", lambda *_args, **_kwargs: "stripe")
+
+    result = _invoke("send_payment", {
+        "recipient": "acct_unverified",
+        "amount": 10,
+    })
+
+    assert result["success"] is False
+    assert result["error"]["code"] == "RECIPIENT_DESTINATION_UNSUPPORTED"
+    assert "no payment was attempted" in result["error"]["details"].lower()
+
+
+def test_unconfirmed_provider_payment_is_not_reported_as_success(
+        client, auth_headers, monkeypatch):
+    auth_headers()
+    _ctx(_first_user_id())
+
+    async def pending_payment(**_kwargs):
+        return payments.PaymentReceipt(
+            provider="stripe",
+            to="verified-recipient",
+            amount=1000,
+            currency="usd",
+            receipt_id="pi_pending",
+            status="requires_action",
+        )
+
+    monkeypatch.setattr(payments, "send_payment", pending_payment)
+    result = _invoke("send_payment", {
+        "recipient": "verified-recipient",
+        "amount": 10,
+    })
+
+    assert result["success"] is False
+    assert result["error"]["code"] == "PAYMENT_NOT_COMPLETED"
+    assert result["data"]["status"] == "requires_action"
 
 
 def test_send_payment_amount_in_cents(client, auth_headers):
@@ -177,6 +222,14 @@ def test_send_payment_amount_in_cents(client, auth_headers):
     assert result["success"] is True, result
     assert result["data"]["amount"] == 1250
     assert result["data"]["currency"] == "usd"
+
+
+def test_payment_amount_uses_decimal_rounding_and_rejects_non_finite_values():
+    assert payments._to_cents("10.005") == 1001
+    with pytest.raises(ValueError):
+        payments._to_cents("NaN")
+    with pytest.raises(ValueError):
+        payments._to_cents("Infinity")
 
 
 def test_send_payment_is_deterministic(client, auth_headers):

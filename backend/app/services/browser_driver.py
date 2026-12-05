@@ -47,6 +47,7 @@ class BrowserDriver(Protocol):
     async def close(self) -> None: ...
     async def content(self) -> str: ...
     async def articles(self) -> list[str]: ...
+    async def tables(self) -> list[dict[str, object]]: ...
     async def title(self) -> str: ...
     async def url(self) -> str: ...
     async def click(self, selector: str) -> None: ...
@@ -175,6 +176,48 @@ class RealPlaywrightDriver:
             )
         except Exception as exc:  # noqa: BLE001
             raise _map_error("extract article cards", exc)
+
+    async def tables(self) -> list[dict[str, object]]:
+        page = self._ensure_page()
+        try:
+            return await page.locator("table").evaluate_all(
+                """tables => tables
+                    .filter(table => table.getClientRects().length > 0)
+                    .slice(0, 10)
+                    .map(table => {
+                        const rows = Array.from(table.rows);
+                        const headerIndex = rows.findIndex(
+                            row => row.querySelector("th")
+                        );
+                        const headerRow = headerIndex >= 0 ? rows[headerIndex] : null;
+                        const dataRows = rows.filter((_, index) => index !== headerIndex);
+                        const fullCellText = cell =>
+                            (cell.innerText || cell.textContent || "")
+                                .replace(/\\s+/g, " ").trim();
+                        const cellText = cell => fullCellText(cell).slice(0, 512);
+                        const visibleRows = dataRows.slice(0, 25);
+                        const headers = headerRow
+                            ? Array.from(headerRow.cells).slice(0, 12).map(cellText)
+                            : [];
+                        const values = visibleRows.map(row =>
+                            Array.from(row.cells).slice(0, 12).map(cellText)
+                        );
+                        return {
+                            caption: table.caption ? cellText(table.caption) : "",
+                            headers,
+                            rows: values,
+                            row_count: dataRows.length,
+                            truncated: dataRows.length > 25 ||
+                                rows.some(row => row.cells.length > 12) ||
+                                [...(headerRow ? [headerRow] : []), ...visibleRows]
+                                    .some(row => Array.from(row.cells).some(
+                                        cell => fullCellText(cell).length > 512
+                                    ))
+                        };
+                    })"""
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _map_error("extract tables", exc)
 
     async def links(self) -> list[tuple[str, str]]:
         page = self._ensure_page()
@@ -415,6 +458,56 @@ class FakeDriver:
             for article in soup.find_all("article")[:40]
             if article.get_text(strip=True)
         ]
+
+    async def tables(self) -> list[dict[str, object]]:
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(self.html, "lxml")
+        extracted = []
+        for table in soup.find_all("table")[:10]:
+            rows = table.find_all("tr")
+            header_index = next(
+                (
+                    index for index, row in enumerate(rows)
+                    if row.find("th", recursive=False) is not None
+                ),
+                -1,
+            )
+            header_row = rows[header_index] if header_index >= 0 else None
+            data_rows = [
+                row for index, row in enumerate(rows) if index != header_index
+            ]
+
+            def cells(row):
+                return [
+                    " ".join(cell.stripped_strings)[:512]
+                    for cell in row.find_all(["th", "td"], recursive=False)[:12]
+                ]
+
+            extracted.append({
+                "caption": (
+                    " ".join(table.caption.stripped_strings)
+                    if table.caption else ""
+                ),
+                "headers": cells(header_row) if header_row is not None else [],
+                "rows": [cells(row) for row in data_rows[:25]],
+                "row_count": len(data_rows),
+                "truncated": (
+                    len(data_rows) > 25
+                    or any(
+                        len(row.find_all(["th", "td"], recursive=False)) > 12
+                        or any(
+                            len(" ".join(cell.stripped_strings)) > 512
+                            for cell in row.find_all(
+                                ["th", "td"], recursive=False
+                            )[:12]
+                        )
+                        for row in ([header_row] if header_row else [])
+                        + data_rows[:25]
+                    )
+                ),
+            })
+        return extracted
 
     async def title(self) -> str:
         title, _ = html_to_text(self.html)

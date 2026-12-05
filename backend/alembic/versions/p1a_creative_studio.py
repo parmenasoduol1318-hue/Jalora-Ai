@@ -23,7 +23,13 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 
-def _has_table(name: str) -> bool:
+def _offline() -> bool:
+    return bool(getattr(op.get_context(), "as_sql", False))
+
+
+def _has_table(name: str, *, upgrade: bool = True) -> bool:
+    if _offline():
+        return not upgrade
     return sa.inspect(op.get_bind()).has_table(name)
 
 
@@ -243,5 +249,5 @@ def downgrade() -> None:
         "creative_projects",
         "creative_brand_kits",
     ):
-        if _has_table(name):
+        if _has_table(name, upgrade=False):
             op.drop_table(name)

@@ -1,6 +1,6 @@
 """Provider extension module (§4).
 
-Adds five AI providers — LMStudio, Jan.ai, Cohere, Cerebras Cloud, and
+Adds additional AI providers — LMStudio, Jan.ai, Cohere, Cerebras Cloud, and
 Perplexity — to the model router's spec table and auto-routing priority, without
 modifying the restricted ``model_router.py`` / ``provider_state.py`` /
 ``integration_registry.py`` source files.
@@ -35,7 +35,6 @@ from app.config import Settings
 from app.services.model_router import (
     AUTO_PRIORITY as _orig_auto_priority,
 )
-from app.services.model_router import COMPLEX_REASONING_MODELS
 from app.services.model_router import (
     ModelRouter,
     ProviderSpec,
@@ -140,13 +139,14 @@ def _route_chain_with_loaded_lmstudio_model(
 
 ModelRouter.route_chain = _route_chain_with_loaded_lmstudio_model  # type: ignore[assignment]
 
-#: New providers registered in routing-priority order. Local providers remain
-#: visible/configurable, but the router requires explicit opt-in before
-#: selecting a local endpoint automatically.
+#: New providers added by this extension, in the order they are appended to
+#: the auto-routing priority list.  Keyless / local providers come first
+#: (LMStudio, Jan) so they are preferred for free budgets, followed by cloud
+#: providers that require an API key.
 _EXTENDED_PRIORITY: list[str] = [
     "lmstudio",  # local, keyless — OpenAI-compatible at localhost:1234/v1
     "jan",  # local/remote, keyless — user-configured OpenAI-compatible URL
-    "cohere",  # cloud — https://api.cohere.ai/v1
+    "cohere",  # cloud — https://api.cohere.ai/compatibility/v1
     "cerebras",  # cloud — https://api.cerebras.ai/v1
     "perplexity",  # cloud — https://api.perplexity.ai/v1
     "poolside",  # cloud — https://inference.poolside.ai/v1
@@ -232,7 +232,7 @@ def _extra_specs(s: Settings) -> dict[str, ProviderSpec]:
         "cohere": ProviderSpec(
             name="cohere",
             api_style="openai",
-            base_url="https://api.cohere.ai/v1",
+            base_url="https://api.cohere.ai/compatibility/v1",
             api_key=s.cohere_api_key,
             default_model=s.cohere_model,
             strong_model=s.cohere_model,
@@ -241,10 +241,14 @@ def _extra_specs(s: Settings) -> dict[str, ProviderSpec]:
         "cerebras": ProviderSpec(
             name="cerebras",
             api_style="openai",
-            base_url=COMPLEX_REASONING_MODELS["cerebras"]["base_url"],
+            base_url="https://api.cerebras.ai/v1",
             api_key=s.cerebras_api_key,
             default_model=s.cerebras_model,
-            strong_model=COMPLEX_REASONING_MODELS["cerebras"]["model"],
+            strong_model=s.cerebras_model,
+            fallback_models=tuple(
+                model.strip() for model in s.cerebras_fallback_models.split(",")
+                if model.strip()
+            ),
         ),
         # Perplexity — cloud, OpenAI-compatible endpoint.
         "perplexity": ProviderSpec(
@@ -281,17 +285,11 @@ import app.services.model_router as _model_router_mod  # noqa: E402
 
 _model_router_mod.build_provider_specs = _patched_build_provider_specs  # type: ignore[assignment]
 
-# 2. Extend AUTO_PRIORITY so routing and provider settings know about the new
-#    providers. ModelRouter filters keyless local endpoints from automatic
-#    routing unless a user pins one via preferred_provider/provider_override
-#    (or a caller explicitly requests private/local routing). Ollama precedes
-#    LM Studio when local routing is opted into.
+# 2. Extend AUTO_PRIORITY so auto-routing and route_chain() consider the new
+#    providers. Keep Ollama in its configured position after the six preferred
+#    cloud providers, then append existing local and cloud extensions.
 _extended = list(_orig_auto_priority)
-# Remove ollama from its original (last) position — we re-add it FIRST among
-# the local providers below so it is preferred over LM Studio / Jan.
-_extended = [n for n in _extended if n != "ollama"]
 _model_router_mod.AUTO_PRIORITY = _extended + [
-    "ollama",
     "lmstudio",
     "jan",
     "cohere",

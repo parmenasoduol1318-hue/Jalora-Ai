@@ -37,6 +37,21 @@ type ConnectResult = {
   authorization_url?: string;
 };
 type TestResult = { ok: boolean; provider: string; status: string; detail: string };
+type BrowserStatus = {
+  session_open: boolean;
+  url: string;
+  title: string;
+  can_back: boolean;
+  can_forward: boolean;
+};
+
+type SavedWebsiteLogin = {
+  id: string;
+  domain: string;
+  username: string;
+  created_at: string;
+  updated_at: string;
+};
 
 export function IntegrationsView({
   t,
@@ -51,6 +66,23 @@ export function IntegrationsView({
   const [capabilityScopes, setCapabilityScopes] = useState<CapabilityScopeCard[]>([]);
   const [busy, setBusy] = useState(false);
   const [customIntegrations, setCustomIntegrations] = useState<CustomIntegrationOut[]>([]);
+  const [browserStatus, setBrowserStatus] = useState<BrowserStatus | null>(null);
+  const [browserUrl, setBrowserUrl] = useState("");
+  const [savedWebsiteLogins, setSavedWebsiteLogins] = useState<SavedWebsiteLogin[]>([]);
+  const [savedLoginsLoading, setSavedLoginsLoading] = useState(false);
+  const [removingLogin, setRemovingLogin] = useState("");
+  const [browserInspection, setBrowserInspection] = useState<{
+    text: string;
+    links: Array<[string, string]>;
+    inputs: Array<Record<string, unknown>>;
+    tables: Array<{
+      caption: string;
+      headers: string[];
+      rows: string[][];
+      row_count: number;
+      truncated: boolean;
+    }>;
+  } | null>(null);
   const [showCustomForm, setShowCustomForm] = useState(false);
   const [customForm, setCustomForm] = useState({
     name: "", auth_url: "", token_url: "", client_id: "",
@@ -60,18 +92,22 @@ export function IntegrationsView({
 
   const load = useCallback(async () => {
     try {
-      const [items, health, registry, customs, scopeCatalog] = await Promise.all([
+      const [items, health, registry, customs, scopeCatalog, browser] = await Promise.all([
         api<IntegrationItem[]>("/api/integrations"),
         api<{ capabilities: Capabilities }>("/api/health"),
         api<{ providers: ProviderCard[] }>("/api/integrations/providers"),
         api<CustomIntegrationOut[]>("/api/integrations/custom"),
         api<{ capabilities: CapabilityScopeCard[] }>("/api/capabilities"),
+        api<{ browser: BrowserStatus | null }>("/api/browser/status").catch(() => ({
+          browser: null,
+        })),
       ]);
       setIntegrations(items);
       setCaps(health.capabilities || {});
       setProviderCards(registry.providers || []);
       setCustomIntegrations(customs || []);
       setCapabilityScopes(scopeCatalog.capabilities || []);
+      setBrowserStatus(browser.browser);
     } catch (err) {
       onToast((err as Error).message, true);
     }
@@ -81,6 +117,23 @@ export function IntegrationsView({
     load();
   }, [load]);
 
+  const loadSavedWebsiteLogins = useCallback(async () => {
+    setSavedLoginsLoading(true);
+    try {
+      setSavedWebsiteLogins(
+        await api<SavedWebsiteLogin[]>("/api/browser/credentials"),
+      );
+    } catch (err) {
+      onToast((err as Error).message, true);
+    } finally {
+      setSavedLoginsLoading(false);
+    }
+  }, [onToast]);
+
+  useEffect(() => {
+    void loadSavedWebsiteLogins();
+  }, [loadSavedWebsiteLogins]);
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const status = params.get("gmail");
@@ -89,11 +142,7 @@ export function IntegrationsView({
       const email = params.get("email");
       onToast(email ? `${t("gmailConnected")}: ${email}` : t("gmailConnected"));
     } else {
-      const reason = params.get("reason");
-      const detail = reason === "access_denied"
-        ? ` ${t("googleOAuthAccessDenied")}`
-        : "";
-      onToast(`${t("gmailConnectError")}${detail}`, true);
+      onToast(t("gmailConnectError"), true);
     }
     window.history.replaceState({}, "", window.location.pathname);
   }, [onToast, t]);
@@ -113,13 +162,8 @@ export function IntegrationsView({
       url.searchParams.delete("reason");
       window.history.replaceState({}, "", url.toString());
     } else if (integration === "error") {
-      const reason = params.get("reason");
-      const message = reason === "access_denied"
-        ? t("googleOAuthAccessDenied")
-        : reason
-          ? `${t("integrationConnectError")} (${reason})`
-          : t("integrationConnectError");
-      onToast(message, true);
+      const reason = params.get("reason") || t("integrationError");
+      onToast(reason, true);
       const url = new URL(window.location.href);
       url.searchParams.delete("integration");
       url.searchParams.delete("custom");
@@ -174,6 +218,120 @@ export function IntegrationsView({
     try {
       const res = await api<TestResult>(`/api/integrations/${id}/test`, { method: "POST" });
       onToast(res.ok ? t("testSuccess") : res.detail || t("testFailed"), !res.ok);
+    } catch (err) {
+      onToast((err as Error).message, true);
+    }
+  };
+
+  const openBrowserSession = async () => {
+    if (!browserUrl.trim()) {
+      onToast("Enter a website URL.", true);
+      return;
+    }
+    try {
+      const result = await api<{ browser: BrowserStatus }>("/api/browser/open", {
+        method: "POST",
+        body: { url: browserUrl.trim() },
+      });
+      setBrowserStatus(result.browser);
+      onToast("Browser session opened");
+    } catch (err) {
+      onToast((err as Error).message, true);
+    }
+  };
+
+  const navigateBrowser = async () => {
+    if (!browserUrl.trim()) {
+      onToast("Enter a website URL.", true);
+      return;
+    }
+    try {
+      const result = await api<{ browser: BrowserStatus }>("/api/browser/navigate", {
+        method: "POST",
+        body: { url: browserUrl.trim() },
+      });
+      setBrowserStatus(result.browser);
+    } catch (err) {
+      onToast((err as Error).message, true);
+    }
+  };
+
+  const moveBrowser = async (direction: "back" | "forward") => {
+    try {
+      const result = await api<{ browser: BrowserStatus }>(`/api/browser/${direction}`, {
+        method: "POST",
+      });
+      setBrowserStatus(result.browser);
+    } catch (err) {
+      onToast((err as Error).message, true);
+    }
+  };
+
+  const closeBrowser = async () => {
+    try {
+      const result = await api<{ browser: BrowserStatus }>("/api/browser/close", {
+        method: "POST",
+      });
+      setBrowserStatus(result.browser);
+      onToast("Browser session closed");
+    } catch (err) {
+      onToast((err as Error).message, true);
+    }
+  };
+
+  const inspectBrowser = async () => {
+    try {
+      const result = await api<{
+        text: string;
+        links: Array<[string, string]>;
+        inputs: Array<Record<string, unknown>>;
+        tables: Array<{
+          caption: string;
+          headers: string[];
+          rows: string[][];
+          row_count: number;
+          truncated: boolean;
+        }>;
+        browser: BrowserStatus;
+      }>("/api/browser/inspect");
+      setBrowserStatus(result.browser);
+      setBrowserInspection({
+        text: result.text.slice(0, 3000),
+        links: result.links,
+        inputs: result.inputs,
+        tables: result.tables,
+      });
+    } catch (err) {
+      onToast((err as Error).message, true);
+    }
+  };
+
+  const removeSavedWebsiteLogin = async (login: SavedWebsiteLogin) => {
+    const confirmation = t("savedLoginRemoveConfirm")
+      .replace("{domain}", login.domain)
+      .replace("{username}", login.username);
+    if (!window.confirm(confirmation)) return;
+    setRemovingLogin(login.id);
+    try {
+      await api(`/api/browser/credentials/${encodeURIComponent(login.id)}`, {
+        method: "DELETE",
+      });
+      onToast(t("savedLoginRemoved"));
+      await loadSavedWebsiteLogins();
+    } catch (err) {
+      onToast((err as Error).message, true);
+    } finally {
+      setRemovingLogin("");
+    }
+  };
+
+  const scrollBrowser = async (direction: "up" | "down" | "top" | "bottom") => {
+    try {
+      const result = await api<{ browser: BrowserStatus }>("/api/browser/scroll", {
+        method: "POST",
+        body: { direction, amount: 600 },
+      });
+      setBrowserStatus(result.browser);
     } catch (err) {
       onToast((err as Error).message, true);
     }
@@ -293,12 +451,7 @@ export function IntegrationsView({
   };
 
   const providerLabel = (name: string) => {
-    const key = ({
-      google_docs: "providerGoogleDocs",
-      google_sheets: "providerGoogleSheets",
-      google_slides: "providerGoogleSlides",
-    } as Record<string, string>)[name]
-      ?? `provider${name.charAt(0).toUpperCase()}${name.slice(1)}`;
+    const key = `provider${name.charAt(0).toUpperCase()}${name.slice(1)}`;
     const val = t(key);
     // If the translator returns the raw key (no translation), use a readable fallback
     return val === key ? name.charAt(0).toUpperCase() + name.slice(1) : val;
@@ -335,6 +488,163 @@ export function IntegrationsView({
       <div className="view-header">
         <h2>{t("integrationsTitle")}</h2>
         <p>{t("integrationsHint")}</p>
+      </div>
+
+      <div className="panel">
+        <h3>Browser automation</h3>
+        <p className="muted small">
+          Open and navigate a permitted website through Jalora's persistent authenticated browser session.
+        </p>
+        <div className="notice" style={{ marginBottom: 10 }}>
+          Website credentials are only filled after approval. Filling a login form does not verify
+          authentication or create an account; complete registration and any verification directly
+          with the provider, then confirm success from its page.
+        </div>
+        {browserStatus && (
+          <div className="notice" style={{ marginBottom: 10 }}>
+            <strong>{browserStatus.session_open ? "Session open" : "Session closed"}</strong>
+            {browserStatus.title ? ` · ${browserStatus.title}` : ""}
+            {browserStatus.url ? ` · ${browserStatus.url}` : ""}
+          </div>
+        )}
+        <div className="row gap" style={{ flexWrap: "wrap" }}>
+          <input
+            aria-label="Website URL"
+            placeholder="https://example.com"
+            value={browserUrl}
+            onChange={(event) => setBrowserUrl(event.target.value)}
+            style={{ flex: "1 1 260px" }}
+          />
+          <button type="button" className="btn primary" onClick={() => void openBrowserSession()} disabled={!browserUrl.trim()}>
+            Open
+          </button>
+          <button type="button" className="btn" onClick={() => void navigateBrowser()} disabled={!browserStatus?.session_open || !browserUrl.trim()}>
+            Navigate
+          </button>
+          <button type="button" className="btn" onClick={() => void moveBrowser("back")} disabled={!browserStatus?.can_back}>
+            Back
+          </button>
+          <button type="button" className="btn" onClick={() => void moveBrowser("forward")} disabled={!browserStatus?.can_forward}>
+            Forward
+          </button>
+          <button type="button" className="btn" onClick={() => void inspectBrowser()} disabled={!browserStatus?.session_open}>
+            Inspect
+          </button>
+          <button type="button" className="btn" onClick={() => void scrollBrowser("down")} disabled={!browserStatus?.session_open}>
+            Scroll down
+          </button>
+          <button type="button" className="btn danger" onClick={() => void closeBrowser()} disabled={!browserStatus?.session_open}>
+            Close
+          </button>
+        </div>
+        {browserInspection && (
+          <div style={{ display: "grid", gap: 8, marginTop: 12 }}>
+            {browserStatus?.url && (
+              <div className="notice">
+                <strong>{t("browserSource")}</strong>{" "}
+                <a href={browserStatus.url} target="_blank" rel="noreferrer">
+                  {browserStatus.url}
+                </a>
+              </div>
+            )}
+            <div className="notice">
+              <strong>Visible page text</strong>
+              <div style={{ maxHeight: 160, overflow: "auto", marginTop: 6, whiteSpace: "pre-wrap" }}>
+                {browserInspection.text || "No visible text extracted."}
+              </div>
+            </div>
+            {browserInspection.links.length > 0 && (
+              <div className="notice">
+                <strong>Links</strong>
+                <div style={{ display: "grid", gap: 4, marginTop: 6 }}>
+                  {browserInspection.links.slice(0, 20).map(([label, url], index) => (
+                    <a key={`${url}-${index}`} href={url} target="_blank" rel="noreferrer">
+                      {label || url}
+                    </a>
+                  ))}
+                </div>
+              </div>
+            )}
+            {browserInspection.inputs.length > 0 && (
+              <div className="notice">
+                <strong>Interactive fields</strong>
+                <div style={{ marginTop: 6 }}>
+                  {browserInspection.inputs.slice(0, 20).map((input, index) => (
+                    <div key={index} style={{ color: "var(--text-dim)", fontSize: 12 }}>
+                      {String(input.label || input.name || input.placeholder || input.selector)}
+                      {input.type ? ` · ${String(input.type)}` : ""}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {browserInspection.tables.length > 0 && (
+              <div className="notice">
+                <strong>{t("browserTables")}</strong>
+                <div style={{ display: "grid", gap: 10, marginTop: 6 }}>
+                  {browserInspection.tables.map((table, tableIndex) => (
+                    <div key={`${table.caption}-${tableIndex}`}>
+                      {table.caption && <strong>{table.caption}</strong>}
+                      <div style={{ overflowX: "auto", marginTop: 4 }}>
+                        <table>
+                          {table.headers.length > 0 && (
+                            <thead><tr>{table.headers.map((header, index) => (
+                              <th key={`${header}-${index}`}>{header}</th>
+                            ))}</tr></thead>
+                          )}
+                          <tbody>{table.rows.map((row, rowIndex) => (
+                            <tr key={rowIndex}>{row.map((cell, cellIndex) => (
+                              <td key={cellIndex}>{cell}</td>
+                            ))}</tr>
+                          ))}</tbody>
+                        </table>
+                      </div>
+                      {table.truncated && (
+                        <small>{t("browserTableTruncated").replace(
+                          "{count}", String(table.row_count),
+                        )}</small>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div className="panel">
+        <h3>{t("savedWebsiteLogins")}</h3>
+        <p className="muted small">{t("savedWebsiteLoginsHint")}</p>
+        {savedLoginsLoading ? (
+          <div className="notice">{t("savedWebsiteLoginsLoading")}</div>
+        ) : savedWebsiteLogins.length === 0 ? (
+          <div className="notice">{t("savedWebsiteLoginsEmpty")}</div>
+        ) : (
+          <div className="saved-website-logins">
+            {savedWebsiteLogins.map((login) => (
+              <div className="saved-website-login" key={login.id}>
+                <div>
+                  <strong>{login.domain}</strong>
+                  <div className="muted small">{login.username}</div>
+                  <div className="muted small">
+                    {t("savedLoginUpdated").replace(
+                      "{date}", new Date(login.updated_at).toLocaleString(),
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn danger"
+                  disabled={removingLogin === login.id}
+                  onClick={() => void removeSavedWebsiteLogin(login)}
+                >
+                  {t(removingLogin === login.id ? "savedLoginRemoving" : "savedLoginRemove")}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <div className="panel">

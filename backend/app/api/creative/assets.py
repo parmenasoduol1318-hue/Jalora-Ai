@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, File, Form, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.api.creative._helpers import (
+    editable_project,
     asset_url,
     owned_asset,
     owned_project,
@@ -79,7 +80,7 @@ def _probe_audio_bytes(content: bytes, ext: str):
 async def upload_asset(project_id: str, file: UploadFile = File(...),
                        db: Session = Depends(get_db), user: User = Depends(get_current_user),
                        settings: Settings = Depends(get_settings)):
-    project = owned_project(db, user, project_id)
+    project = editable_project(db, user, project_id)
     content = await file.read()
     max_bytes = settings.creative_max_upload_mb * 1024 * 1024
     if len(content) > max_bytes:

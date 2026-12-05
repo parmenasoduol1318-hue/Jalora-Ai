@@ -18,12 +18,15 @@ export const test = base.extend<TestFixtures>({
   authenticatedPage: [
     async ({ page, request, testEmail, testPassword }, use) => {
       // Register via API.
-      await request.post('/api/auth/register', {
+      const registration = await request.post('/api/auth/register', {
         data: { email: testEmail, password: testPassword, name: 'E2E Test' },
       });
+      if (!registration.ok()) {
+        throw new Error(`Test account registration failed: ${await registration.text()}`);
+      }
 
       // Log in through the UI.
-      await page.goto('/');
+      await page.goto('/', { waitUntil: 'domcontentloaded' });
       const signInBtn = page.getByRole('button', { name: /sign in|log in|login/i });
       if (await signInBtn.isVisible()) {
         await signInBtn.click();
@@ -34,13 +37,9 @@ export const test = base.extend<TestFixtures>({
       const submitBtn = page.getByRole('button', { name: /sign in|log in/i }).last();
       await submitBtn.click();
 
-      // Wait until the chat input is visible.
-      await page.waitForSelector(
-        '#composer, textarea[placeholder*="Ask Jalora"], input[placeholder*="Message"], textarea, input[type="text"]',
-        {
-        timeout: 15000,
-        },
-      );
+      // The login form itself has a text input for MFA, so broad text-input
+      // selectors can return before authentication has completed.
+      await page.locator('#composer').waitFor({ state: 'visible', timeout: 30000 });
       await use(page);
     },
     { scope: 'test' },

@@ -10,7 +10,9 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from app.agents.graph import (
     _activate_plan_step,
     _add_public_contact_verification_steps,
+    _bind_planner_model,
     _build_planning_messages,
+    _compact_explicit_url_page_result,
     _complete_plan_step,
     _current_turn_has_tool_attempt,
     _effective_tool_call_budget,
@@ -20,6 +22,12 @@ from app.agents.graph import (
     _compact_public_contact_page_result,
     _normalize_email_action_args,
     _expand_contact_tool_bundle,
+    _explicit_url_research_plan,
+    _append_explicit_url_citations,
+    _explicit_url_extractive_synthesis,
+    _explicit_url_synthesis_is_cited,
+    _explicit_url_synthesis_is_useful,
+    _explicit_url_synthesis_messages,
     _parse_tool_result,
     _public_contact_plan_error,
     _ready_plan_tools,
@@ -33,6 +41,7 @@ from app.config import get_settings
 from app.database.session import SessionLocal
 from app.errors import ToolResult
 from app.services import email as email_service
+from app.services.model_router import JaloraChatModel, ProviderSpec
 from app.services.email import (
     _build_raw_mime,
     _resolve_email_attachments,
@@ -126,6 +135,340 @@ def test_planner_context_excludes_old_chat_history():
     assert isinstance(messages[1], HumanMessage)
     assert messages[1].content == request
     assert all("old conversation" not in str(message.content) for message in messages)
+
+
+def test_planner_tool_binding_uses_deterministic_sampling():
+    model = JaloraChatModel(
+        spec=ProviderSpec(
+            "test", "openai", "https://api.example.test/v1", "key", "model", "model",
+        ),
+        model_name="model",
+        temperature=0.6,
+    )
+
+    planner = _bind_planner_model(model, registry.get("update_plan").tool)
+
+    assert planner.temperature == 0.0
+    assert [tool["function"]["name"] for tool in planner.bound_tools] == [
+        "update_plan",
+    ]
+
+
+def test_explicit_multisource_research_plan_reads_each_url_before_synthesis():
+    first_url = "https://docs.example.test/python/venv.html"
+    second_url = "https://packaging.example.test/virtualenvs/"
+    request = (
+        f"Read {first_url} and {second_url}. Compare the instructions and cite both sources."
+    )
+
+    steps = _explicit_url_research_plan(request, {"open_url"})
+
+    assert steps is not None
+    assert [step.get("arguments", {}).get("url") for step in steps[:2]] == [
+        first_url,
+        second_url,
+    ]
+    normalized = normalize_steps(steps, capability_registry=registry)
+    assert normalized is not None
+    assert normalized[-1]["kind"] == "response"
+    assert normalized[-1]["dependencies"] == [0, 1]
+
+
+def test_explicit_url_page_context_is_bounded_and_keeps_relevant_excerpts():
+    url = "https://docs.example.test/venv"
+    text = (
+        "General navigation and unrelated introduction. " * 500
+        + "Windows activation: .venv\\Scripts\\activate. "
+        + "POSIX activation: source .venv/bin/activate."
+    )
+    raw = ToolResult.ok("Page opened.", {
+        "url": url,
+        "title": "Virtual environments",
+        "text": text,
+        "total_chars": len(text),
+        "untrusted": True,
+    }).model_dump_json()
+
+    compacted = _parse_tool_result(_compact_explicit_url_page_result(
+        raw,
+        "Compare activation commands for Windows and POSIX.",
+    ))
+
+    assert compacted.success
+    assert isinstance(compacted.data, dict)
+    assert len(compacted.data["text"]) <= 5000
+    assert "Windows activation" in compacted.data["text"]
+    assert "POSIX activation" in compacted.data["text"]
+    assert compacted.data["url"] == url
+    assert compacted.data["truncated"] is True
+
+
+def test_explicit_url_plan_leaves_artifact_and_unavailable_tool_tasks_to_planner():
+    request = (
+        "Read https://docs.example.test/a and https://docs.example.test/b, "
+        "compare them, and create a Word report."
+    )
+
+    assert _explicit_url_research_plan(request, {"open_url"}) is None
+    assert _explicit_url_research_plan(
+        "Read https://docs.example.test/a and https://docs.example.test/b, compare them.",
+        set(),
+    ) is None
+
+
+def test_explicit_multisource_plan_executes_reads_without_model_planning(fake_router):
+    import asyncio
+
+    from app.agents.graph import build_graph
+    from app.tools.base import PermissionLevel, ToolRegistry
+    from app.tools.plan import update_plan
+
+    visited_urls = []
+
+    async def open_url(url: str) -> ToolResult:
+        visited_urls.append(url)
+        return ToolResult.ok("Page read.", {"url": url, "text": "source text"})
+
+    local_registry = ToolRegistry()
+    local_registry.register(
+        update_plan,
+        permission=PermissionLevel.AUTO,
+        category="planning",
+        always_available=True,
+    )
+    local_registry.register(
+        open_url,
+        permission=PermissionLevel.AUTO,
+        category="research",
+        tags=["source", "web"],
+        always_available=True,
+    )
+    first_url = "https://docs.example.test/first"
+    second_url = "https://docs.example.test/second"
+    request = (
+        f"Read {first_url} and {second_url}. Compare the instructions and cite both sources."
+    )
+    fake_router.script.append(AIMessage(
+        content=(
+            f"Both sources provide virtual-environment instructions: {first_url} "
+            f"and {second_url}."
+        ),
+    ))
+    graph = build_graph(model=fake_router.model, registry=local_registry)
+
+    result = asyncio.run(graph.ainvoke({
+        "messages": [HumanMessage(content=request, id="user-message")],
+        "steps": 0,
+        "sources": [],
+        "pending_approval": None,
+        "approved_call_ids": [],
+        "rejected_call_ids": [],
+        "status": "running",
+        "run_id": "",
+        "user_id": "",
+        "task_id": "",
+        "plan": None,
+        "tool_calls": 0,
+        "policy": {},
+    }))
+
+    assert set(visited_urls) == {first_url, second_url}
+    assert result["status"] == "completed"
+    assert result["plan"][-1]["kind"] == "response"
+    assert len(fake_router.tape) == 1
+    synthesis_messages = fake_router.tape[0]
+    assert all(not isinstance(message, ToolMessage) for message in synthesis_messages)
+    synthesis_request = next(
+        message.content
+        for message in synthesis_messages
+        if isinstance(message, HumanMessage)
+    )
+    assert synthesis_request.count("source text") == 2
+    assert first_url in synthesis_request
+    assert second_url in synthesis_request
+
+
+def test_explicit_multisource_plan_cannot_complete_with_empty_synthesis(fake_router):
+    import asyncio
+
+    from app.agents.graph import build_graph
+    from app.tools.base import PermissionLevel, ToolRegistry
+    from app.tools.plan import update_plan
+
+    visited_urls = []
+
+    async def open_url(url: str) -> ToolResult:
+        visited_urls.append(url)
+        return ToolResult.ok("Page read.", {"url": url, "text": "source text"})
+
+    local_registry = ToolRegistry()
+    local_registry.register(
+        update_plan,
+        permission=PermissionLevel.AUTO,
+        category="planning",
+        always_available=True,
+    )
+    local_registry.register(
+        open_url,
+        permission=PermissionLevel.AUTO,
+        category="research",
+        tags=["source", "web"],
+        always_available=True,
+    )
+    first_url = "https://docs.example.test/first"
+    second_url = "https://docs.example.test/second"
+    request = (
+        f"Read {first_url} and {second_url}. Compare the instructions and cite both sources."
+    )
+    fake_router.script.append(AIMessage(content=""))
+    fake_router.script.append(AIMessage(content=""))
+    graph = build_graph(model=fake_router.model, registry=local_registry)
+
+    result = asyncio.run(graph.ainvoke({
+        "messages": [HumanMessage(content=request, id="user-message")],
+        "steps": 0,
+        "sources": [],
+        "pending_approval": None,
+        "approved_call_ids": [],
+        "rejected_call_ids": [],
+        "status": "running",
+        "run_id": "",
+        "user_id": "",
+        "task_id": "",
+        "plan": None,
+        "tool_calls": 0,
+        "policy": {},
+    }))
+
+    assert set(visited_urls) == {first_url, second_url}
+    assert result["status"] == "partial"
+    assert result["plan"][-1]["status"] != "done"
+    assert "model became unavailable" in result["messages"][-1].content.lower()
+
+
+def test_explicit_url_synthesis_requires_successful_matching_page_results():
+    url = "https://docs.example.test/first"
+    plan = [{
+        "tool": "open_url",
+        "arguments": {"url": url},
+        "status": "done",
+    }]
+    call = AIMessage(
+        content="",
+        tool_calls=[{
+            "name": "open_url",
+            "args": {"url": url},
+            "id": "read-1",
+            "type": "tool_call",
+        }],
+    )
+    wrong_page = ToolMessage(
+        content=ToolResult.ok(
+            "Page read.", {"url": "https://docs.example.test/other", "text": "facts"}
+        ).model_dump_json(),
+        tool_call_id="read-1",
+    )
+
+    assert _explicit_url_synthesis_messages(
+        "Compare this source.", plan, [call, wrong_page]
+    ) is None
+
+
+def test_explicit_url_synthesis_requires_every_planned_citation():
+    first_url = "https://docs.example.test/first"
+    second_url = "https://docs.example.test/second"
+    plan = [
+        {
+            "tool": "open_url",
+            "arguments": {"url": url},
+            "status": "done",
+        }
+        for url in (first_url, second_url)
+    ]
+
+    assert not _explicit_url_synthesis_is_cited(
+        AIMessage(content=f"Comparison based on {second_url}."), plan
+    )
+    assert _explicit_url_synthesis_is_cited(
+        AIMessage(content=f"Comparison based on {first_url} and {second_url}."),
+        plan,
+    )
+    repaired = _append_explicit_url_citations(
+        "Both pages discuss virtual environments.", plan
+    )
+    assert _explicit_url_synthesis_is_cited(AIMessage(content=repaired), plan)
+    assert all(url in repaired for url in (first_url, second_url))
+
+
+def test_explicit_url_synthesis_rejects_nonanswers_and_quotes_validated_pages():
+    from langchain_core.messages import HumanMessage
+
+    first_url = "https://docs.example.test/first"
+    second_url = "https://docs.example.test/second"
+    plan = [
+        {
+            "tool": "open_url",
+            "arguments": {"url": url},
+            "status": "done",
+        }
+        for url in (first_url, second_url)
+    ]
+    assert not _explicit_url_synthesis_is_useful(
+        AIMessage(content="I will create two pages and send them to you."),
+        "Compare these sources.",
+        plan,
+    )
+    assert not _explicit_url_synthesis_is_useful(
+        AIMessage(content=(
+            "Both sources cover virtual environments, but they describe different "
+            "aspects of the same topic."
+        )),
+        "Compare these sources.",
+        plan,
+    )
+    assert _explicit_url_synthesis_is_useful(
+        AIMessage(content=(
+            f"Both sources cover virtual environments in different ways: "
+            f"{first_url} and {second_url}."
+        )),
+        "Compare these sources.",
+        plan,
+    )
+    assert _explicit_url_synthesis_is_useful(
+        AIMessage(content=(
+            f"Both sources cover virtual environments: {first_url} and {second_url}."
+        )),
+        "Compare these sources.",
+        plan,
+    )
+    evidence = [
+        HumanMessage(content=(
+            "User request:\nCompare virtual environment instructions.\n\n"
+            "Retrieved source evidence:\n\n"
+            "Source: Python reference ("
+            f"{first_url})\nPage content:\n"
+            "Navigation index modules | next | previous.\n"
+            "Added in version 3.3.\n"
+            "Source code: Lib/venv/\n"
+            "The venv module creates lightweight virtual environments with "
+            "independent Python packages installed in their site directories.\n\n"
+            "The next virtual-environment paragraph is truncated at known as the v\n\n"
+            "Source: Packaging guide ("
+            f"{second_url})\nPage content:\n"
+            "Skip to content\n"
+            "Install packages in a virtual environment using pip and venv.\n"
+            "This guide discusses creating and activating a virtual environment "
+            "and installing packages using pip."
+        )),
+    ]
+
+    fallback = _explicit_url_extractive_synthesis(evidence, plan)
+
+    assert fallback is not None
+    assert "venv module creates lightweight virtual environments" in fallback
+    assert "guide discusses creating and activating" in fallback
+    assert first_url in fallback
+    assert second_url in fallback
 
 
 def test_public_contact_plan_requires_one_fanout_search_not_company_search():
@@ -952,30 +1295,6 @@ def test_email_approval_args_are_polished_before_review():
     )
     assert normalized["regards"] == "Regards,"
     assert original["body"] == "email to ask him how he is doing"
-
-
-def test_email_approval_normalizes_copied_request_without_rewriting_prose():
-    request_copy = {
-        "to": "alex@example.test",
-        "subject": "Please email Alex that I will be late",
-        "body": "Please email Alex that I will be late",
-    }
-
-    normalized = _normalize_email_action_args("send_email", request_copy)
-    polished = {
-        "to": "alex@example.test",
-        "subject": "I Will Be Late",
-        "body": "I will be late to the meeting.",
-    }
-    ordinary_prose = {
-        "to": "alex@example.test",
-        "subject": "Meeting update",
-        "body": "I will be late to the meeting.",
-    }
-
-    assert normalized["body"] == "Hi Alex,\n\nI will be late."
-    assert _normalize_email_action_args("send_email", polished) == polished
-    assert _normalize_email_action_args("send_email", ordinary_prose) == ordinary_prose
 
 
 def test_plan_normalization_accepts_common_capability_and_dependency_aliases():

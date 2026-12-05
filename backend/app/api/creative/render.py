@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
 
 from app.api.creative._helpers import (
-    owned_project,
+    editable_project,
     require_creative,
     serialize_render_job,
 )
@@ -53,7 +53,7 @@ def export_presets():
 @router.post("/render", status_code=status.HTTP_202_ACCEPTED)
 def create_render(req: RenderRequest, db: Session = Depends(get_db),
                   user: User = Depends(get_current_user)):
-    project = owned_project(db, user, req.project_id)
+    project = editable_project(db, user, req.project_id)
     options = dict(req.options or {})
     kind = req.kind or "video"
     job = RenderJob(

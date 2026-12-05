@@ -64,6 +64,9 @@ package-lock.json
 yarn.lock
 !frontend-react/package-lock.json
 
+# Gradle
+.gradle/
+
 # OS
 Thumbs.db
 Desktop.ini

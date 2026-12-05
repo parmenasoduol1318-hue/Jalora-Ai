@@ -17,7 +17,7 @@ from app.models.integration import Integration
 from app.models.user import User
 from app.schemas import (
     SettingsOut, SettingsPatch, VoiceSettings,
-    ProviderKeyPatch, ProviderKeyOut, ProviderKeySourcePatch,
+    ProviderKeyPatch, ProviderKeyOut,
     ModelsResponse, ModelInfo,
     CustomIntegrationCreate, CustomIntegrationOut,
     IntegrationTestOut,
@@ -31,16 +31,7 @@ from app.services.policy import (
     normalize_autonomy,
     normalize_tool_policies,
 )
-from app.services.provider_state import (
-    KEY_REQUIRED_PROVIDERS,
-    LOCAL_PROVIDER_NAMES,
-    PROVIDER_NAMES,
-    disabled_for_preferences,
-    enabled_local_for_preferences,
-    effective_provider_key_source,
-    normalize_disabled,
-    selected_user_provider_keys,
-)
+from app.services.provider_state import PROVIDER_NAMES, normalize_disabled
 from app.services.provider_extensions import (
     set_active_user_keys,
     set_active_user_key_values,
@@ -54,8 +45,19 @@ logger = logging.getLogger("jalora.settings")
 
 router = APIRouter(prefix="/api", tags=["settings"])
 
+# Providers that require an API key but have no key configured via the
+# environment (server-wide). Users can supply their own per-user key.
+KEY_REQUIRED_PROVIDERS = {"mistral", "cohere", "cerebras", "perplexity", "openai",
+                          "anthropic", "google", "deepseek", "groq", "openrouter",
+                          "poolside", "nvidia", "copilot", "codex"}
+
 # Dashboard URLs for keyless/open providers so the UI can link to usage pages.
 PROVIDER_DASHBOARD_URLS = {
+    "google": "https://aistudio.google.com/apikey",
+    "groq": "https://console.groq.com/keys",
+    "cerebras": "https://cloud.cerebras.ai/",
+    "openrouter": "https://openrouter.ai/keys",
+    "mistral": "https://console.mistral.ai/api-keys",
     "poolside": "https://platform.poolside.ai/",
     "nvidia": "https://build.nvidia.com/",
     "copilot": "https://github.com/settings/tokens",
@@ -85,32 +87,32 @@ def _settings_out(prefs: dict) -> SettingsOut:
     provider_keys = sorted(
         k for k in (prefs.get("provider_keys") or {}) if isinstance(k, str)
     )
-    raw_sources = prefs.get("provider_key_sources")
-    provider_key_sources = {
-        key: value
-        for key, value in raw_sources.items()
-        if isinstance(key, str) and value in {"developer", "user"}
-    } if isinstance(raw_sources, dict) else {}
+    locale = str(prefs.get("locale", "en")).lower()
+    if locale not in {"en", "sw"}:
+        logger.warning("Unsupported saved locale %r; returning English", locale)
+        locale = "en"
     return SettingsOut(
         autonomy=normalize_autonomy(prefs.get("autonomy")),
         tool_policies=normalize_tool_policies(prefs.get("tool_policies")),
-        notifications_enabled=bool(prefs.get("notifications_enabled", False)),
-        notification_sound=bool(prefs.get("notification_sound", False)),
-        schedule_alerts=bool(prefs.get("schedule_alerts", True)),
-        approval_alerts=bool(prefs.get("approval_alerts", True)),
         memory_enabled=bool(prefs.get("memory_enabled", get_settings().memory_enabled)),
         memory_retention_days=prefs.get("memory_retention_days"),
-        locale=str(prefs.get("locale", "en")),
+        locale=locale,
         voice=_voice_prefs(prefs.get("voice")),
         tools=_manifest(),
         response_length=str(prefs.get("response_length", "balanced")),
         tone=str(prefs.get("tone", "professional")),
         timezone=str(prefs.get("timezone", "Africa/Nairobi")),
         preferred_provider=str(prefs.get("preferred_provider", "auto")),
-        disabled_providers=disabled_for_preferences(prefs),
-        enabled_local_providers=enabled_local_for_preferences(prefs),
+        model_name=(
+            str(prefs["model_name"]) if prefs.get("model_name") else None
+        ),
+        free_models_only=bool(
+            prefs.get("free_models_only", get_settings().free_models_only)
+        ),
+        manual_fallback=bool(prefs.get("manual_fallback", False)),
+        local_model_only=bool(prefs.get("local_model_only", False)),
+        disabled_providers=normalize_disabled(prefs.get("disabled_providers")),
         provider_keys=provider_keys,
-        provider_key_sources=provider_key_sources,
     )
 
 
@@ -144,32 +146,31 @@ def patch_settings(body: SettingsPatch, user: User = Depends(get_current_user),
                 )
         prefs["tool_policies"] = dict(body.tool_policies)
 
-    for key in (
-        "notifications_enabled",
-        "notification_sound",
-        "schedule_alerts",
-        "approval_alerts",
-    ):
-        value = getattr(body, key)
-        if value is not None:
-            prefs[key] = value
-
     if body.memory_enabled is not None:
         prefs["memory_enabled"] = bool(body.memory_enabled)
     if "memory_retention_days" in body.model_fields_set:
         prefs["memory_retention_days"] = body.memory_retention_days
     if body.locale is not None:
-        prefs["locale"] = body.locale.lower()
+        prefs["locale"] = body.locale
     if body.voice is not None:
         current = dict(prefs.get("voice") or {})
         current.update(body.voice.model_dump(exclude_unset=True))
         prefs["voice"] = current
 
     # Phase K (§27, §70-72): preference fields
-    for key in ("response_length", "tone", "timezone", "preferred_provider"):
+    for key in (
+        "response_length", "tone", "timezone", "preferred_provider",
+        "free_models_only", "manual_fallback", "local_model_only",
+    ):
         val = getattr(body, key)
         if val is not None:
             prefs[key] = val
+    if "model_name" in body.model_fields_set:
+        model_name = (body.model_name or "").strip()
+        if model_name:
+            prefs["model_name"] = model_name
+        else:
+            prefs.pop("model_name", None)
 
     if body.disabled_providers is not None:
         unknown = [
@@ -181,35 +182,7 @@ def patch_settings(body: SettingsPatch, user: User = Depends(get_current_user),
             raise BadRequestError(
                 f"Unknown provider(s): {', '.join(unknown)}.", "UNKNOWN_PROVIDER"
             )
-        prefs["disabled_providers"] = [
-            name for name in normalize_disabled(body.disabled_providers)
-            if name not in LOCAL_PROVIDER_NAMES
-        ]
-
-    if body.enabled_local_providers is not None:
-        requested = {
-            str(item).strip().lower()
-            for item in body.enabled_local_providers
-        }
-        unknown = requested - LOCAL_PROVIDER_NAMES
-        if unknown:
-            raise BadRequestError(
-                f"Unknown local provider(s): {', '.join(sorted(unknown))}.",
-                "INVALID_LOCAL_PROVIDER",
-            )
-        prefs["enabled_local_providers"] = [
-            name for name in ("ollama", "lmstudio") if name in requested
-        ]
-
-    if (
-        body.preferred_provider in LOCAL_PROVIDER_NAMES
-        and body.enabled_local_providers is None
-    ):
-        enabled = set(enabled_local_for_preferences(prefs))
-        enabled.add(body.preferred_provider)
-        prefs["enabled_local_providers"] = [
-            name for name in ("ollama", "lmstudio") if name in enabled
-        ]
+        prefs["disabled_providers"] = normalize_disabled(body.disabled_providers)
 
     user.prefs = prefs
     db.commit()
@@ -261,63 +234,15 @@ def save_provider_key(
     keys = dict(prefs.get("provider_keys") or {})
     keys[body.provider] = credential_store.fernet_encrypt(body.api_key)
     prefs["provider_keys"] = keys
-    raw_sources = prefs.get("provider_key_sources")
-    sources = dict(raw_sources) if isinstance(raw_sources, dict) else {}
-    sources[body.provider] = "user"
-    prefs["provider_key_sources"] = sources
+    prefs["disabled_providers"] = [
+        name
+        for name in normalize_disabled(prefs.get("disabled_providers"))
+        if name != body.provider
+    ]
     user.prefs = prefs
     db.commit()
     return {"success": True, "provider": body.provider,
             "message": f"API key saved for {body.provider}."}
-
-
-@router.patch("/settings/provider-key-source")
-def update_provider_key_source(
-    body: ProviderKeySourcePatch,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Choose whether this account uses the developer or personal provider key."""
-    provider = body.provider.strip().lower()
-    if provider not in KEY_REQUIRED_PROVIDERS:
-        raise BadRequestError(
-            f"Provider '{provider}' does not support API-key selection.",
-            "INVALID_PROVIDER_KEY_SOURCE",
-        )
-
-    prefs = dict(user.prefs or {})
-    keys = prefs.get("provider_keys")
-    has_user_key = (
-        isinstance(keys, dict)
-        and isinstance(keys.get(provider), str)
-        and bool(keys[provider])
-    )
-    provider_status = get_settings().provider_status()
-    developer_key_available = bool(
-        provider_status.get(provider, {}).get("configured")
-    )
-    if body.source == "user" and not has_user_key:
-        raise BadRequestError(
-            f"No personal API key is connected for {provider}.",
-            "PERSONAL_KEY_NOT_CONFIGURED",
-        )
-    if body.source == "developer" and not developer_key_available:
-        raise BadRequestError(
-            f"No developer API key is configured for {provider}.",
-            "DEVELOPER_KEY_NOT_CONFIGURED",
-        )
-
-    raw_sources = prefs.get("provider_key_sources")
-    sources = dict(raw_sources) if isinstance(raw_sources, dict) else {}
-    sources[provider] = body.source
-    prefs["provider_key_sources"] = sources
-    user.prefs = prefs
-    db.commit()
-    return {
-        "success": True,
-        "provider": provider,
-        "credential_source": body.source,
-    }
 
 
 @router.delete("/settings/provider-key/{provider}")
@@ -326,7 +251,7 @@ def delete_provider_key(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Remove a per-user API key, reverting to env-var / disconnect behaviour."""
+    """Remove a per-user key and disable the provider to prevent shared-key fallback."""
     if provider not in PROVIDER_NAMES:
         raise BadRequestError(
             f"Unknown provider '{provider}'.", "UNKNOWN_PROVIDER",
@@ -338,18 +263,9 @@ def delete_provider_key(
                 "message": "No per-user key was stored for this provider."}
     del keys[provider]
     prefs["provider_keys"] = keys
-    raw_sources = prefs.get("provider_key_sources")
-    sources = dict(raw_sources) if isinstance(raw_sources, dict) else {}
-    if sources.get(provider) == "user":
-        provider_status = get_settings().provider_status()
-        if provider_status.get(provider, {}).get("configured"):
-            sources[provider] = "developer"
-        else:
-            sources.pop(provider, None)
-    if sources:
-        prefs["provider_key_sources"] = sources
-    else:
-        prefs.pop("provider_key_sources", None)
+    prefs["disabled_providers"] = normalize_disabled(
+        [*normalize_disabled(prefs.get("disabled_providers")), provider]
+    )
     user.prefs = prefs
     db.commit()
     return {"success": True, "provider": provider,
@@ -417,42 +333,18 @@ def provider_availability_for_user(
     the server-wide env key is missing."""
     settings = get_settings()
     prefs = dict(user.prefs or {})
-    all_user_keys = _load_user_provider_keys(prefs)
-    selected_keys = selected_user_provider_keys(all_user_keys, prefs)
-    set_active_user_keys(frozenset(selected_keys))
-    set_active_user_key_values(selected_keys)
+    _load_keys = _load_user_provider_keys(prefs)
+    set_active_user_keys(frozenset(_load_keys))
+    set_active_user_key_values(_load_keys)
     try:
         from app.services.provider_state import overview as _overview
-        disabled = disabled_for_preferences(prefs)
+        disabled = normalize_disabled(prefs.get("disabled_providers", []))
         result = _overview(settings, disabled)
+        # Inject per-user key availability flags
         stored_keys = prefs.get("provider_keys") or {}
-        provider_status = settings.provider_status()
         for name in PROVIDER_NAMES:
-            info = result.get(name)
-            if info is None:
-                continue
-            supports_keys = name in KEY_REQUIRED_PROVIDERS
-            has_user_key = (
-                supports_keys
-                and isinstance(stored_keys, dict)
-                and bool(stored_keys.get(name))
-            )
-            developer_key_available = bool(
-                supports_keys
-                and provider_status.get(name, {}).get("configured")
-            )
-            source = effective_provider_key_source(
-                prefs,
-                name,
-                developer_key_available=developer_key_available,
-                user_key_available=has_user_key,
-            )
-            info["has_user_key"] = has_user_key
-            info["developer_key_available"] = developer_key_available
-            info["credential_source"] = source
-            if not info.get("keyless"):
-                info["configured"] = source is not None
-                info["usable"] = bool(source is not None and not info["disabled"])
+            if name in stored_keys and name in result:
+                result[name]["has_user_key"] = True
         return result
     finally:
         set_active_user_keys(frozenset())
@@ -499,7 +391,8 @@ def _serialize_custom(row: Integration) -> CustomIntegrationOut:
 
 def _spa_redirect(**params: str) -> RedirectResponse:
     """Send the browser back to the SPA with a status the UI can toast."""
-    base = get_settings().spa_base_url
+    settings = get_settings()
+    base = (settings.frontend_base_url or settings.public_base_url).rstrip("/")
     query = urlencode({k: v for k, v in params.items() if v})
     return RedirectResponse(f"{base}/?{query}", status_code=302)
 

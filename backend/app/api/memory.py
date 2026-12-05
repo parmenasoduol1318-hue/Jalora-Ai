@@ -114,10 +114,16 @@ async def search_memory(payload: MemoryCreate, user: User = Depends(get_current_
     ]
 
 
+@router.delete("", status_code=200)
+def clear_memories(user: User = Depends(get_current_user),
+                  db: Session = Depends(get_db)):
+    count = memory_service.clear_memories(db, user.id)
+    return {"success": True, "deleted": count}
+
+
 @router.delete("/{memory_id}", status_code=204)
 def delete_memory(memory_id: str, user: User = Depends(get_current_user),
                   db: Session = Depends(get_db)):
     if not memory_service.delete_memory(db, user.id, memory_id):
         raise NotFoundError("Memory not found.")
     return None
-

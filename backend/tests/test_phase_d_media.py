@@ -69,10 +69,22 @@ def test_media_isolation_across_users(client):
 def test_analyze_image_routes_to_vision_model(client, fake_router, monkeypatch):
     headers, user_id = _headers(client)
     media = _upload(client, headers, "cat.png", PNG, "image/png")
+    saved = client.patch(
+        "/api/settings", headers=headers, json={"local_model_only": True},
+    )
+    assert saved.status_code == 200
 
     import app.services.model_router as mr
 
     monkeypatch.setattr(mr, "get_model_router", lambda: fake_router)
+    route_options = []
+    original_route = fake_router.route
+
+    def capture_route(**kwargs):
+        route_options.append(kwargs)
+        return original_route(**kwargs)
+
+    fake_router.route = capture_route
     fake_router.script.append(AIMessage(content="A fluffy orange cat on a sofa."))
 
     from app.context import ToolContext, set_tool_context
@@ -87,6 +99,7 @@ def test_analyze_image_routes_to_vision_model(client, fake_router, monkeypatch):
 
     assert parsed["success"] is True
     assert "cat" in parsed["data"]["analysis"]
+    assert route_options[-1]["require_private"] is True
     # the vision message the model saw carried the actual image bytes
     seen = fake_router.model.tape[0]
     human = next(m for m in seen if getattr(m, "type", "") == "human")
@@ -179,6 +192,19 @@ def test_chat_with_image_passes_multimodal_block_to_model(client, fake_router):
         isinstance(b, dict) and b.get("type") == "image_url" and b["image_url"]["url"].startswith("data:image/png")
         for b in human.content
     )
+    messages = client.get(
+        f"/api/conversations/{data['conversation_id']}/messages",
+        headers=headers,
+    ).json()
+    user_message = next(message for message in messages if message["role"] == "user")
+    attachment = user_message["meta"]["attachments"][0]
+    assert attachment["id"] == media["id"]
+    assert attachment["name"] == "cat.png"
+    assert attachment["kind"] == "image"
+    assert attachment["url"].endswith(f"/media/{media['id']}.png")
+    token = headers["Authorization"].removeprefix("Bearer ")
+    assert client.get(f"{attachment['url']}?token={token}").status_code == 200
+    assert "lc" not in user_message["meta"]
 
 
 def test_chat_with_audio_advertises_transcribe_tool(client, fake_router):
@@ -197,3 +223,14 @@ def test_chat_with_audio_advertises_transcribe_tool(client, fake_router):
     text = human.content if isinstance(human.content, str) else str(human.content)
     assert "transcribe_audio" in text
     assert media["id"] in text
+    messages = client.get(
+        f"/api/conversations/{resp.json()['conversation_id']}/messages",
+        headers=headers,
+    ).json()
+    user_message = next(message for message in messages if message["role"] == "user")
+    attachment = user_message["meta"]["attachments"][0]
+    assert attachment["id"] == media["id"]
+    assert attachment["kind"] == "audio"
+    token = headers["Authorization"].removeprefix("Bearer ")
+    assert client.get(f"{attachment['url']}?token={token}").status_code == 200
+    assert "lc" not in user_message["meta"]

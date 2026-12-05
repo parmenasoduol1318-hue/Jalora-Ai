@@ -14,7 +14,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install system deps needed for cryptography + psycopg2 (optional)
+# Install build dependencies for Python packages.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc \
         libpq-dev \

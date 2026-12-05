@@ -11,14 +11,13 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, exportProject, uploadWorkspaceFiles } from "../lib/api";
-import { approvalDescription } from "../lib/approvalDescription";
 import { errorMessage, friendlyError } from "../lib/errors";
 import { streamAgent } from "../lib/sse";
 import { toolDetailText } from "../lib/toolDetail";
 import type {
   AppSettings, ApprovalInfo, ChatResponse, ProviderStatus, WorkspaceActionResponse, WorkspaceDiff,
   WorkspaceExecOut, WorkspaceFileContent, WorkspaceRollbackResult, WorkspaceSession,
-  WorkspaceTerminalEntry, WorkspaceTree,
+  WorkspaceTerminalEntry, WorkspaceTestRun, WorkspaceTree,
 } from "../lib/types";
 
 import { WorkspaceEditor } from "./WorkspaceEditor";
@@ -43,11 +42,17 @@ function toolConsoleLine(
   name: string, detail: Record<string, unknown>,
 ): WorkspaceTerminalEntry | null {
   if (name === "run_command" || name === "run_tests") {
-    const out = [detail.stdout, detail.stderr].filter(Boolean).join("\n");
     return {
       command: String(detail.command || name),
-      output: out || "(no output)",
+      output: typeof detail.stdout === "string" ? detail.stdout : "",
       ok: Boolean(detail.ok),
+      stderr: typeof detail.stderr === "string" ? detail.stderr : "",
+      exitCode: typeof detail.exit_code === "number" || detail.exit_code === null
+        ? detail.exit_code
+        : undefined,
+      durationMs: typeof detail.duration_ms === "number" ? detail.duration_ms : undefined,
+      timedOut: Boolean(detail.timed_out),
+      truncated: Boolean(detail.truncated),
       source: "agent",
     };
   }
@@ -164,6 +169,9 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
 
   /* ---- terminal -------------------------------------------------------- */
   const [terminal, setTerminal] = useState<WorkspaceTerminalEntry[]>([]);
+  const [testRuns, setTestRuns] = useState<WorkspaceTestRun[]>([]);
+  const [testRunsLoading, setTestRunsLoading] = useState(false);
+  const testRunsRequestRef = useRef(0);
   const [cmdInput, setCmdInput] = useState("");
   const [termRunning, setTermRunning] = useState(false);
 
@@ -267,6 +275,8 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
       setAgentDeletedFile("");
       setDiff(null);
       setTerminal([]);
+      setTestRuns([]);
+      setTestRunsLoading(false);
       setMessages([]);
       setApproval(null);
       setRequirements("");
@@ -279,11 +289,13 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
     setAgentChangedFile("");
     setAgentDeletedFile("");
     setTerminal([]);
+    setTestRuns([]);
     setMessages([]);
     setApproval(null);
     setRequirements(localStorage.getItem(reqKey(projectId)) || "");
     void loadTree(projectId);
     void loadDiff(projectId);
+    void loadTestRuns(projectId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
@@ -323,6 +335,28 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
       if (projectIdRef.current === pid) setTree(latest);
     } catch (err) {
       onToast((err as Error).message, true);
+    }
+  };
+
+  const loadTestRuns = async (pid = projectId) => {
+    if (!pid) return;
+    const requestId = ++testRunsRequestRef.current;
+    setTestRunsLoading(true);
+    try {
+      const latest = await api<WorkspaceTestRun[]>(
+        `/api/workspace/test-runs?project_id=${encodeURIComponent(pid)}`,
+      );
+      if (projectIdRef.current === pid && testRunsRequestRef.current === requestId) {
+        setTestRuns(latest);
+      }
+    } catch (err) {
+      if (projectIdRef.current === pid && testRunsRequestRef.current === requestId) {
+        onToast((err as Error).message, true);
+      }
+    } finally {
+      if (projectIdRef.current === pid && testRunsRequestRef.current === requestId) {
+        setTestRunsLoading(false);
+      }
     }
   };
 
@@ -396,6 +430,13 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
 
     await loadTree(pid);
     await loadDiff(pid);
+    const command = Array.isArray(args.argv) ? args.argv : [];
+    if (
+      action.tool_name === "run_workspace_command"
+      && String(command[0] || "").toLowerCase() === "pytest"
+    ) {
+      await loadTestRuns(pid);
+    }
     if (!targetPath || projectIdRef.current !== pid) return;
 
     try {
@@ -708,15 +749,19 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
         }]);
         return;
       }
-      const output = [res.stdout, res.stderr].filter(Boolean).join("\n")
-        + (res.timed_out ? `\n${t("wsTimedOut")}` : "");
       setTerminal((prev) => [...prev, {
         command: res.command || shown,
-        output: output || t("wsNoOutput"),
+        output: res.stdout || "",
         ok: Boolean(res.ok),
+        stderr: res.stderr || "",
+        exitCode: res.exit_code,
+        durationMs: res.duration_ms,
+        timedOut: res.timed_out,
+        truncated: res.truncated,
         source: "user",
       }]);
       void loadTree();
+      if (argv[0].toLowerCase() === "pytest") void loadTestRuns(projectId);
     } catch (err) {
       setTerminal((prev) => [...prev, {
         command: shown, output: (err as Error).message, ok: false, source: "user",
@@ -991,11 +1036,6 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
         <div className="approval-banner">
           <div className="approval-banner-info">
             <span>⏳ <strong>{approval.tool_name}</strong> {t("approvalBanner")}</span>
-            {approvalDescription(approval.tool_name, approval.arguments) && (
-              <p className="muted small">
-                {approvalDescription(approval.tool_name, approval.arguments)}
-              </p>
-            )}
             <p className="muted small">
               {t("taskApprovalReview")} · {t("taskApprovalLevel")} {approval.level}
             </p>
@@ -1171,10 +1211,69 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
                     <div className="ws-term-cmd">
                       {entry.source === "agent" ? "◆" : "$"} {entry.command}
                     </div>
-                    <pre className={`ws-term-out ${entry.ok ? "" : "err"}`}>{entry.output}</pre>
+                    {(entry.durationMs !== undefined || entry.exitCode !== undefined
+                      || entry.timedOut) && (
+                      <div className="ws-term-meta" role="status">
+                        <span>
+                          {t(entry.timedOut ? "wsCommandTimedOut"
+                            : entry.ok ? "wsCommandPassed" : "wsCommandFailed")}
+                        </span>
+                        {entry.exitCode !== undefined && (
+                          <span>{t("wsCommandExitCode").replace(
+                            "{code}", entry.exitCode === null ? "—" : String(entry.exitCode),
+                          )}</span>
+                        )}
+                        {entry.durationMs !== undefined && (
+                          <span>{t("wsCommandDuration").replace("{ms}", String(entry.durationMs))}</span>
+                        )}
+                        {entry.truncated && <span>{t("wsOutputTruncated")}</span>}
+                      </div>
+                    )}
+                    <div className="ws-term-label">{t("wsStdout")}</div>
+                    <pre className="ws-term-out">{entry.output || t("wsNoOutput")}</pre>
+                    {entry.stderr && (
+                      <>
+                        <div className="ws-term-label">{t("wsStderr")}</div>
+                        <pre className="ws-term-out err">{entry.stderr}</pre>
+                      </>
+                    )}
                   </div>
                 ))}
                 {termRunning && <div className="ws-term-cmd">$ …</div>}
+                <details className="ws-test-history" data-testid="ws-test-history">
+                  <summary>{t("wsTestHistory")} ({testRuns.length})</summary>
+                  {testRunsLoading && <div className="ws-empty">{t("wsTestHistoryLoading")}</div>}
+                  {!testRunsLoading && testRuns.length === 0 && (
+                    <div className="ws-empty">{t("wsNoTestRuns")}</div>
+                  )}
+                  {testRuns.map((run) => (
+                    <div className="ws-test-history-item" key={run.task_id}
+                      data-testid="ws-test-history-item">
+                      <div className="ws-test-history-head">
+                        <span className="ws-term-cmd">$ {run.command}</span>
+                        <button className="btn small" disabled={termRunning}
+                          onClick={() => void runCommand(run.argv)}>{t("wsRerunTest")}</button>
+                      </div>
+                      <div className="ws-term-meta" role="status">
+                        <span>{t(run.status === "timed_out" ? "wsCommandTimedOut"
+                          : run.status === "passed" ? "wsCommandPassed"
+                            : run.status === "failed" ? "wsCommandFailed" : "wsCommandUnknown")}</span>
+                        <span>{t("wsCommandExitCode").replace(
+                          "{code}", run.exit_code === null ? "—" : String(run.exit_code),
+                        )}</span>
+                        <span>{t("wsCommandDuration").replace("{ms}", String(run.duration_ms))}</span>
+                        {run.truncated && <span>{t("wsOutputTruncated")}</span>}
+                        <time dateTime={run.created_at}>{new Date(run.created_at).toLocaleString()}</time>
+                      </div>
+                      <div className="ws-term-label">{t("wsStdout")}</div>
+                      <pre className="ws-term-out">{run.stdout || t("wsNoOutput")}</pre>
+                      {run.stderr && <>
+                        <div className="ws-term-label">{t("wsStderr")}</div>
+                        <pre className="ws-term-out err">{run.stderr}</pre>
+                      </>}
+                    </div>
+                  ))}
+                </details>
               </div>
               <div className="ws-term-input">
                 <span>$</span>
@@ -1295,11 +1394,6 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
               <div className="approval-banner">
                 <div className="approval-banner-info">
                   <span>⏳ <strong>{approval.tool_name}</strong> {t("approvalBanner")}</span>
-                  {approvalDescription(approval.tool_name, approval.arguments) && (
-                    <p className="muted small">
-                      {approvalDescription(approval.tool_name, approval.arguments)}
-                    </p>
-                  )}
                   <p className="muted small">
                     {t("taskApprovalReview")} · {t("taskApprovalLevel")} {approval.level}
                   </p>

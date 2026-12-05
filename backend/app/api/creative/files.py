@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.auth.security import decode_access_token
+from app.api.deps import validate_access_token_session
 from app.database.session import get_db
 from app.errors import AuthError, NotFoundError
 from app.models.creative import MediaAsset
@@ -32,6 +33,7 @@ def _user_from_request(request: Request, db: Session, token: str | None) -> User
     if not raw:
         raise AuthError("Missing token.", "NO_TOKEN")
     payload = decode_access_token(raw)
+    validate_access_token_session(payload, db)
     user = db.get(User, str(payload.get("sub", "")))
     if user is None or not user.is_active:
         raise AuthError("Account not found or deactivated.", "USER_INACTIVE")

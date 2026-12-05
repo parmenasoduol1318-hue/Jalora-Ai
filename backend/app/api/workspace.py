@@ -26,7 +26,7 @@ from app.api.deps import get_current_user, get_db, get_router
 from app.database.session import SessionLocal
 from app.errors import BadRequestError, NotFoundError, ServiceUnavailableError
 from app.models.conversation import Conversation
-from app.models.task import TaskStep
+from app.models.task import Task, TaskStep
 from app.models.user import User
 from app.schemas import (
     ConversationCreate,
@@ -404,7 +404,6 @@ async def workspace_chat(payload: WorkspaceChatRequest,
                 project=_WORKSPACE_PROJECT,
                 direct_tool_call={
                     "tool_name": "run_external_coding_agent",
-                    "require_approval": True,
                     "arguments": {
                         "provider": payload.model_provider,
                         "request_message": payload.message,
@@ -732,6 +731,74 @@ async def exec_command(
         response=response,
     )
     return result
+
+
+@router.get("/test-runs")
+def list_test_runs(
+    project_id: str = Query(...),
+    limit: int = Query(default=20, ge=1, le=20),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Return bounded, owner-scoped pytest history persisted in canonical task steps."""
+    project = _owned_workspace(db, user.id, _pid(project_id))
+    rows = db.execute(
+        select(
+            TaskStep.arguments,
+            TaskStep.result_data,
+            TaskStep.completed_at,
+            Task.id,
+            Task.created_at,
+        )
+        .join(Task, Task.id == TaskStep.task_id)
+        .where(
+            TaskStep.tool_id == "run_workspace_command",
+            Task.user_id == user.id,
+            Task.conversation_id == project.id,
+        )
+        .order_by(Task.created_at.desc(), TaskStep.idx.desc())
+        .limit(100)
+    ).all()
+    history = []
+    for arguments_raw, result_raw, completed_at, task_id, created_at in rows:
+        arguments = arguments_raw if isinstance(arguments_raw, dict) else {}
+        argv = arguments.get("argv")
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or str(argv[0]).lower() != "pytest"
+        ):
+            continue
+        result_data = result_raw if isinstance(result_raw, dict) else {}
+        execution = result_data.get("execution_result")
+        output = execution.get("output") if isinstance(execution, dict) else None
+        if not isinstance(output, dict):
+            continue
+        timed_out = bool(output.get("timed_out"))
+        raw_ok = output.get("ok")
+        ok = raw_ok if isinstance(raw_ok, bool) else None
+        status = (
+            "timed_out" if timed_out
+            else "passed" if ok is True
+            else "failed" if ok is False
+            else "unknown"
+        )
+        history.append({
+            "task_id": task_id,
+            "created_at": completed_at or created_at,
+            "argv": [str(arg) for arg in argv],
+            "command": str(output.get("command") or " ".join(str(arg) for arg in argv)),
+            "status": status,
+            "ok": ok,
+            "exit_code": output.get("exit_code"),
+            "duration_ms": output.get("duration_ms"),
+            "stdout": str(output.get("stdout") or ""),
+            "stderr": str(output.get("stderr") or ""),
+            "truncated": bool(output.get("truncated")),
+        })
+        if len(history) >= limit:
+            break
+    return history
 
 
 def _safe_name(filename: str) -> str:

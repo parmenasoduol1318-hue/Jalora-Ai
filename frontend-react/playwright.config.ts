@@ -23,10 +23,12 @@ const e2eDataDir =
 const e2eDatabaseUrl =
   process.env.JALORA_E2E_DATABASE_URL
   || `sqlite:///${join(e2eDataDir, 'e2e-test.db').replace(/\\/g, '/')}`;
+const reuseExistingServer = process.env.JALORA_E2E_REUSE_SERVERS === 'true';
 mkdirSync(e2eDataDir, { recursive: true });
 
 /**
- * Playwright e2e config for Jalora AI frontend.
+ * Playwright e2e config for Jalora AI frontend. Existing services are only
+ * reused with explicit opt-in so tests do not write into a shared app database.
  *
  * The backend (FastAPI) and frontend dev server are started automatically via
  * `webServer`. Port, Python executable, and test database can be overridden
@@ -63,7 +65,7 @@ export default defineConfig({
       cwd: '../backend',
       url: `http://127.0.0.1:${backendPort}/api/health`,
       timeout: 120_000,
-      reuseExistingServer: !process.env.CI,
+      reuseExistingServer,
       env: {
         JALORA_ENV: 'test',
         JALORA_JWT_SECRET: 'test-secret-for-e2e-only-32chars!',
@@ -89,7 +91,7 @@ export default defineConfig({
       cwd: '.',
       url: frontendURL,
       timeout: 60_000,
-      reuseExistingServer: !process.env.CI,
+      reuseExistingServer,
       env: {
         VITE_API_PROXY_TARGET: `http://127.0.0.1:${backendPort}`,
         VITE_DEV_PORT: frontendPort,

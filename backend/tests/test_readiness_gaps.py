@@ -39,9 +39,7 @@ def test_missing_message_field_is_rejected(client, auth_headers):
 # --------------------------------------------------------------------------- #
 # 2.13  IDOR — users must not access another user's conversations            #
 # --------------------------------------------------------------------------- #
-def test_conversation_messages_are_scoped_to_owner(
-    client, auth_headers, fake_router,
-):
+def test_conversation_messages_are_scoped_to_owner(client, auth_headers):
     """User B cannot read user A's conversation messages (IDOR)."""
     from langchain_core.messages import AIMessage
 
@@ -150,7 +148,7 @@ def test_model_invocation_failure_returns_structured_error(client, auth_headers)
 
         def route(self, **kwargs) -> TaskRoute:
             spec = ProviderSpec(
-                "ollama", "openai", "http://localhost:11434/v1", None,
+                "ollama", "ollama", "http://localhost:11434", None,
                 "qwen2.5:7b", "qwen2.5:7b", requires_key=False,
             )
             return TaskRoute(provider=spec, model="qwen2.5:7b", reason="offline")

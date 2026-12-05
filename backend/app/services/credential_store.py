@@ -129,6 +129,42 @@ def list_domains(db: Session, *, user_id: str) -> list[str]:
     return sorted(rows)
 
 
+def list_credentials(db: Session, *, user_id: str) -> list[dict[str, object]]:
+    """Return user-visible credential metadata without the encrypted secret."""
+    rows = db.scalars(
+        select(Credential)
+        .where(Credential.user_id == user_id)
+        .order_by(Credential.domain, Credential.username)
+    ).all()
+    return [
+        {
+            "id": row.id,
+            "domain": row.domain,
+            "username": row.username,
+            "created_at": row.created_at,
+            "updated_at": row.updated_at,
+        }
+        for row in rows
+    ]
+
+
+def delete_credential_by_id(
+    db: Session, *, user_id: str, credential_id: str,
+) -> bool:
+    """Revoke one stored login only when it belongs to the requesting user."""
+    row = db.scalar(
+        select(Credential).where(
+            Credential.id == credential_id,
+            Credential.user_id == user_id,
+        )
+    )
+    if row is None:
+        return False
+    db.delete(row)
+    db.commit()
+    return True
+
+
 def delete_credential(db: Session, *, user_id: str, domain: str,
                       username: str = "") -> bool:
     domain = normalize_domain(domain)

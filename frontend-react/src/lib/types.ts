@@ -14,6 +14,26 @@ export interface Conversation {
   archived?: boolean;
 }
 
+export interface IdeaProject {
+  id: string;
+  title: string;
+  brief: string;
+  goals: string;
+  next_steps: string;
+  notes: string;
+  milestones: string[];
+  task_ids: string[];
+  conversation_ids: string[];
+  archived: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export type IdeaProjectDraft = Omit<
+  IdeaProject,
+  "id" | "archived" | "created_at" | "updated_at"
+>;
+
 export interface SourceRef {
   url: string;
   title?: string;
@@ -25,7 +45,16 @@ export interface ChatMessage {
   role: "user" | "assistant" | "tool";
   content: string;
   tool_calls?: unknown[];
+  meta?: Record<string, unknown>;
   created_at?: string;
+}
+
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  kind: "image" | "audio" | "video" | "document";
+  mime_type?: string;
+  url?: string;
 }
 
 export interface CitationRef {
@@ -100,17 +129,10 @@ export interface OutreachQueueEntry {
   organization: string;
   recipient: string;
   status: string;
-  research_status: string;
-  approval_status: string;
-  sending_status: string;
-  verified_at?: string;
   source_url: string;
   source_title: string;
-  source_evidence?: string;
-  candidate_addresses?: string[];
   address_found_on_source: boolean;
   organization_match_on_source: boolean;
-  error?: string;
   approval_id?: string | null;
   draft?: {
     to?: string | null;
@@ -121,11 +143,9 @@ export interface OutreachQueueEntry {
     regards?: string | null;
     attachments?: Array<Record<string, unknown>> | null;
   } | null;
-  draft_preview?: OutreachQueueEntry["draft"];
   provider?: string;
   provider_message_id?: string;
   provider_thread_id?: string;
-  receipt_status?: string;
 }
 
 export interface Task {
@@ -144,21 +164,6 @@ export interface Task {
   progress: number;
   error?: string | null;
   created_at: string;
-}
-
-export interface IdeaProject {
-  id: string;
-  title: string;
-  brief: string;
-  goals: string;
-  next_steps: string;
-  notes: string;
-  milestones: string[];
-  task_ids: string[];
-  conversation_ids: string[];
-  archived: boolean;
-  created_at: string;
-  updated_at: string;
 }
 
 export interface MemoryItem {
@@ -240,10 +245,6 @@ export interface VoiceConfig {
 export interface AppSettings {
   autonomy: number;
   tool_policies: Record<string, string>;
-  notifications_enabled: boolean;
-  notification_sound: boolean;
-  schedule_alerts: boolean;
-  approval_alerts: boolean;
   memory_enabled: boolean;
   locale: string;
   voice: VoiceSettings;
@@ -252,15 +253,15 @@ export interface AppSettings {
   response_length?: "balanced" | "concise" | "detailed";
   tone?: "professional" | "friendly" | "casual" | "formal";
   timezone?: string;
-  preferred_provider?: "auto" | "openai" | "anthropic" | "groq" | "google" | "deepseek" | "mistral" | "openrouter" | "lmstudio" | "jan" | "cohere" | "cerebras" | "perplexity" | "poolside" | "nvidia" | "ollama";
+  preferred_provider?: "auto" | "openai" | "anthropic" | "groq" | "google" | "deepseek" | "mistral" | "openrouter" | "nvidia" | "lmstudio" | "jan" | "cohere" | "cerebras" | "perplexity" | "poolside" | "ollama";
+  model_name?: string | null;
+  free_models_only?: boolean;
+  manual_fallback?: boolean;
+  local_model_only?: boolean;
   // AI providers the user has disconnected for their account.
   disabled_providers?: string[];
-  // Ollama and LM Studio require an explicit account-level opt-in.
-  enabled_local_providers?: string[];
   // Names of providers for which the user has stored a per-user API key.
   provider_keys?: string[];
-  // Selected credential source for providers that accept API keys.
-  provider_key_sources?: Record<string, "developer" | "user">;
   // LM Studio local provider configuration.
   lmstudio_base_url?: string;
   lmstudio_model?: string;
@@ -268,6 +269,10 @@ export interface AppSettings {
   // Appearance & resources (spec §settings-audit).
   theme?: "dark" | "light";
   ram_safety_floor_gb?: number;
+  notifications_enabled?: boolean;
+  notification_sound?: boolean;
+  schedule_alerts?: boolean;
+  approval_alerts?: boolean;
   privacy_data_export?: boolean;
   memory_persist?: boolean;
 }
@@ -335,7 +340,7 @@ export interface ChatResponse {
 
 export type ViewName =
   | "chat" | "dashboard" | "recents" | "tasks" | "memory" | "documents" | "settings"
-  | "integrations" | "devices" | "email" | "schedules" | "workspace" | "ideas" | "calendar" | "history" | "creative" | "people";
+  | "integrations" | "devices" | "email" | "schedules" | "workspace" | "ideaProjects" | "calendar" | "history" | "creative" | "people" | "realEstate" | "organizations" | "billing";
 
 export interface ProfessionalProfile {
   name: string;
@@ -652,11 +657,24 @@ export interface WorkspaceExecOut {
   duration_ms: number;
 }
 
+export interface WorkspaceTestRun extends Omit<WorkspaceExecOut, "ok"> {
+  task_id: string;
+  created_at: string;
+  argv: string[];
+  status: "passed" | "failed" | "timed_out" | "unknown";
+  ok: boolean | null;
+}
+
 export interface WorkspaceTerminalEntry {
   command: string;
   output: string;
   ok: boolean;
   source?: "user" | "agent";
+  stderr?: string;
+  exitCode?: number | null;
+  durationMs?: number;
+  timedOut?: boolean;
+  truncated?: boolean;
 }
 
 export interface RunTestResult {
@@ -673,7 +691,10 @@ export interface PreferencePatch {
   response_length?: "balanced" | "concise" | "detailed";
   tone?: "professional" | "friendly" | "casual" | "formal";
   timezone?: string;
-  preferred_provider?: "auto" | "openai" | "anthropic" | "groq" | "google" | "deepseek" | "mistral" | "openrouter" | "lmstudio" | "jan" | "cohere" | "cerebras" | "perplexity" | "poolside" | "nvidia" | "ollama";
+  preferred_provider?: "auto" | "openai" | "anthropic" | "groq" | "google" | "deepseek" | "mistral" | "openrouter" | "nvidia" | "lmstudio" | "jan" | "cohere" | "cerebras" | "perplexity" | "poolside" | "ollama";
+  model_name?: string | null;
+  free_models_only?: boolean;
+  manual_fallback?: boolean;
   disabled_providers?: string[];
 }
 
@@ -689,8 +710,10 @@ export interface SettingsOut {
   tone: string;
   timezone: string;
   preferred_provider: string;
+  model_name?: string | null;
+  free_models_only?: boolean;
+  manual_fallback?: boolean;
   disabled_providers?: string[];
-  enabled_local_providers?: string[];
   provider_keys?: string[];
 }
 

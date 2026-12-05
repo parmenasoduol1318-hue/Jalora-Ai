@@ -30,7 +30,7 @@ def _ladder(monkeypatch):
 def _settings(**overrides):
     base = {
         "ollama_num_ctx_heavy": 32768, "ollama_num_ctx_mid": 16384,
-        "ollama_num_ctx_light": 16384, "ollama_num_ctx_survival": 8192,
+        "ollama_num_ctx_light": 16384, "ollama_num_ctx_survival": 16384,
         "ollama_top_p": 0.9, "ollama_repeat_penalty": 1.15,
     }
     base.update(overrides)
@@ -39,7 +39,7 @@ def _settings(**overrides):
 
 def _ollama(model: str = "qwen2.5:1.5b") -> JaloraChatModel:
     spec = ProviderSpec(
-        "ollama", "openai", "http://ollama/v1", None,
+        "ollama", "ollama", "http://ollama", None,
         "qwen2.5:7b", "qwen2.5:7b", requires_key=False,
     )
     return JaloraChatModel(spec=spec, model_name=model)
@@ -84,21 +84,19 @@ def test_scheduled_communication_stays_scheduling():
 
 
 def test_eval_ollama_payload_contract(monkeypatch):
-    from app import config as app_config
-
     _ladder(monkeypatch)
-    monkeypatch.setattr(app_config, "get_settings", lambda: _settings())
+    monkeypatch.setattr(mr, "get_settings", lambda: _settings())
 
     model = _ollama("llama3.2:latest")  # ladder index 1 => mid tier
     payload = model._payload([HumanMessage(content="hi")], stream=True)
 
     assert payload["model"] == "llama3.2:latest"
     assert payload["stream"] is True
-    assert payload["stream_options"] == {"include_usage": True}
     assert payload["messages"] == [{"role": "user", "content": "hi"}]
 
     options = payload["options"]
     assert options["num_ctx"] == 16384
+    assert options["num_predict"] == model.max_tokens
     assert options["top_p"] == 0.9
     assert options["repeat_penalty"] == 1.15
     assert options["temperature"] == model.temperature
@@ -114,7 +112,8 @@ class _Resp:
         self.status_code = status
         self._body = body
         self._json = json_data
-        self.request = httpx.Request("POST", "http://ollama/v1/chat/completions")
+        self.headers: dict[str, str] = {}
+        self.request = httpx.Request("POST", "http://ollama/api/chat")
 
     @property
     def text(self):
@@ -142,21 +141,20 @@ class _FakeSyncClient:
 
 
 def test_eval_oom_falls_back_sync(monkeypatch):
-    from app import config as app_config
-
     _ladder(monkeypatch)
     monkeypatch.setattr(
         ollama_memory, "pick_ollama_model",
         lambda: ollama_memory.ModelChoice("qwen2.5:0.5b", "low-memory"),
     )
     monkeypatch.setattr(ollama_memory, "unload", _noop_unload)
-    monkeypatch.setattr(app_config, "get_settings", lambda: _settings())
+    monkeypatch.setattr(mr, "get_settings", lambda: _settings())
 
     client = _FakeSyncClient(
         _Resp(500, body='{"error":"out-of-memory, try again in a few minutes"}'),
         _Resp(200, json_data={
-            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            "message": {"role": "assistant", "content": "ok"},
+            "prompt_eval_count": 1,
+            "eval_count": 1,
             "model": "llama3.2:latest",
         }),
     )
@@ -222,13 +220,13 @@ def test_eval_empty_first_tier_falls_back(monkeypatch):
     client = _FakeAsyncClient(
         _Stream(200, lines=[]),
         _Stream(200, lines=[
-            'data: {"choices":[{"delta":{"content":"two"},"index":0}]}',
-            "data: [DONE]",
+            '{"message":{"role":"assistant","content":"two"},"done":false}',
+            '{"model":"qwen2.5:0.5b","done":true,"prompt_eval_count":1,"eval_count":1}',
         ]),
     )
     monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
 
-    text = asyncio.run(_collect(_ollama("qwen2.5:1.5b")._astream_openai({"model": "qwen2.5:1.5b"})))
+    text = asyncio.run(_collect(_ollama("qwen2.5:1.5b")._astream_ollama({"model": "qwen2.5:1.5b"})))
     assert text == "two"
     assert [c["model"] for c in client.calls] == ["qwen2.5:1.5b", "qwen2.5:0.5b"]
 
@@ -258,7 +256,7 @@ def test_live_eval_tier_models_respond():
     for name in _LADDER:
         if name not in installed:
             continue
-        spec = ProviderSpec("ollama", "openai", f"{base}/v1", None, name, name, requires_key=False)
+        spec = ProviderSpec("ollama", "ollama", base, None, name, name, requires_key=False)
         model = JaloraChatModel(spec=spec, model_name=name)
         started = time.perf_counter()
         result = model._generate([HumanMessage(content="Reply with the single word: pong")])

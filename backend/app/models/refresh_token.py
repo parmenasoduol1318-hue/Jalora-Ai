@@ -1,9 +1,10 @@
 """Refresh token model (Phase L, sec 74).
 
 Refresh tokens are stored as SHA-256 hashes so that a database leak does not
-compromise active sessions.  Each token is tied to a single user and expires
-after ``JALORA_REFRESH_TOKEN_EXPIRE_DAYS`` (default 30).  Revocation is done
-by flipping the ``revoked`` flag — logout is therefore server-side.
+compromise active sessions. Each row represents one user session; its refresh
+secret rotates in place while the row ID remains the access-token session ID.
+Revocation therefore invalidates both refresh and access tokens for that
+session.
 """
 from __future__ import annotations
 
@@ -48,3 +49,16 @@ class RefreshToken(Base):
         if expires.tzinfo is None:
             expires = expires.replace(tzinfo=timezone.utc)
         return now >= expires
+
+
+class PasswordResetToken(Base):
+    __tablename__ = "password_reset_tokens"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        String(32), ForeignKey("users.id"), index=True, nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

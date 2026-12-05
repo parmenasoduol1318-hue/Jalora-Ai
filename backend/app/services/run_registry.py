@@ -149,7 +149,11 @@ def _get_backend() -> "_InMemoryBackend | _RedisBackend":
                 # that will fail on the first real operation.
                 backend._r.ping()
                 cached = backend
-            except Exception:
+            except Exception as exc:
+                if getattr(settings, "is_production", False):
+                    raise RuntimeError(
+                        "Redis run registry is unavailable in production."
+                    ) from exc
                 logger.warning(
                     "Redis run registry unavailable; falling back to in-memory.",
                     exc_info=True,
@@ -180,8 +184,12 @@ def _call_backend(method_name: str, *args, **kwargs):
     backend = _get_backend()
     try:
         return getattr(backend, method_name)(*args, **kwargs)
-    except Exception:
+    except Exception as exc:
         if type(backend) is _RedisBackend:
+            if getattr(get_settings(), "is_production", False):
+                raise RuntimeError(
+                    "Redis run registry became unavailable in production."
+                ) from exc
             logger.warning(
                 "Redis run registry backend became unavailable; falling back to in-memory.",
                 exc_info=True,

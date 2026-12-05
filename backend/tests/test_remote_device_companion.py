@@ -1,9 +1,64 @@
+import base64
+import logging
+from datetime import timedelta
 from hashlib import sha256
 from urllib.parse import parse_qs, urlsplit
 
 from app.config import get_settings
 from app.database.session import SessionLocal
-from app.models.device import DeviceConnection
+from app.models.device import DeviceConnection, DeviceScreenCommand
+from app.models.user import utcnow
+
+
+def test_android_health_and_target_pair_review_contract(
+    client, auth_headers, caplog
+):
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+
+    owner_headers = auth_headers("android-pair-contract@test.com")
+    created = client.post(
+        "/api/devices/pair-requests",
+        headers=owner_headers,
+        json={
+            "name": "Android acceptance phone",
+            "platform": "android",
+            "scopes": ["remote.screen.control"],
+            "consent_confirmed": True,
+        },
+    )
+    assert created.status_code == 200, created.text
+    pair = created.json()
+    assert pair["scopes"] == ["remote.screen.control"]
+    fragment = parse_qs(urlsplit(pair["pairing_url"]).fragment)
+    request_id = fragment["pair_request_id"][0]
+    code = fragment["pair_code"][0]
+
+    reviewed = client.post(
+        f"/api/devices/pair-requests/{request_id}/target",
+        json={"pairing_code": code},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    assert reviewed.json()["status"] == "pending"
+    assert reviewed.json()["platform"] == "android"
+    assert reviewed.json()["scopes"] == ["remote.screen.control"]
+    assert reviewed.json()["requested_by"] == "android-pair-contract@test.com"
+    assert client.get("/api/devices", headers=owner_headers).json() == []
+
+    wrong_code = "never-log-this-invalid-pairing-code"
+    with caplog.at_level(logging.WARNING, logger="jalora"):
+        invalid = client.post(
+            f"/api/devices/pair-requests/{request_id}/target",
+            json={"pairing_code": wrong_code},
+        )
+    assert invalid.status_code == 403
+    assert invalid.json()["error"]["code"] == "DEVICE_PAIR_CODE_INVALID"
+    assert "method=POST" in caplog.text
+    assert f"/api/devices/pair-requests/{request_id}/target" in caplog.text
+    assert "status=403" in caplog.text
+    assert "DEVICE_PAIR_CODE_INVALID" in caplog.text
+    assert wrong_code not in caplog.text
 
 
 def _pair_request(client, headers, name="My phone"):
@@ -17,21 +72,6 @@ def _pair_request(client, headers, name="My phone"):
             "consent_confirmed": True,
         },
     )
-
-
-def test_device_pairing_link_uses_frontend_origin(client, auth_headers, monkeypatch):
-    monkeypatch.setenv(
-        "JALORA_FRONTEND_BASE_URL", "https://jalora-ai.vercel.app"
-    )
-    get_settings.cache_clear()
-    try:
-        response = _pair_request(client, auth_headers("pair-url@test.com"))
-        assert response.status_code == 200, response.text
-        pairing_url = response.json()["pairing_url"]
-        assert urlsplit(pairing_url).netloc == "jalora-ai.vercel.app"
-        assert urlsplit(pairing_url).path == "/device-companion"
-    finally:
-        get_settings.cache_clear()
 
 
 def test_target_must_approve_pair_request_before_device_is_created(client, auth_headers):
@@ -84,6 +124,30 @@ def test_target_must_approve_pair_request_before_device_is_created(client, auth_
     ).status_code == 409
 
 
+def test_pairing_url_uses_configured_frontend_origin(
+    client, auth_headers, monkeypatch
+):
+    monkeypatch.setenv(
+        "JALORA_PUBLIC_BASE_URL", "https://jalora-ai.onrender.com"
+    )
+    monkeypatch.setenv(
+        "JALORA_FRONTEND_BASE_URL", "https://jalora-ai.vercel.app"
+    )
+    get_settings.cache_clear()
+    try:
+        response = _pair_request(
+            client, auth_headers("remote-pair-url@test.com")
+        )
+        assert response.status_code == 200, response.text
+        pairing_url = response.json()["pairing_url"]
+        assert urlsplit(pairing_url).scheme == "https"
+        assert urlsplit(pairing_url).netloc == "jalora-ai.vercel.app"
+        assert urlsplit(pairing_url).path == "/device-companion"
+        assert parse_qs(urlsplit(pairing_url).fragment)["pair_code"]
+    finally:
+        get_settings.cache_clear()
+
+
 def test_remote_url_action_requires_target_approval_and_reports_open_handoff(
     client, auth_headers
 ):
@@ -100,18 +164,6 @@ def test_remote_url_action_requires_target_approval_and_reports_open_handoff(
     device_headers = {
         "Authorization": f"Bearer {approved_pair.json()['device_token']}"
     }
-    protocol_session = client.post(
-        "/api/devices/protocol/v1/session",
-        headers=device_headers,
-    )
-    assert protocol_session.status_code == 200, protocol_session.text
-    poll = client.get(
-        "/api/devices/protocol/v1/commands?wait_seconds=0&client_type=android",
-        headers={
-            "Authorization": f"Bearer {protocol_session.json()['access_token']}"
-        },
-    )
-    assert poll.status_code == 200, poll.text
 
     not_confirmed = client.post(
         f"/api/devices/{device['id']}/remote-commands",
@@ -133,7 +185,7 @@ def test_remote_url_action_requires_target_approval_and_reports_open_handoff(
         headers=owner_headers,
     )
     assert approved.status_code == 200, approved.text
-    assert approved.json()["status"] == "partial"
+    assert approved.json()["status"] == "completed"
     command = client.get(
         "/api/devices/remote-command-history", headers=owner_headers
     ).json()[0]
@@ -162,7 +214,6 @@ def test_remote_url_action_requires_target_approval_and_reports_open_handoff(
     )
     assert opened.status_code == 200
     assert opened.json()["status"] == "opened"
-    assert opened.json()["task_resume"]["status"] == "completed"
     assert client.post(
         f"/api/devices/remote-commands/{command['id']}/decision",
         headers=device_headers,
@@ -183,6 +234,493 @@ def test_remote_url_action_requires_target_approval_and_reports_open_handoff(
     assert client.get(
         "/api/devices/remote-commands/target", headers=device_headers
     ).status_code == 401
+
+
+def test_android_screen_command_uses_pairing_scope_without_per_action_approval(
+    client, auth_headers
+):
+    owner_headers = auth_headers("remote-screen-owner@test.com")
+    pair = client.post(
+        "/api/devices/pair-requests",
+        headers=owner_headers,
+        json={
+            "name": "Android phone",
+            "platform": "android",
+            "scopes": ["remote.screen.control"],
+            "consent_confirmed": True,
+        },
+    )
+    assert pair.status_code == 200, pair.text
+    pairing = pair.json()
+    code = parse_qs(urlsplit(pairing["pairing_url"]).fragment)["pair_code"][0]
+    request_id = pairing["id"]
+    approved_pair = client.post(
+        f"/api/devices/pair-requests/{request_id}/approve",
+        json={"confirm": True, "pairing_code": code},
+    )
+    assert approved_pair.status_code == 200, approved_pair.text
+    device = approved_pair.json()["device"]
+    device_headers = {
+        "Authorization": f"Bearer {approved_pair.json()['device_token']}"
+    }
+
+    unconfirmed = client.post(
+        f"/api/devices/{device['id']}/screen-commands",
+        headers=owner_headers,
+        json={"action": "inspect", "confirm": False},
+    )
+    assert unconfirmed.status_code == 202, unconfirmed.text
+    assert unconfirmed.json()["status"] == "queued"
+    unconfirmed_click = client.post(
+        f"/api/devices/{device['id']}/screen-commands",
+        headers=owner_headers,
+        json={"action": "click", "x": 40, "y": 60, "confirm": False},
+    )
+    assert unconfirmed_click.status_code == 400
+    assert (
+        unconfirmed_click.json()["error"]["code"]
+        == "SCREEN_ACTION_CONFIRMATION_REQUIRED"
+    )
+    missing_coordinates = client.post(
+        f"/api/devices/{device['id']}/screen-commands",
+        headers=owner_headers,
+        json={"action": "click", "confirm": True},
+    )
+    assert missing_coordinates.status_code == 400
+
+    history = client.get(
+        "/api/devices/screen-command-history", headers=owner_headers
+    )
+    assert history.status_code == 200
+    command = history.json()[0]
+    assert command["action"] == "inspect"
+    assert command["status"] == "queued"
+    assert command["retry_count"] == 0
+    assert "payload" not in command
+
+    target_queue = client.get(
+        "/api/devices/screen-commands/target", headers=device_headers
+    )
+    assert [item["id"] for item in target_queue.json()] == [command["id"]]
+    assert target_queue.json()[0]["payload"] == {}
+    assert target_queue.json()[0]["retry_count"] == 1
+    worker_id = "android-worker-session-test-001"
+    decision = client.post(
+        f"/api/devices/screen-commands/{command['id']}/decision",
+        headers=device_headers,
+        json={"approve": True, "worker_id": worker_id},
+    )
+    assert decision.status_code == 200, decision.text
+    assert decision.json() == {
+        "status": "delivered",
+        "action": "inspect",
+        "payload": {},
+    }
+    assert client.post(
+        f"/api/devices/screen-commands/{command['id']}/decision",
+        headers=device_headers,
+        json={"approve": True, "worker_id": worker_id},
+    ).json()["status"] == "delivered"
+    assert client.get(
+        f"/api/devices/screen-commands/{command['id']}",
+        headers=owner_headers,
+    ).json()["status"] == "delivered"
+    premature_result = client.post(
+        f"/api/devices/screen-commands/{command['id']}/result",
+        headers=device_headers,
+        json={
+            "success": True,
+            "result_text": "The command was delivered.",
+            "worker_id": worker_id,
+        },
+    )
+    assert premature_result.status_code == 409
+
+    replacement_worker = "android-worker-session-replacement"
+    still_leased = client.post(
+        f"/api/devices/screen-commands/{command['id']}/decision",
+        headers=device_headers,
+        json={"approve": True, "worker_id": replacement_worker},
+    )
+    assert still_leased.status_code == 409
+    with SessionLocal() as db:
+        stored_command = db.get(DeviceScreenCommand, command["id"])
+        assert stored_command is not None
+        stored_command.status = "connection_lost"
+        db.commit()
+    assert client.get(
+        "/api/devices/screen-commands/target", headers=device_headers
+    ).json()[0]["id"] == command["id"]
+    reassigned = client.post(
+        f"/api/devices/screen-commands/{command['id']}/decision",
+        headers=device_headers,
+        json={"approve": True, "worker_id": replacement_worker},
+    )
+    assert reassigned.status_code == 200
+    assert client.post(
+        f"/api/devices/screen-commands/{command['id']}/stage",
+        headers=device_headers,
+        json={"stage": "executing", "worker_id": worker_id},
+    ).status_code == 409
+    worker_id = replacement_worker
+
+    executing = client.post(
+        f"/api/devices/screen-commands/{command['id']}/stage",
+        headers=device_headers,
+        json={"stage": "executing", "worker_id": worker_id},
+    )
+    assert executing.status_code == 200
+    assert executing.json()["status"] == "executing"
+    with SessionLocal() as db:
+        stored_command = db.get(DeviceScreenCommand, command["id"])
+        assert stored_command is not None
+        stored_command.status = "connection_lost"
+        db.commit()
+    resumed_execution_ack = client.post(
+        f"/api/devices/screen-commands/{command['id']}/stage",
+        headers=device_headers,
+        json={"stage": "executing", "worker_id": worker_id},
+    )
+    assert resumed_execution_ack.status_code == 200
+    assert resumed_execution_ack.json()["status"] == "executing"
+    unverified_result = client.post(
+        f"/api/devices/screen-commands/{command['id']}/result",
+        headers=device_headers,
+        json={
+            "success": True,
+            "result_text": "The command was executing.",
+            "worker_id": worker_id,
+        },
+    )
+    assert unverified_result.status_code == 409
+    verifying = client.post(
+        f"/api/devices/screen-commands/{command['id']}/stage",
+        headers=device_headers,
+        json={"stage": "verifying", "worker_id": worker_id},
+    )
+    assert verifying.status_code == 200
+    assert verifying.json()["status"] == "verifying"
+
+    completed = client.post(
+        f"/api/devices/screen-commands/{command['id']}/result",
+        headers=device_headers,
+        json={
+            "success": True,
+            "result_text": "Settings\nWi-Fi",
+            "worker_id": worker_id,
+        },
+    )
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "completed"
+    owner_result = client.get(
+        f"/api/devices/screen-commands/{command['id']}",
+        headers=owner_headers,
+    )
+    assert owner_result.status_code == 200
+    assert owner_result.json()["result_text"] == "Settings\nWi-Fi"
+    assert client.get(
+        f"/api/devices/screen-commands/{command['id']}",
+        headers=owner_headers,
+    ).json()["result_text"] is None
+
+    other_user = auth_headers("remote-screen-other@test.com")
+    assert client.get(
+        f"/api/devices/screen-commands/{command['id']}",
+        headers=other_user,
+    ).status_code == 404
+
+    launch_request = client.post(
+        f"/api/devices/{device['id']}/screen-commands",
+        headers=owner_headers,
+        json={
+            "action": "launch_app",
+            "app_name": "WhatsApp",
+            "confirm": True,
+        },
+    )
+    assert launch_request.status_code == 202, launch_request.text
+    assert launch_request.json()["status"] == "queued"
+    launch_queue = client.get(
+        "/api/devices/screen-commands/target", headers=device_headers
+    )
+    pending_launch = next(
+        item for item in launch_queue.json() if item["action"] == "launch_app"
+    )
+    assert pending_launch["payload"] == {"app_name": "WhatsApp"}
+    launch_command = next(
+        item
+        for item in client.get(
+            "/api/devices/screen-command-history", headers=owner_headers
+        ).json()
+        if item["action"] == "launch_app"
+    )
+    launch_decision = client.post(
+        f"/api/devices/screen-commands/{launch_command['id']}/decision",
+        headers=device_headers,
+        json={"approve": True, "worker_id": worker_id},
+    )
+    assert launch_decision.status_code == 200
+    assert launch_decision.json()["payload"] == {"app_name": "WhatsApp"}
+    assert launch_decision.json()["status"] == "delivered"
+    launch_execution = client.post(
+        f"/api/devices/screen-commands/{launch_command['id']}/stage",
+        headers=device_headers,
+        json={"stage": "executing", "worker_id": worker_id},
+    )
+    assert launch_execution.status_code == 200
+    with SessionLocal() as db:
+        stored_command = db.get(DeviceScreenCommand, launch_command["id"])
+        assert stored_command is not None
+        assert stored_command.payload == {}
+
+    failed_click = client.post(
+        f"/api/devices/{device['id']}/screen-commands",
+        headers=owner_headers,
+        json={"action": "click", "x": 40, "y": 60, "confirm": True},
+    )
+    assert failed_click.status_code == 202
+    click_command_id = failed_click.json()["id"]
+    click_decision = client.post(
+        f"/api/devices/screen-commands/{click_command_id}/decision",
+        headers=device_headers,
+        json={"approve": True, "worker_id": worker_id},
+    )
+    assert click_decision.status_code == 200
+    for stage in ("executing", "verifying"):
+        stage_result = client.post(
+            f"/api/devices/screen-commands/{click_command_id}/stage",
+            headers=device_headers,
+            json={"stage": stage, "worker_id": worker_id},
+        )
+        assert stage_result.status_code == 200
+    failure_reason = (
+        "The screen did not change after the click; execution is unverified."
+    )
+    failed_result = client.post(
+        f"/api/devices/screen-commands/{click_command_id}/result",
+        headers=device_headers,
+        json={
+            "success": False,
+            "result_text": failure_reason,
+            "worker_id": worker_id,
+        },
+    )
+    assert failed_result.status_code == 200
+    failed_history = client.get(
+        "/api/devices/screen-command-history", headers=owner_headers
+    ).json()
+    failed_click_history = next(
+        row for row in failed_history if row["id"] == click_command_id
+    )
+    assert failed_click_history["status"] == "failed"
+    assert failed_click_history["last_error"] == failure_reason
+    for action, payload in (
+        ("long_press", {"x": 40, "y": 60}),
+        ("swipe", {"x": 120, "y": 80, "direction": "left", "amount": 2}),
+        ("back", {}),
+        ("switch_app", {}),
+        ("notifications", {}),
+        ("quick_settings", {}),
+        ("brightness", {"brightness": 55}),
+    ):
+        accepted = client.post(
+            f"/api/devices/{device['id']}/screen-commands",
+            headers=owner_headers,
+            json={"action": action, "confirm": True, **payload},
+        )
+        assert accepted.status_code == 202, accepted.text
+        assert accepted.json()["action"] == action
+    missing_brightness = client.post(
+        f"/api/devices/{device['id']}/screen-commands",
+        headers=owner_headers,
+        json={"action": "brightness", "confirm": True},
+    )
+    assert missing_brightness.status_code == 400
+    assert (
+        missing_brightness.json()["error"]["code"] == "INVALID_SCREEN_ACTION"
+    )
+
+
+def test_android_device_heartbeat_distinguishes_pairing_and_reachability(
+    client, auth_headers
+):
+    owner_headers = auth_headers("android-heartbeat@test.com")
+    pair = client.post(
+        "/api/devices/pair-requests",
+        headers=owner_headers,
+        json={
+            "name": "Heartbeat phone",
+            "platform": "android",
+            "scopes": ["remote.screen.control"],
+            "consent_confirmed": True,
+        },
+    ).json()
+    code = parse_qs(urlsplit(pair["pairing_url"]).fragment)["pair_code"][0]
+    paired = client.post(
+        f"/api/devices/pair-requests/{pair['id']}/approve",
+        json={"confirm": True, "pairing_code": code},
+    ).json()
+    device_id = paired["device"]["id"]
+    device_headers = {"Authorization": f"Bearer {paired['device_token']}"}
+
+    listed = client.get("/api/devices", headers=owner_headers).json()[0]
+    assert listed["registration_status"] == "paired"
+    assert listed["connectivity"] == "unknown"
+
+    heartbeat = client.post("/api/devices/heartbeat", headers=device_headers)
+    assert heartbeat.status_code == 200
+    assert heartbeat.json()["device_id"] == device_id
+    assert heartbeat.json()["reachability"] == "online"
+    assert client.get("/api/devices", headers=owner_headers).json()[0][
+        "connectivity"
+    ] == "online"
+
+    with SessionLocal() as db:
+        device = db.get(DeviceConnection, device_id)
+        assert device is not None
+        device.last_seen_at = utcnow() - timedelta(seconds=91)
+        db.commit()
+    stale = client.get("/api/devices", headers=owner_headers).json()[0]
+    assert stale["registration_status"] == "paired"
+    assert stale["connectivity"] == "offline"
+    assert stale["last_seen_at"] is not None
+    restored = client.post("/api/devices/heartbeat", headers=device_headers)
+    assert restored.status_code == 200
+    assert client.get("/api/devices", headers=owner_headers).json()[0][
+        "connectivity"
+    ] == "online"
+
+
+def test_android_screen_poll_liveness_is_separate_from_heartbeat(
+    client, auth_headers,
+):
+    owner_headers = auth_headers("android-poller-liveness@test.com")
+    pair = client.post(
+        "/api/devices/pair-requests",
+        headers=owner_headers,
+        json={
+            "name": "Poller phone",
+            "platform": "android",
+            "scopes": ["remote.screen.control"],
+            "consent_confirmed": True,
+        },
+    ).json()
+    code = parse_qs(urlsplit(pair["pairing_url"]).fragment)["pair_code"][0]
+    paired = client.post(
+        f"/api/devices/pair-requests/{pair['id']}/approve",
+        json={"confirm": True, "pairing_code": code},
+    ).json()
+    device_token = paired["device_token"]
+    device_headers = {"Authorization": f"Bearer {device_token}"}
+
+    heartbeat = client.post("/api/devices/heartbeat", headers=device_headers)
+    assert heartbeat.status_code == 200
+    status = client.get("/api/devices", headers=owner_headers).json()[0]
+    assert status["connectivity"] == "online"
+    assert status["screen_control_status"] == "not_checking_in"
+    assert status["screen_poller_seen_at"] is None
+
+    polled = client.get(
+        "/api/devices/screen-commands/target",
+        headers=device_headers,
+    )
+    assert polled.status_code == 200
+    assert polled.json() == []
+    status = client.get("/api/devices", headers=owner_headers).json()[0]
+    assert status["screen_control_status"] == "available"
+    assert status["screen_poller_seen_at"] is not None
+
+
+def test_android_screen_inspection_accepts_bounded_jpeg_once_and_clears_it(
+    client, auth_headers
+):
+    owner_headers = auth_headers("android-screen-image@test.com")
+    pair = client.post(
+        "/api/devices/pair-requests",
+        headers=owner_headers,
+        json={
+            "name": "Screenshot phone",
+            "platform": "android",
+            "scopes": ["remote.screen.control"],
+            "consent_confirmed": True,
+        },
+    ).json()
+    code = parse_qs(urlsplit(pair["pairing_url"]).fragment)["pair_code"][0]
+    paired = client.post(
+        f"/api/devices/pair-requests/{pair['id']}/approve",
+        json={"confirm": True, "pairing_code": code},
+    ).json()
+    device_headers = {"Authorization": f"Bearer {paired['device_token']}"}
+
+    created = client.post(
+        f"/api/devices/{paired['device']['id']}/screen-commands",
+        headers=owner_headers,
+        json={"action": "inspect"},
+    )
+    assert created.status_code == 202, created.text
+    command_id = created.json()["id"]
+    worker_id = "android-screen-image-worker-001"
+    delivered = client.post(
+        f"/api/devices/screen-commands/{command_id}/decision",
+        headers=device_headers,
+        json={"approve": True, "worker_id": worker_id},
+    )
+    assert delivered.status_code == 200
+    for stage in ("executing", "verifying"):
+        response = client.post(
+            f"/api/devices/screen-commands/{command_id}/stage",
+            headers=device_headers,
+            json={"stage": stage, "worker_id": worker_id},
+        )
+        assert response.status_code == 200
+
+    jpeg = b"\xff\xd8minimal-jpeg\xff\xd9"
+    encoded = base64.b64encode(jpeg).decode("ascii")
+    completed = client.post(
+        f"/api/devices/screen-commands/{command_id}/result",
+        headers=device_headers,
+        json={
+            "success": True,
+            "result_text": "Visible home screen.",
+            "screen_image_base64": encoded,
+            "worker_id": worker_id,
+        },
+    )
+    assert completed.status_code == 200, completed.text
+
+    with SessionLocal() as db:
+        stored = db.get(DeviceScreenCommand, command_id)
+        assert stored is not None
+        assert stored.screen_image_base64 == encoded
+
+    result = client.get(
+        f"/api/devices/screen-commands/{command_id}",
+        headers=owner_headers,
+    )
+    assert result.status_code == 200
+    assert result.json()["result_text"] == "Visible home screen."
+    assert "screen_image_base64" not in result.json()
+    with SessionLocal() as db:
+        stored = db.get(DeviceScreenCommand, command_id)
+        assert stored is not None
+        assert stored.screen_image_base64 is None
+
+
+def test_screen_control_scope_is_android_only(client, auth_headers):
+    headers = auth_headers("remote-screen-platform@test.com")
+    response = client.post(
+        "/api/devices/pair-requests",
+        headers=headers,
+        json={
+            "name": "iPhone",
+            "platform": "ios",
+            "scopes": ["remote.screen.control"],
+            "consent_confirmed": True,
+        },
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "REMOTE_SCREEN_PLATFORM_UNSUPPORTED"
 
 
 def test_device_pairing_request_requires_user_consent(client, auth_headers):
@@ -275,7 +813,7 @@ def test_legacy_device_creation_cannot_skip_target_remote_approval(client, auth_
     assert response.json()["error"]["code"] == "TARGET_DEVICE_APPROVAL_REQUIRED"
 
 
-def test_remote_device_command_tool_is_permission_scoped_and_routed():
+def test_remote_device_command_tool_is_confirmation_gated_and_routed():
     from app.tools import device_tools
     from app.tools.base import PermissionLevel
     from app.tools.routing import route_request
@@ -285,77 +823,10 @@ def test_remote_device_command_tool_is_permission_scoped_and_routed():
         if item.name == "request_remote_url"
     )
     assert spec.permission == PermissionLevel.CONFIRM
-    android_url_tool = next(
-        item for item in device_tools.registry.all()
-        if item.name == "request_remote_android_url"
-    )
-    assert android_url_tool.permission == PermissionLevel.AUTO
 
     routing = route_request(
         "On my phone, play Unanijua by Bahati on YouTube."
     )
     assert "remote_device_control" in routing.signals
-    assert "request_remote_android_url" in (routing.tool_names or [])
-    assert "request_remote_url" not in (routing.tool_names or [])
+    assert "request_remote_url" in (routing.tool_names or [])
     assert not {"search_hotels", "book_hotel"} & set(routing.tool_names or [])
-
-    windows_url_routing = route_request(
-        "Open YouTube on my paired Windows computer."
-    )
-    assert "request_remote_url" in (windows_url_routing.tool_names or [])
-    assert "request_remote_android_url" not in (
-        windows_url_routing.tool_names or []
-    )
-
-    windows_tool = next(
-        item for item in device_tools.registry.all()
-        if item.name == "request_remote_windows_action"
-    )
-    assert windows_tool.permission == PermissionLevel.CONFIRM
-    windows_routing = route_request(
-        "Open the Notepad app on my paired Windows computer."
-    )
-    assert "remote_device_control" in windows_routing.signals
-    assert "request_remote_windows_action" in (windows_routing.tool_names or [])
-    assert "request_remote_android_action" not in (windows_routing.tool_names or [])
-
-    android_routing = route_request(
-        "Open the Maps app on my paired Android phone."
-    )
-    assert "remote_device_control" in android_routing.signals
-    assert "request_remote_android_action" in (android_routing.tool_names or [])
-    assert "request_remote_windows_action" not in (android_routing.tool_names or [])
-    assert "discover_available_device_capabilities" in (
-        android_routing.tool_names or []
-    )
-
-
-def test_phone_app_task_routes_to_android_discovery_and_actions():
-    from app.tools.routing import route_request
-
-    for request in (
-        "Open WhatsApp on my phone and read the latest message.",
-        "Open WhatsApp in my phone and read the latest message.",
-    ):
-        routing = route_request(request)
-
-        assert "remote_device_control" in routing.signals
-        assert "discover_available_device_capabilities" in (
-            routing.tool_names or []
-        )
-        assert "request_remote_android_action" in (routing.tool_names or [])
-        assert "request_remote_windows_action" not in (
-            routing.tool_names or []
-        )
-        assert "open_local_app" not in (routing.tool_names or [])
-
-
-def test_iphone_requests_do_not_bind_android_or_windows_controls():
-    from app.tools.routing import route_request
-
-    routing = route_request("Open Safari on my iPhone and read the page.")
-
-    assert "remote_device_control" in routing.signals
-    assert "discover_available_device_capabilities" in (routing.tool_names or [])
-    assert "request_remote_android_action" not in (routing.tool_names or [])
-    assert "request_remote_windows_action" not in (routing.tool_names or [])

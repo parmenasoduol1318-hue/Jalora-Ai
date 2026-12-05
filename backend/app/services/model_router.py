@@ -2,7 +2,8 @@
 
 Supported styles:
   * OpenAI-compatible chat completions  -> OpenAI, Groq, DeepSeek, Mistral,
-    OpenRouter, Gemini (OpenAI-compat endpoint), Ollama
+    OpenRouter, NVIDIA, Cerebras, Gemini (OpenAI-compat endpoint)
+  * Ollama native chat API               -> local Ollama
   * Anthropic native messages API       -> Claude
 
 The router selects a provider/model from task complexity, modality, privacy,
@@ -14,11 +15,13 @@ model directly usable inside LangGraph.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import re
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Iterable, Sequence
+from urllib.parse import urlsplit
 
 import httpx
 from langchain_core.callbacks import CallbackManagerForLLMRun
@@ -36,8 +39,18 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import ConfigDict, Field
 
 from app.config import Settings, get_settings
-from app.errors import BadRequestError, ModelNotConfiguredError
+from app.errors import (
+    BadRequestError,
+    ModelNotConfiguredError,
+    ServiceUnavailableError,
+)
 from app.events import emit
+from app.services.provider_health import (
+    ProviderRequestError,
+    is_cooling_down,
+    record_failure,
+    record_success,
+)
 
 logger = logging.getLogger("jalora.model_router")
 
@@ -46,42 +59,6 @@ COMPLEXITY_MARKERS = (
     "in depth", "detailed", "investigate", "strategy", "architecture", "multi-step",
     "code", "debug", "refactor", "prove", "derivation",
 )
-
-COMPLEX_REASONING_MODELS = {
-    "groq": {
-        "base_url": "https://api.groq.com/openai/v1",
-        "model": "openai/gpt-oss-120b",
-    },
-    "google_ai_studio": {
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-        "model": "gemini-3.8-flash",
-    },
-    "openrouter": {
-        "base_url": "https://openrouter.ai/api/v1",
-        "model": "nvidia/nemotron-3-super-vl:free",
-    },
-    "mistral": {
-        "base_url": "https://api.mistral.ai/v1",
-        "model": "mistral-large-latest",
-    },
-    "nvidia_nim": {
-        "base_url": "https://integrate.api.nvidia.com/v1",
-        "model": "mistralai/mistral-large-4",
-    },
-    "cerebras": {
-        "base_url": "https://api.cerebras.ai/v1",
-        "model": "gpt-oss-120b",
-    },
-}
-
-
-def _complex_model_for_provider(provider_name: str) -> str | None:
-    mapping_name = {
-        "google": "google_ai_studio",
-        "nvidia": "nvidia_nim",
-    }.get(provider_name, provider_name)
-    model = COMPLEX_REASONING_MODELS.get(mapping_name, {}).get("model")
-    return model or None
 
 
 def _reduced_tpm_completion_limit(payload: dict[str, Any], body: str) -> int | None:
@@ -143,6 +120,8 @@ def _reduced_credit_completion_limit(
 
 _shared_async_client: "httpx.AsyncClient | None" = None
 _shared_sync_client: "httpx.Client | None" = None
+_shared_local_async_client: "httpx.AsyncClient | None" = None
+_shared_local_sync_client: "httpx.Client | None" = None
 
 
 def _client_limits() -> httpx.Limits:
@@ -167,11 +146,54 @@ def get_sync_client(timeout: float = 60.0) -> httpx.Client:
     return _shared_sync_client
 
 
+def get_local_async_client(timeout: float = 60.0) -> httpx.AsyncClient:
+    global _shared_local_async_client
+    if _shared_local_async_client is None:
+        _shared_local_async_client = httpx.AsyncClient(
+            timeout=timeout, limits=_client_limits(), trust_env=False,
+        )
+    return _shared_local_async_client
+
+
+def get_local_sync_client(timeout: float = 60.0) -> httpx.Client:
+    global _shared_local_sync_client
+    if _shared_local_sync_client is None:
+        _shared_local_sync_client = httpx.Client(
+            timeout=timeout, limits=_client_limits(), trust_env=False,
+        )
+    return _shared_local_sync_client
+
+
 def reset_http_clients() -> None:
     """Drop cached clients (used at shutdown and in tests)."""
     global _shared_async_client, _shared_sync_client
+    global _shared_local_async_client, _shared_local_sync_client
     _shared_async_client = None
     _shared_sync_client = None
+    _shared_local_async_client = None
+    _shared_local_sync_client = None
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"} or not host:
+        return False
+    if host.casefold() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _models_from_setting(value: str | None) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(
+        model.strip() for model in (value or "").split(",") if model.strip()
+    ))
 
 
 @dataclass(frozen=True)
@@ -183,6 +205,8 @@ class ProviderSpec:
     default_model: str
     strong_model: str
     requires_key: bool = True
+    fallback_models: tuple[str, ...] = ()
+    extra_headers: tuple[tuple[str, str], ...] = ()
 
 
 def build_provider_specs(s: Settings) -> dict[str, ProviderSpec]:
@@ -191,48 +215,51 @@ def build_provider_specs(s: Settings) -> dict[str, ProviderSpec]:
                                s.openai_api_key, s.openai_model, s.openai_reasoning_model),
         "anthropic": ProviderSpec("anthropic", "anthropic", s.anthropic_base_url.rstrip("/"),
                                   s.anthropic_api_key, s.anthropic_model, s.anthropic_model),
-        "google": ProviderSpec(
-            "google",
-            "openai",
-            COMPLEX_REASONING_MODELS["google_ai_studio"]["base_url"].rstrip("/"),
-            s.google_api_key,
-            s.google_model,
-            COMPLEX_REASONING_MODELS["google_ai_studio"]["model"],
-        ),
-        "groq": ProviderSpec(
-            "groq",
-            "openai",
-            COMPLEX_REASONING_MODELS["groq"]["base_url"],
-            s.groq_api_key,
-            s.groq_model,
-            COMPLEX_REASONING_MODELS["groq"]["model"],
-        ),
+        "google": ProviderSpec("google", "openai",
+                               "https://generativelanguage.googleapis.com/v1beta/openai",
+                               s.google_api_key, s.google_model, s.google_model,
+                               fallback_models=_models_from_setting(s.google_fallback_models)),
+        "groq": ProviderSpec("groq", "openai", "https://api.groq.com/openai/v1",
+                             s.groq_api_key, s.groq_model, s.groq_model,
+                             fallback_models=_models_from_setting(s.groq_fallback_models)),
         "deepseek": ProviderSpec("deepseek", "openai", "https://api.deepseek.com/v1",
                                  s.deepseek_api_key, s.deepseek_model, s.deepseek_model),
-        "mistral": ProviderSpec(
-            "mistral", "openai", COMPLEX_REASONING_MODELS["mistral"]["base_url"],
-            s.mistral_api_key, s.mistral_model,
-            COMPLEX_REASONING_MODELS["mistral"]["model"],
-        ),
-        "openrouter": ProviderSpec(
-            "openrouter", "openai", COMPLEX_REASONING_MODELS["openrouter"]["base_url"],
-            s.openrouter_api_key, s.openrouter_model,
-            COMPLEX_REASONING_MODELS["openrouter"]["model"],
-        ),
-        "nvidia": ProviderSpec(
-            "nvidia", "openai", COMPLEX_REASONING_MODELS["nvidia_nim"]["base_url"],
-            s.nvidia_api_key, s.nvidia_model,
-            COMPLEX_REASONING_MODELS["nvidia_nim"]["model"],
-        ),
-        "ollama": ProviderSpec("ollama", "openai", f"{s.ollama_base_url.rstrip('/')}/v1",
+        "mistral": ProviderSpec("mistral", "openai", "https://api.mistral.ai/v1",
+                                s.mistral_api_key, s.mistral_model, s.mistral_model,
+                                fallback_models=_models_from_setting(s.mistral_fallback_models)),
+        "openrouter": ProviderSpec("openrouter", "openai", "https://openrouter.ai/api/v1",
+                                   s.openrouter_api_key, s.openrouter_model, s.openrouter_model,
+                                   fallback_models=_models_from_setting(s.openrouter_fallback_models),
+                                   extra_headers=(("HTTP-Referer", "https://jalora.local"),
+                                                  ("X-Title", "Jalora"))),
+        "nvidia": ProviderSpec("nvidia", "openai", "https://integrate.api.nvidia.com/v1",
+                               s.nvidia_api_key, s.nvidia_model, s.nvidia_model,
+                               fallback_models=_models_from_setting(s.nvidia_fallback_models)),
+        "ollama": ProviderSpec("ollama", "ollama", s.ollama_base_url.rstrip("/"),
                                None, s.ollama_model, s.ollama_model, requires_key=False),
     }
 
 
-# Priority used for automatic selection (strongest ecosystem first, local last).
-AUTO_PRIORITY = ["openai", "anthropic", "google", "deepseek", "groq", "mistral", "openrouter", "ollama"]
+# Keep the prior ordering available for the router rollback flag.
+LEGACY_AUTO_PRIORITY = [
+    "openai", "anthropic", "google", "deepseek", "groq", "mistral",
+    "openrouter", "ollama",
+]
+# Cloud preferences from the multi-provider upgrade, followed by legacy
+# providers and local runtimes. provider_extensions appends its providers.
+AUTO_PRIORITY = [
+    "groq", "google", "cerebras", "nvidia", "mistral", "openrouter",
+    "ollama", "openai", "anthropic", "deepseek",
+]
 PRIVATE_PRIORITY = ["ollama"]  # privacy-sensitive tasks prefer local
-LOCAL_AUTO_PROVIDERS = frozenset({"ollama", "lmstudio"})
+STRICT_PRIVATE_PROVIDER_ORDER = ("ollama", "lmstudio", "jan")
+
+
+def is_free_model(provider: str, model: str) -> bool:
+    return provider in {"ollama", "lmstudio", "jan"} or (
+        provider == "openrouter"
+        and (model == "openrouter/free" or model.endswith(":free"))
+    )
 
 
 @dataclass
@@ -249,7 +276,19 @@ class TaskRoute:
 
 def estimate_complexity(message: str) -> str:
     lowered = message.lower()
-    if any(marker in lowered for marker in COMPLEXITY_MARKERS) or len(message) > 600:
+    sequence_markers = len(re.findall(
+        r"\b(?:and then|after that|first|second|finally)\b", lowered
+    ))
+    action_markers = len(re.findall(
+        r"\b(?:send|schedule|create|search|compare|analyze|analyse|debug|implement)\b",
+        lowered,
+    ))
+    if (
+        any(marker in lowered for marker in COMPLEXITY_MARKERS)
+        or len(message) > 600
+        or sequence_markers >= 2
+        or action_markers >= 3
+    ):
         return "complex"
     return "simple"
 
@@ -396,6 +435,78 @@ def _to_openai_messages(
         else:
             out.append({"role": "user", "content": _content_text(m)})
     return out
+
+
+def _to_ollama_messages(messages: Sequence[BaseMessage]) -> list[dict[str, Any]]:
+    """Serialize LangChain messages for Ollama's native /api/chat endpoint."""
+    out: list[dict[str, Any]] = []
+    tool_names: dict[str, str] = {}
+    for message in _close_unanswered_tool_calls(messages):
+        if isinstance(message, SystemMessage):
+            out.append({"role": "system", "content": _content_text(message)})
+        elif isinstance(message, HumanMessage):
+            entry: dict[str, Any] = {
+                "role": "user",
+                "content": _content_text(message),
+            }
+            if isinstance(message.content, list):
+                images = [
+                    image
+                    for block in message.content
+                    if isinstance(block, dict)
+                    if (image := _ollama_image_data(block))
+                ]
+                if images:
+                    entry["images"] = images
+            out.append(entry)
+        elif isinstance(message, AIMessage):
+            entry = {
+                "role": "assistant",
+                "content": _content_text(message),
+            }
+            native_calls: list[dict[str, Any]] = []
+            for call in message.tool_calls:
+                call_id = str(call.get("id") or "")
+                name = str(call.get("name") or "")
+                if call_id and name:
+                    tool_names[call_id] = name
+                arguments = call.get("args") or {}
+                if not isinstance(arguments, dict):
+                    arguments = _parse_tool_arguments(arguments)[0]
+                native_call: dict[str, Any] = {
+                    "function": {"name": name, "arguments": arguments},
+                }
+                if call_id:
+                    native_call["id"] = call_id
+                native_calls.append(native_call)
+            if native_calls:
+                entry["tool_calls"] = native_calls
+            out.append(entry)
+        elif isinstance(message, ToolMessage):
+            entry = {
+                "role": "tool",
+                "content": _content_text(message),
+            }
+            name = message.name or tool_names.get(message.tool_call_id)
+            if name:
+                entry["tool_name"] = name
+            out.append(entry)
+        else:
+            out.append({"role": "user", "content": _content_text(message)})
+    return out
+
+
+def _ollama_image_data(block: dict[str, Any]) -> str | None:
+    if block.get("type") not in ("image_url", "image"):
+        return None
+    url = str(block.get("image_url", {}).get("url") or block.get("url") or "")
+    if not url.startswith("data:"):
+        return None
+    metadata, separator, encoded = url[5:].partition(",")
+    media_type = metadata.split(";", 1)[0].lower()
+    if not separator or media_type not in _IMAGE_URL_TYPE:
+        return None
+    return encoded
 
 
 _IMAGE_URL_TYPE = {
@@ -578,6 +689,23 @@ def _openai_message_to_ai(data: dict[str, Any]) -> AIMessage:
     )
 
 
+def _ollama_message_to_ai(data: dict[str, Any]) -> AIMessage:
+    message = data.get("message") or {}
+    usage = {
+        "prompt_tokens": data.get("prompt_eval_count", 0),
+        "completion_tokens": data.get("eval_count", 0),
+    }
+    usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+    return AIMessage(
+        content=message.get("content") or "",
+        tool_calls=_parse_tool_calls(message.get("tool_calls")),
+        response_metadata={
+            "token_usage": usage,
+            "model": data.get("model", ""),
+        },
+    )
+
+
 def _anthropic_message_to_ai(data: dict[str, Any]) -> AIMessage:
     text_parts: list[str] = []
     tool_calls: list[dict[str, Any]] = []
@@ -637,7 +765,30 @@ class JaloraChatModel(BaseChatModel):
             headers["Authorization"] = f"Bearer {self.spec.api_key}"
         # Keyless providers (Ollama) get no Authorization header at all —
         # "Bearer " would be an illegal header value for httpx/h2.
+        headers.update(dict(self.spec.extra_headers))
         return headers
+
+    def _provider_error(
+        self,
+        status_code: int,
+        retry_after: str | None = None,
+    ) -> ProviderRequestError:
+        error = ProviderRequestError(
+            self.spec.name, status_code, retry_after, model=self.model_name
+        )
+        record_failure(self.spec.name, self.model_name, error)
+        error.health_recorded = True
+        return error
+
+    def _request_async_client(self) -> httpx.AsyncClient:
+        if _is_loopback_url(self.spec.base_url):
+            return get_local_async_client()
+        return get_async_client()
+
+    def _request_sync_client(self) -> httpx.Client:
+        if _is_loopback_url(self.spec.base_url):
+            return get_local_sync_client()
+        return get_sync_client()
 
     def _payload(self, messages: Sequence[BaseMessage], stream: bool) -> dict[str, Any]:
         from app.config import get_settings
@@ -654,6 +805,20 @@ class JaloraChatModel(BaseChatModel):
                 payload["system"] = system
             if self.bound_tools:
                 payload["tools"] = [_normalize_tool_for_provider(t, "anthropic") for t in self.bound_tools]
+            return payload
+
+        if self.spec.api_style == "ollama":
+            payload = {
+                "model": self.model_name,
+                "messages": _to_ollama_messages(messages),
+                "stream": stream,
+                "options": {
+                    **self._ollama_options(),
+                    "num_predict": self.max_tokens,
+                },
+            }
+            if self.bound_tools:
+                payload["tools"] = self.bound_tools
             return payload
 
         payload = {
@@ -686,8 +851,6 @@ class JaloraChatModel(BaseChatModel):
             "reasoner" in model_lower or "r1" in model_lower
         ):
             payload["reasoning_effort"] = s.default_reasoning_effort
-        if self.spec.name == "ollama":
-            payload["options"] = self._ollama_options()
         if stream:
             payload["stream_options"] = {"include_usage": True}
         if self.bound_tools:
@@ -698,22 +861,27 @@ class JaloraChatModel(BaseChatModel):
         """Context window for the current model, scaled by its memory tier so
         the heavy model gets a long window while the survival model stays
         small and fast. Unknown names get the mid-tier window."""
-        from app.services import ollama_memory
-
-        tiers = ollama_memory.model_tiers()
-        for i, tier in enumerate(tiers):
-            if self.model_name == tier:
-                return (
-                    s.ollama_num_ctx_heavy,
-                    s.ollama_num_ctx_mid,
-                    s.ollama_num_ctx_light,
-                    s.ollama_num_ctx_survival,
-                )[i]
+        tiers = (
+            s.ollama_model,
+            s.ollama_mid_model,
+            s.ollama_light_model or s.ollama_model,
+            s.ollama_survival_model,
+        )
+        matching_tiers = [
+            index for index, name in enumerate(tiers)
+            if name and name == self.model_name
+        ]
+        if matching_tiers:
+            return (
+                s.ollama_num_ctx_heavy,
+                s.ollama_num_ctx_mid,
+                s.ollama_num_ctx_light,
+                s.ollama_num_ctx_survival,
+            )[matching_tiers[-1]]
         return s.ollama_num_ctx_mid
 
     def _ollama_options(self) -> dict[str, Any]:
-        """Ollama-native sampler options (passed through the OpenAI-compatible
-        endpoint's `options` field). Tuned for the small local models."""
+        """Return native Ollama sampler options tuned for local models."""
         from app.config import get_settings
 
         s = get_settings()
@@ -743,9 +911,14 @@ class JaloraChatModel(BaseChatModel):
         **kwargs: Any,
     ) -> ChatResult:
         payload = self._payload(messages, stream=False)
-        url = self._url("chat/completions") if self.spec.api_style == "openai" else f"{self.spec.base_url}/v1/messages"
+        if self.spec.api_style == "ollama":
+            url = f"{self.spec.base_url.rstrip('/')}/api/chat"
+        elif self.spec.api_style == "openai":
+            url = self._url("chat/completions")
+        else:
+            url = f"{self.spec.base_url}/v1/messages"
         attempts = self._ollama_attempt_models(payload.get("model", ""))
-        client = get_sync_client()
+        client = self._request_sync_client()
         for attempt, model in enumerate(attempts):
             attempt_payload = dict(payload, model=model)
             response = client.post(
@@ -756,17 +929,22 @@ class JaloraChatModel(BaseChatModel):
                 if self._retryable_ollama(body) and attempt < len(attempts) - 1:
                     self._ollama_fallback_sync(model)
                     continue
-                response.raise_for_status()
+                raise self._provider_error(
+                    response.status_code, response.headers.get("Retry-After")
+                )
             data = response.json()
             break
 
-        if self.spec.api_style == "anthropic":
+        if self.spec.api_style == "ollama":
+            ai = _ollama_message_to_ai(data)
+        elif self.spec.api_style == "anthropic":
             ai = _anthropic_message_to_ai(data)
         else:
             choice = data["choices"][0]
             ai = _openai_message_to_ai({**choice.get("message", {}), "usage": data.get("usage", {}),
                                         "model": data.get("model", "")})
         self._emit_usage(ai)
+        record_success(self.spec.name, self.model_name)
         return ChatResult(generations=[ChatGeneration(message=ai)])
 
     # -- async ---------------------------------------------------------------
@@ -778,9 +956,14 @@ class JaloraChatModel(BaseChatModel):
         **kwargs: Any,
     ) -> ChatResult:
         payload = self._payload(messages, stream=False)
-        url = self._url("chat/completions") if self.spec.api_style == "openai" else f"{self.spec.base_url}/v1/messages"
+        if self.spec.api_style == "ollama":
+            url = f"{self.spec.base_url.rstrip('/')}/api/chat"
+        elif self.spec.api_style == "openai":
+            url = self._url("chat/completions")
+        else:
+            url = f"{self.spec.base_url}/v1/messages"
         attempts = self._ollama_attempt_models(payload.get("model", ""))
-        client = get_async_client()
+        client = self._request_async_client()
         for attempt, model in enumerate(attempts):
             attempt_payload = dict(payload, model=model)
             response = await client.post(
@@ -791,17 +974,22 @@ class JaloraChatModel(BaseChatModel):
                 if self._retryable_ollama(body) and attempt < len(attempts) - 1:
                     await self._ollama_fallback(model)
                     continue
-                response.raise_for_status()
+                raise self._provider_error(
+                    response.status_code, response.headers.get("Retry-After")
+                )
             data = response.json()
             break
 
-        if self.spec.api_style == "anthropic":
+        if self.spec.api_style == "ollama":
+            ai = _ollama_message_to_ai(data)
+        elif self.spec.api_style == "anthropic":
             ai = _anthropic_message_to_ai(data)
         else:
             choice = data["choices"][0]
             ai = _openai_message_to_ai({**choice.get("message", {}), "usage": data.get("usage", {}),
                                         "model": data.get("model", "")})
         self._emit_usage(ai)
+        record_success(self.spec.name, self.model_name)
         return ChatResult(generations=[ChatGeneration(message=ai)])
 
     async def _astream(
@@ -815,6 +1003,9 @@ class JaloraChatModel(BaseChatModel):
         if self.spec.api_style == "anthropic":
             async for chunk in self._astream_anthropic(payload):
                 yield chunk
+        elif self.spec.api_style == "ollama":
+            async for chunk in self._astream_ollama(payload):
+                yield chunk
         else:
             async for chunk in self._astream_openai(payload):
                 yield chunk
@@ -824,6 +1015,7 @@ class JaloraChatModel(BaseChatModel):
 
     def _emit_usage(self, ai: AIMessage) -> None:
         usage = (ai.response_metadata or {}).get("token_usage", {})
+        logger.info("provider request completed: %s/%s", self.spec.name, self.model_name)
         emit("usage", {
             "provider": self.spec.name,
             "model": self.model_name,
@@ -842,11 +1034,23 @@ class JaloraChatModel(BaseChatModel):
         providers always get exactly one attempt."""
         if self.spec.name != "ollama":
             return [current] if current else []
-        from app.services import ollama_memory
-        tiers = ollama_memory.model_tiers()
-        if current in tiers:
-            return tiers[tiers.index(current):]
-        return [current] if current else tiers
+        s = get_settings()
+        configured_tiers = [
+            s.ollama_model,
+            s.ollama_mid_model,
+            s.ollama_light_model or s.ollama_model,
+            s.ollama_survival_model,
+        ]
+        configured_tiers = [name for name in configured_tiers if name]
+        if current:
+            matching_tiers = [
+                index for index, name in enumerate(configured_tiers)
+                if name == current
+            ]
+            if not matching_tiers:
+                return [current]
+            configured_tiers = configured_tiers[matching_tiers[-1]:]
+        return list(dict.fromkeys(configured_tiers))
 
     def _retryable_ollama(self, body: str) -> bool:
         """True when an Ollama error is worth retrying on the next lighter
@@ -887,6 +1091,127 @@ class JaloraChatModel(BaseChatModel):
         logger.warning("model fallback: %s", message)
         emit("status", {"message": message, "provider": "ollama"})
 
+    # -- streaming: Ollama native chat --------------------------------------
+    async def _astream_ollama(
+        self, payload: dict[str, Any],
+    ) -> AsyncIterator[ChatGenerationChunk]:
+        text_parts: list[str] = []
+        tool_acc: dict[int, dict[str, Any]] = {}
+        final_usage: dict[str, int] = {}
+        final_model = ""
+        attempts = self._ollama_attempt_models(payload.get("model", ""))
+        client = self._request_async_client()
+
+        for attempt, model in enumerate(attempts):
+            attempt_payload = dict(payload, model=model)
+            async with client.stream(
+                "POST",
+                f"{self.spec.base_url.rstrip('/')}/api/chat",
+                headers=self._headers,
+                json=attempt_payload,
+                timeout=self.timeout,
+            ) as response:
+                if response.status_code >= 400:
+                    body = (await response.aread()).decode("utf-8", "replace")[:800]
+                    if self._retryable_ollama(body) and attempt < len(attempts) - 1:
+                        await self._ollama_fallback(model)
+                        continue
+                    raise self._provider_error(
+                        response.status_code, response.headers.get("Retry-After")
+                    )
+
+                async for line in response.aiter_lines():
+                    if not line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    message = event.get("message") or {}
+                    piece = message.get("content")
+                    if piece:
+                        text_parts.append(piece)
+                        yield ChatGenerationChunk(
+                            message=AIMessageChunk(content=piece)
+                        )
+                    for index, call in enumerate(message.get("tool_calls") or []):
+                        call_index = int(call.get("index", index))
+                        acc = tool_acc.setdefault(call_index, {
+                            "id": "", "name": "", "arguments": "",
+                        })
+                        if call.get("id"):
+                            acc["id"] = call["id"]
+                        function = call.get("function") or {}
+                        if function.get("name"):
+                            acc["name"] = function["name"]
+                        arguments = function.get("arguments")
+                        if isinstance(arguments, dict):
+                            acc["arguments"] = json.dumps(arguments)
+                        elif arguments:
+                            acc["arguments"] += str(arguments)
+                    if event.get("model"):
+                        final_model = event["model"]
+                    if event.get("prompt_eval_count") is not None:
+                        final_usage["prompt_tokens"] = event["prompt_eval_count"]
+                    if event.get("eval_count") is not None:
+                        final_usage["completion_tokens"] = event["eval_count"]
+
+            if not text_parts and not tool_acc and attempt < len(attempts) - 1:
+                logger.warning(
+                    "empty stream from Ollama model %s; trying next model", model
+                )
+                continue
+            break
+
+        complete_calls: list[dict[str, Any]] = []
+        for index in sorted(tool_acc):
+            acc = tool_acc[index]
+            parsed_arguments = _parse_tool_arguments(acc["arguments"] or "{}")
+            base_id = acc["id"] or f"call_{index}"
+            for argument_index, arguments in enumerate(parsed_arguments):
+                complete_calls.append({
+                    "name": acc["name"],
+                    "args": arguments,
+                    "id": _tool_call_id(
+                        base_id, argument_index, len(parsed_arguments)
+                    ),
+                    "type": "tool_call",
+                })
+        if complete_calls:
+            yield ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {
+                            "name": call["name"],
+                            "args": json.dumps(call["args"]),
+                            "id": call["id"],
+                            "index": index,
+                        }
+                        for index, call in enumerate(complete_calls)
+                    ],
+                    response_metadata={"complete_tool_calls": complete_calls},
+                )
+            )
+
+        final_usage.setdefault(
+            "total_tokens",
+            final_usage.get("prompt_tokens", 0)
+            + final_usage.get("completion_tokens", 0),
+        )
+        ai = AIMessage(content="", response_metadata={
+            "token_usage": final_usage,
+            "model": final_model,
+        })
+        self._emit_usage(ai)
+        record_success(self.spec.name, self.model_name)
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(content="", response_metadata={
+                "token_usage": final_usage,
+                "model": final_model,
+            })
+        )
+
     # -- streaming: OpenAI-compatible ---------------------------------------
     async def _astream_openai(self, payload: dict[str, Any]) -> AsyncIterator[ChatGenerationChunk]:
         text_parts: list[str] = []
@@ -896,7 +1221,7 @@ class JaloraChatModel(BaseChatModel):
         final_model = ""
         url = self._url("chat/completions")
         attempts = self._ollama_attempt_models(payload.get("model", ""))
-        client = get_async_client()
+        client = self._request_async_client()
 
         for attempt, model in enumerate(attempts):
             attempt_payload = dict(payload, model=model)
@@ -928,8 +1253,9 @@ class JaloraChatModel(BaseChatModel):
                         if self._retryable_ollama(body) and attempt < len(attempts) - 1:
                             await self._ollama_fallback(model)
                             break
-                        raise RuntimeError(
-                            f"{self.spec.name} API error {response.status_code}: {body}"
+                        raise self._provider_error(
+                            response.status_code,
+                            response.headers.get("Retry-After"),
                         )
                     async for line in response.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -1023,6 +1349,7 @@ class JaloraChatModel(BaseChatModel):
             "model": final_model,
         })
         self._emit_usage(ai)
+        record_success(self.spec.name, self.model_name)
 
     # -- streaming: Anthropic -------------------------------------------------
     async def _astream_anthropic(self, payload: dict[str, Any]) -> AsyncIterator[ChatGenerationChunk]:
@@ -1030,14 +1357,16 @@ class JaloraChatModel(BaseChatModel):
         tool_blocks: dict[int, dict[str, Any]] = {}
         usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
 
-        client = get_async_client()
+        client = self._request_async_client()
         async with client.stream(
             "POST", f"{self.spec.base_url}/v1/messages", headers=self._headers,
             json=payload, timeout=self.timeout,
         ) as response:
             if response.status_code >= 400:
-                body = (await response.aread()).decode("utf-8", "replace")[:800]
-                raise RuntimeError(f"anthropic API error {response.status_code}: {body}")
+                await response.aread()
+                raise self._provider_error(
+                    response.status_code, response.headers.get("Retry-After")
+                )
             async for line in response.aiter_lines():
                 if not line.startswith("data:"):
                     continue
@@ -1104,6 +1433,7 @@ class JaloraChatModel(BaseChatModel):
             "total_tokens": usage["input_tokens"] + usage["output_tokens"],
         }})
         self._emit_usage(ai)
+        record_success(self.spec.name, self.model_name)
 
 
 # ---------------------------------------------------------------------------
@@ -1123,41 +1453,96 @@ class ModelRouter:
             return True
         return not spec.requires_key  # ollama: local, keyless
 
-    def is_usable(self, name: str, disabled: Iterable[str] | None = None) -> bool:
+    def is_usable(
+        self,
+        name: str,
+        disabled: Iterable[str] | None = None,
+        *,
+        free_models_only: bool | None = None,
+    ) -> bool:
         """A provider the user can actually route to: configured, and not
         explicitly disconnected in their preferences."""
         if disabled and name in disabled:
             return False
-        return self.is_configured(name)
+        if not self.is_configured(name):
+            return False
+        free_only = (
+            self.settings.free_models_only
+            if free_models_only is None else free_models_only
+        )
+        if not free_only:
+            spec = self.specs[name]
+            models = {
+                spec.default_model,
+                spec.strong_model,
+                *spec.fallback_models,
+            }
+            return any(not is_cooling_down(name, model) for model in models)
+        spec = self.specs[name]
+        if not spec.requires_key:
+            models = {spec.default_model, spec.strong_model, *spec.fallback_models}
+        elif name == "openrouter":
+            models = {
+                model for model in (spec.default_model, spec.strong_model, *spec.fallback_models)
+                if is_free_model(name, model)
+            }
+        else:
+            return False
+        return any(not is_cooling_down(name, model) for model in models)
+
+    def _is_loopback_local_provider(self, name: str) -> bool:
+        if name not in STRICT_PRIVATE_PROVIDER_ORDER:
+            return False
+        try:
+            base_url = self.specs[name].base_url
+        except KeyError:
+            return False
+        return _is_loopback_url(base_url)
+
+    def _priority_names(self) -> list[str]:
+        if self.settings.advanced_llm_router_enabled:
+            return list(AUTO_PRIORITY)
+        return list(dict.fromkeys(
+            [*LEGACY_AUTO_PRIORITY, *(name for name in AUTO_PRIORITY
+                                      if name not in LEGACY_AUTO_PRIORITY)]
+        ))
 
     def configured(self) -> list[str]:
-        return [n for n in AUTO_PRIORITY if self.is_configured(n)]
+        return [n for n in self._priority_names() if self.is_usable(n)]
 
-    def _model_for(self, spec: ProviderSpec, model_override: str | None) -> str:
+    def _model_for(
+        self,
+        spec: ProviderSpec,
+        model_override: str | None,
+        *,
+        free_models_only: bool | None = None,
+    ) -> str:
         """Resolve the concrete model name for a provider.
 
         Ollama is memory-aware: the capable model is used only while free RAM
         is sufficient, otherwise the lightweight model (see
         ``ollama_memory.pick_ollama_model``)."""
+        free_only = (
+            self.settings.free_models_only
+            if free_models_only is None else free_models_only
+        )
         if model_override:
+            if free_only and not is_free_model(spec.name, model_override):
+                raise BadRequestError(
+                    "Free-model-only mode does not allow this model.",
+                    "PAID_MODEL_DISABLED",
+                )
             return model_override
         if spec.name == "ollama":
             from app.services import ollama_memory
             return ollama_memory.pick_ollama_model().model
-        return spec.default_model
-
-    def _model_for_complexity(
-        self,
-        spec: ProviderSpec,
-        model_override: str | None,
-        complexity: str,
-    ) -> str:
-        if model_override:
-            return model_override
-        if spec.name == "ollama":
-            return self._model_for(spec, None)
-        if complexity == "complex":
-            return _complex_model_for_provider(spec.name) or spec.strong_model
+        if free_only and spec.name == "openrouter":
+            free_candidates = [
+                model for model in (spec.default_model, *spec.fallback_models)
+                if is_free_model(spec.name, model)
+            ]
+            if free_candidates:
+                return free_candidates[0]
         return spec.default_model
 
     def route(
@@ -1167,69 +1552,126 @@ class ModelRouter:
         complexity: str = "auto",
         modality: str = "text",
         prefer_private: bool = False,
+        require_private: bool = False,
         provider_override: str | None = None,
         model_override: str | None = None,
         disabled: Iterable[str] | None = None,
+        free_models_only: bool | None = None,
     ) -> TaskRoute:
         disabled = set(disabled or ())
-        if complexity == "auto":
-            complexity = estimate_complexity(message)
+        free_only = (
+            self.settings.free_models_only
+            if free_models_only is None else free_models_only
+        )
+        if require_private:
+            if provider_override and provider_override not in STRICT_PRIVATE_PROVIDER_ORDER:
+                raise BadRequestError(
+                    "The selected provider is not allowed in local-only mode.",
+                    "LOCAL_ONLY_PROVIDER_REQUIRED",
+                )
+            private_order = (
+                [provider_override]
+                if provider_override else list(STRICT_PRIVATE_PROVIDER_ORDER)
+            )
+            private_order.extend(
+                name for name in STRICT_PRIVATE_PROVIDER_ORDER
+                if name not in private_order
+            )
+            chosen_name = next((
+                name for name in private_order
+                if self._is_loopback_local_provider(name)
+                and self.is_usable(
+                    name, disabled, free_models_only=free_only,
+                )
+            ), None)
+            if chosen_name is None:
+                raise ServiceUnavailableError(
+                    "No usable loopback-hosted local AI provider is available.",
+                    "LOCAL_MODEL_UNAVAILABLE",
+                )
+            spec = self.specs[chosen_name]
+            if complexity == "auto":
+                complexity = estimate_complexity(message)
+            return TaskRoute(
+                spec,
+                self._model_for(
+                    spec, model_override, free_models_only=free_only,
+                ),
+                f"local-only ({complexity}, {modality})",
+            )
 
         if provider_override:
             if provider_override not in self.specs:
                 raise BadRequestError(f"Unknown provider '{provider_override}'.", "UNKNOWN_PROVIDER")
             # A disabled or unconfigured preference is a soft hint: silently
             # fall through to auto-routing instead of failing the turn.
-            if self.is_usable(provider_override, disabled):
+            if self.is_usable(provider_override, disabled, free_models_only=free_only):
                 spec = self.specs[provider_override]
                 return TaskRoute(
                     spec,
-                    self._model_for_complexity(spec, model_override, complexity),
+                    self._model_for(spec, model_override, free_models_only=free_only),
                     "user override",
                 )
 
         if self.settings.default_provider != "auto":
-            if self.is_usable(self.settings.default_provider, disabled):
+            if self.is_usable(
+                self.settings.default_provider, disabled, free_models_only=free_only
+            ):
                 spec = self.specs[self.settings.default_provider]
-                model = self._model_for_complexity(spec, model_override, complexity)
+                model = self._model_for(
+                    spec, model_override, free_models_only=free_only
+                )
                 return TaskRoute(spec, model, "configured default provider")
 
-        local_opt_in = (
-            prefer_private
-            or provider_override in LOCAL_AUTO_PROVIDERS
-            or self.settings.default_provider in LOCAL_AUTO_PROVIDERS
-        )
-        pool = PRIVATE_PRIORITY if prefer_private else [
-            name for name in AUTO_PRIORITY
-            if local_opt_in or name not in LOCAL_AUTO_PROVIDERS
-        ]
-        chosen_name = next((n for n in pool if self.is_usable(n, disabled)), None)
+        priority = self._priority_names()
+        pool = PRIVATE_PRIORITY if prefer_private else priority
+        chosen_name = next((
+            n for n in pool
+            if self.is_usable(n, disabled, free_models_only=free_only)
+        ), None)
         if chosen_name is None:
             # fall back to any configured provider outside the pool
-            chosen_name = next(
-                (
-                    n for n in AUTO_PRIORITY
-                    if (local_opt_in or n not in LOCAL_AUTO_PROVIDERS)
-                    and self.is_usable(n, disabled)
-                ),
-                None,
-            )
+            chosen_name = next((
+                n for n in priority
+                if self.is_usable(n, disabled, free_models_only=free_only)
+            ), None)
         if chosen_name is None:
             raise ModelNotConfiguredError()
 
         spec = self.specs[chosen_name]
+        if complexity == "auto":
+            complexity = estimate_complexity(message)
+
         if modality == "image":
             # vision-capable providers first; keep the chosen one when it is vision-capable
-            vision_order = ["openai", "anthropic", "google"]
-            if local_opt_in:
-                vision_order.append("ollama")
+            vision_order = ["openai", "anthropic", "google", "ollama"]
             if chosen_name not in vision_order:
                 for name in vision_order:
-                    if self.is_usable(name, disabled):
+                    if self.is_usable(name, disabled, free_models_only=free_only):
                         spec = self.specs[name]
                         break
 
-        model = self._model_for_complexity(spec, model_override, complexity)
+        if free_only:
+            model = self._model_for(
+                spec, model_override, free_models_only=free_only
+            )
+        elif chosen_name == "ollama":
+            model = self._model_for(spec, model_override)
+        else:
+            model = model_override or (
+                spec.strong_model if complexity == "complex" else spec.default_model
+            )
+        if not model_override and is_cooling_down(chosen_name, model):
+            alternates = [
+                candidate for candidate in spec.fallback_models
+                if (
+                    not free_only
+                    or is_free_model(chosen_name, candidate)
+                )
+                and not is_cooling_down(chosen_name, candidate)
+            ]
+            if alternates:
+                model = alternates[0]
         return TaskRoute(spec, model, f"auto ({complexity}, {modality})")
 
     def get_model(self, route: TaskRoute) -> JaloraChatModel:
@@ -1242,10 +1684,12 @@ class ModelRouter:
         complexity: str = "auto",
         modality: str = "text",
         prefer_private: bool = False,
+        require_private: bool = False,
         provider_override: str | None = None,
         model_override: str | None = None,
         disabled: Iterable[str] | None = None,
         ollama_first: bool = False,
+        free_models_only: bool | None = None,
     ) -> list[TaskRoute]:
         """Ordered candidate routes for graceful cross-provider fallback.
 
@@ -1257,43 +1701,82 @@ class ModelRouter:
         provider.
         """
         disabled = set(disabled or ())
-        if complexity == "auto":
-            complexity = estimate_complexity(message)
-        local_opt_in = (
-            prefer_private
-            or ollama_first
-            or provider_override in LOCAL_AUTO_PROVIDERS
-            or self.settings.default_provider in LOCAL_AUTO_PROVIDERS
+        free_only = (
+            self.settings.free_models_only
+            if free_models_only is None else free_models_only
         )
         order: list[str] = []
 
         def _add(name: str | None) -> None:
-            if name and name not in order and self.is_usable(name, disabled):
+            if name and name not in order and self.is_usable(
+                name, disabled, free_models_only=free_only
+            ):
                 order.append(name)
 
-        _add(provider_override)
-        if self.settings.default_provider != "auto":
-            _add(self.settings.default_provider)
-        base = list(PRIVATE_PRIORITY if prefer_private else AUTO_PRIORITY)
-        if not local_opt_in:
-            base = [name for name in base if name not in LOCAL_AUTO_PROVIDERS]
-        pool = (["ollama"] + [n for n in base if n != "ollama"]) if ollama_first else base
-        for name in pool:
-            _add(name)
-        for name in AUTO_PRIORITY:
-            if local_opt_in or name not in LOCAL_AUTO_PROVIDERS:
+        priority = self._priority_names()
+        if require_private:
+            if provider_override and provider_override not in STRICT_PRIVATE_PROVIDER_ORDER:
+                raise BadRequestError(
+                    "The selected provider is not allowed in local-only mode.",
+                    "LOCAL_ONLY_PROVIDER_REQUIRED",
+                )
+            private_order = (
+                [provider_override]
+                if provider_override else list(STRICT_PRIVATE_PROVIDER_ORDER)
+            )
+            private_order.extend(
+                name for name in STRICT_PRIVATE_PROVIDER_ORDER
+                if name not in private_order
+            )
+            if ollama_first:
+                private_order.sort(key=lambda name: name != "ollama")
+            for name in private_order:
+                if self._is_loopback_local_provider(name):
+                    _add(name)
+        else:
+            _add(provider_override)
+            if self.settings.default_provider != "auto":
+                _add(self.settings.default_provider)
+            base = list(PRIVATE_PRIORITY if prefer_private else priority)
+            pool = (
+                ["ollama"] + [n for n in base if n != "ollama"]
+                if ollama_first else base
+            )
+            for name in pool:
+                _add(name)
+            for name in priority:
                 _add(name)
 
-        return [
-            TaskRoute(
-                self.specs[name],
-                self._model_for_complexity(
-                    self.specs[name], model_override, complexity
-                ),
-                f"chain:{name}",
+        if complexity == "auto":
+            complexity = estimate_complexity(message)
+
+        routes: list[TaskRoute] = []
+        for name in order:
+            spec = self.specs[name]
+            if model_override:
+                models = [self._model_for(spec, model_override)]
+            elif name == "ollama":
+                models = [self._model_for(spec, None, free_models_only=free_only)]
+            else:
+                primary = (
+                    spec.strong_model if complexity == "complex"
+                    else spec.default_model
+                )
+                models = [primary, *spec.fallback_models]
+                if free_only:
+                    models = [
+                        model for model in models
+                        if is_free_model(name, model)
+                    ]
+            for model in dict.fromkeys(models):
+                if not is_cooling_down(name, model):
+                    routes.append(TaskRoute(spec, model, f"chain:{name}"))
+        if require_private and not routes:
+            raise ServiceUnavailableError(
+                "No usable loopback-hosted local AI provider is available.",
+                "LOCAL_MODEL_UNAVAILABLE",
             )
-            for name in order
-        ]
+        return routes
 
     async def stream_with_fallback(
         self,
@@ -1301,6 +1784,7 @@ class ModelRouter:
         *,
         tools: list[Any] | None = None,
         ollama_first: bool = False,
+        require_private: bool = False,
         disabled: Iterable[str] | None = None,
     ) -> AsyncIterator[Any]:
         """Stream text chunks from the first provider that succeeds.
@@ -1310,7 +1794,11 @@ class ModelRouter:
         provider's error is re-raised only when every candidate fails. Tools, when
         given, are bound via LangChain's ``bind_tools`` on each candidate.
         """
-        chain = self.route_chain(ollama_first=ollama_first, disabled=disabled)
+        chain = self.route_chain(
+            ollama_first=ollama_first,
+            require_private=require_private,
+            disabled=disabled,
+        )
         if not chain:
             raise BadRequestError("No chat provider is configured.", "NO_PROVIDER")
         last_error: Exception | None = None
@@ -1344,7 +1832,11 @@ class ModelRouter:
             choice = om.pick_ollama_model()
             free_gb = om.available_memory_gb()
             try:
-                client = get_async_client()
+                client = (
+                    get_local_async_client()
+                    if _is_loopback_url(self.settings.ollama_base_url)
+                    else get_async_client()
+                )
                 resp = await client.get(
                     f"{self.settings.ollama_base_url}/api/tags", timeout=3.0,
                 )
@@ -1359,7 +1851,11 @@ class ModelRouter:
                 }
             except Exception as exc:  # noqa: BLE001
                 return {"available": False, "detail": f"ollama unreachable ({type(exc).__name__})"}
-        return {"available": True, "detail": "api key present"}
+        return {
+            "available": None,
+            "detail": "API key present; live generation probe not performed",
+            "live_probe": False,
+        }
 
 
 _router: ModelRouter | None = None

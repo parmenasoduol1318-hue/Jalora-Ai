@@ -47,6 +47,8 @@ def upgrade() -> None:
         existing_type=sa.Text(),
         existing_nullable=False,
     )
+    if bool(getattr(op.get_context(), "as_sql", False)):
+        return
     commands = sa.Table(
         "device_remote_commands",
         sa.MetaData(),
@@ -73,6 +75,15 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if bool(getattr(op.get_context(), "as_sql", False)):
+        op.alter_column(
+            "device_remote_commands",
+            "target_url",
+            new_column_name="query",
+            existing_type=sa.Text(),
+            existing_nullable=False,
+        )
+        return
     commands = sa.Table(
         "device_remote_commands",
         sa.MetaData(),

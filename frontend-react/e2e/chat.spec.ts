@@ -25,77 +25,346 @@ test.describe('Chat & streaming', () => {
     );
   });
 
-  test('shows only live device progress correlated to the active task and run', async ({
+  test('shows when a calculation uses the direct SymPy path', async ({
     authenticatedPage,
   }) => {
-    const currentRun = { run_id: 'run-phone-current', task_id: 'task-phone-current' };
-    const events = [
-      { type: 'meta', ...currentRun },
-      {
-        type: 'device_progress',
-        stage: 'action_verified',
-        run_id: 'run-phone-stale',
-        task_id: 'task-phone-stale',
-        command_id: 'command-stale',
-      },
-      {
-        type: 'device_progress',
-        stage: 'command_delivery_pending',
-        ...currentRun,
-        command_id: 'command-current',
-        device_id: 'phone-current',
-      },
-      {
-        type: 'device_progress',
-        stage: 'device_received',
-        ...currentRun,
-        command_id: 'command-current',
-        device_id: 'phone-current',
-        screen_image_data_url: 'data:image/jpeg;base64,AA==',
-      },
-      {
-        type: 'device_progress',
-        stage: 'workflow_action_started',
-        ...currentRun,
-        tool_call_id: 'call-current',
-        device_id: 'phone-current',
-        action: 'inspect_screen',
-        workflow_step: 1,
-      },
-      {
-        type: 'device_progress',
-        stage: 'workflow_action_started',
-        ...currentRun,
-        tool_call_id: 'call-current',
-        device_id: 'phone-current',
-        action: 'inspect_screen',
-        workflow_step: 2,
-      },
-    ];
     await authenticatedPage.route('**/api/chat', async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'text/event-stream',
-        body: events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''),
+        body: [
+          'event: math_fast_path',
+          'data: {"type":"math_fast_path","method":"sympy","intent":"arithmetic"}',
+          '',
+          'event: done',
+          'data: {"type":"done","success":true,"reply":"2 + 2 = 4.","intent":"math","sources":[]}',
+          '',
+          '',
+        ].join('\n'),
       });
     });
 
-    await authenticatedPage.locator('#composer').fill('Open WhatsApp');
+    await authenticatedPage.locator('#composer').fill('2+2');
     await authenticatedPage.locator('#composer').press('Enter');
 
-    const progress = authenticatedPage.locator('.device-progress-events');
-    await expect(progress).toContainText(
-      'Command offered to the phone; waiting for its acknowledgement.',
+    await expect(authenticatedPage.locator('.msg.assistant')).toContainText('2 + 2 = 4.');
+    await expect(authenticatedPage.locator('.msg.assistant [role="status"]'))
+      .toContainText('Using SymPy for the calculation');
+  });
+
+  test('restores attached media when reopening conversation history', async ({
+    authenticatedPage,
+  }) => {
+    const conversation = await authenticatedPage.evaluate(async () => {
+      const response = await fetch('/api/conversations', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${localStorage.getItem('jalora_token')}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ title: 'Conversation image history E2E' }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      return await response.json() as { id: string };
+    });
+    const userFilesUrl = `/api/artifacts/${'a'.repeat(32)}/media`;
+    const documentUrl = `/api/documents/${'b'.repeat(32)}/file`;
+    await authenticatedPage.route(
+      `**/api/conversations/${conversation.id}/messages`,
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify([{
+            id: 'history-image',
+            role: 'user',
+            content: 'What is in this picture?',
+            meta: {
+              attachments: [
+                {
+                  id: 'history-image',
+                  name: 'picture.png',
+                  kind: 'image',
+                  mime_type: 'image/png',
+                  url: `${userFilesUrl}/history-image.png`,
+                },
+                {
+                  id: 'history-audio',
+                  name: 'memo.mp3',
+                  kind: 'audio',
+                  mime_type: 'audio/mpeg',
+                  url: `${userFilesUrl}/history-audio.mp3`,
+                },
+                {
+                  id: 'history-video',
+                  name: 'clip.mp4',
+                  kind: 'video',
+                  mime_type: 'video/mp4',
+                  url: `${userFilesUrl}/history-video.mp4`,
+                },
+                {
+                  id: 'history-document',
+                  name: 'notes.txt',
+                  kind: 'document',
+                  mime_type: 'text/plain',
+                  url: documentUrl,
+                },
+              ],
+            },
+            created_at: '2026-03-16T12:00:00Z',
+          }]),
+        });
+      },
     );
-    await expect(progress).toContainText(
-      'Phone acknowledged the command; execution is authorized.',
+    await authenticatedPage.route('**/api/artifacts/**', async (route) => {
+      const url = route.request().url();
+      if (url.includes('/history-image.png')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'image/png',
+          body: Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAF'
+            + 'gAI/ScC7AAAAAElFTkSuQmCC',
+            'base64',
+          ),
+        });
+        return;
+      }
+      if (url.includes('/history-audio.mp3')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'audio/mpeg',
+          body: Buffer.alloc(0),
+        });
+        return;
+      }
+      if (url.includes('/history-video.mp4')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'video/mp4',
+          body: Buffer.alloc(0),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await authenticatedPage.getByRole('button', { name: 'History' }).click();
+    await authenticatedPage.locator('#btn-refresh-recents').click();
+    await authenticatedPage.getByRole('button', {
+      name: 'Conversation image history E2E',
+      exact: true,
+    }).click();
+
+    const restoredImage = authenticatedPage.locator('.msg.user .message-attachment-image');
+    await expect(restoredImage).toBeVisible();
+    await expect(restoredImage).toHaveAttribute('src', new RegExp(`${userFilesUrl}/history-image\\.png\\?token=`));
+    await expect(authenticatedPage.locator('.msg.user audio')).toBeVisible();
+    await expect(authenticatedPage.locator('.msg.user video')).toBeVisible();
+    await expect(authenticatedPage.getByRole('link', { name: 'notes.txt' }))
+      .toHaveAttribute('href', new RegExp(`${documentUrl}\\?token=`));
+    await expect(authenticatedPage.getByRole('link', { name: 'notes.txt' }))
+      .toHaveAttribute('download', '');
+  });
+
+  test('persists a conversation language override when reopening the chat', async ({
+    authenticatedPage,
+  }) => {
+    const conversation = await authenticatedPage.evaluate(async () => {
+      const response = await fetch('/api/conversations', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${localStorage.getItem('jalora_token')}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ title: 'Conversation language E2E' }),
+      });
+      if (!response.ok) throw new Error(await response.text());
+      return await response.json() as { id: string };
+    });
+
+    await authenticatedPage.getByRole('button', { name: 'History' }).click();
+    await authenticatedPage.locator('#btn-refresh-recents').click();
+    await authenticatedPage.getByRole('button', {
+      name: 'Conversation language E2E',
+      exact: true,
+    }).click();
+
+    const language = authenticatedPage.getByRole('combobox', {
+      name: "This chat's language",
+    });
+    const saved = authenticatedPage.waitForResponse((response) =>
+      response.url().endsWith(`/api/conversations/${conversation.id}`)
+      && response.request().method() === 'PATCH',
     );
-    await expect(progress).not.toContainText('Phone verified the action.');
-    await expect(progress.locator('.device-progress-screenshot')).toHaveAttribute(
-      'src',
-      'data:image/jpeg;base64,AA==',
+    await language.selectOption('sw');
+    expect((await saved).ok()).toBeTruthy();
+
+    await authenticatedPage.reload();
+    await authenticatedPage.getByRole('button', { name: 'History' }).click();
+    await authenticatedPage.locator('#btn-refresh-recents').click();
+    await authenticatedPage.getByRole('button', {
+      name: 'Conversation language E2E',
+      exact: true,
+    }).click();
+    await expect(language).toHaveValue('sw');
+  });
+
+  test('keeps a completed reply when the SSE connection drops after done', async ({
+    authenticatedPage,
+  }) => {
+    await authenticatedPage.evaluate(() => {
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const requestUrl = typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+        if (new URL(requestUrl, window.location.href).pathname !== '/api/chat') {
+          return originalFetch(input, init);
+        }
+
+        const frame = `data: ${JSON.stringify({
+          type: 'done',
+          success: true,
+          reply: 'The phone action was verified.',
+          intent: 'task',
+          sources: [],
+        })}\n\n`;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(frame));
+            setTimeout(() => controller.error(new TypeError('Failed to fetch')), 50);
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      };
+    });
+
+    await authenticatedPage.locator('#composer').fill('Open an app');
+    await authenticatedPage.locator('#composer').press('Enter');
+
+    await expect(
+      authenticatedPage.getByText('The phone action was verified.', { exact: true }),
+    ).toBeVisible();
+    await expect(authenticatedPage.getByText('Failed to fetch', { exact: true })).toHaveCount(0);
+  });
+
+  test('recovers a completed task result after the SSE connection drops before done', async ({
+    authenticatedPage,
+  }) => {
+    await authenticatedPage.route('**/api/tasks/task-recovered', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: 'task-recovered',
+          goal: 'Open an app',
+          status: 'completed',
+          result: 'The saved task receipt verified the app launch.',
+        }),
+      });
+    });
+    await authenticatedPage.evaluate(() => {
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const requestUrl = typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+        if (new URL(requestUrl, window.location.href).pathname !== '/api/chat') {
+          return originalFetch(input, init);
+        }
+
+        const frame = `data: ${JSON.stringify({
+          type: 'meta',
+          run_id: 'run-recovered',
+          task_id: 'task-recovered',
+        })}\n\n`;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(frame));
+            setTimeout(() => controller.error(new TypeError('Failed to fetch')), 50);
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      };
+    });
+
+    await authenticatedPage.locator('#composer').fill('Open an app');
+    await authenticatedPage.locator('#composer').press('Enter');
+
+    await expect(
+      authenticatedPage.getByText(
+        'The saved task receipt verified the app launch.',
+        { exact: true },
+      ),
+    ).toBeVisible();
+    await expect(authenticatedPage.getByText('Failed to fetch', { exact: true })).toHaveCount(0);
+  });
+
+  test('does not claim completion when a recovered task is still running', async ({
+    authenticatedPage,
+  }) => {
+    await authenticatedPage.route('**/api/tasks/task-running', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: 'task-running',
+          goal: 'Open an app',
+          status: 'running',
+          result: null,
+        }),
+      });
+    });
+    await authenticatedPage.evaluate(() => {
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const requestUrl = typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+        if (new URL(requestUrl, window.location.href).pathname !== '/api/chat') {
+          return originalFetch(input, init);
+        }
+
+        const frame = `data: ${JSON.stringify({
+          type: 'meta',
+          run_id: 'run-running',
+          task_id: 'task-running',
+        })}\n\n`;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(frame));
+            setTimeout(() => controller.error(new TypeError('Failed to fetch')), 50);
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      };
+    });
+
+    await authenticatedPage.locator('#composer').fill('Open an app');
+    await authenticatedPage.locator('#composer').press('Enter');
+
+    await expect(authenticatedPage.locator('.msg.assistant')).toContainText(
+      'The chat connection was interrupted, and Jalora could not verify the saved task result. Check Tasks before retrying.',
     );
-    await expect(progress.locator('.device-progress-event')).toHaveCount(4);
+    await expect(
+      authenticatedPage.getByText('The phone action', { exact: false }),
+    ).toHaveCount(0);
   });
 
   test('message input is cleared after sending', async ({ authenticatedPage }) => {
@@ -513,35 +782,28 @@ test.describe('Chat & streaming', () => {
   });
 
   test('invalid saved timezone does not crash chat date rendering', async ({
-    authenticatedPage,
+    authenticatedPage, request,
   }) => {
     const pageErrors: string[] = [];
     authenticatedPage.on('pageerror', error => pageErrors.push(error.message));
-    await authenticatedPage.route('**/api/settings', async route => {
-      await route.fulfill({
+    const token = await authenticatedPage.evaluate(
+      () => localStorage.getItem('jalora_token'),
+    );
+    if (!token) throw new Error('Authenticated test session has no access token.');
+    const storedSettingsResponse = await request.get('/api/settings', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!storedSettingsResponse.ok()) {
+      throw new Error(`Could not load test settings: ${storedSettingsResponse.status()}`);
+    }
+    const settings = await storedSettingsResponse.json();
+    await authenticatedPage.route('**/api/settings', route =>
+      route.fulfill({
         status: 200,
         contentType: 'application/json',
-        json: {
-          autonomy: 0,
-          tool_policies: {},
-          notifications_enabled: false,
-          notification_sound: false,
-          schedule_alerts: true,
-          approval_alerts: true,
-          memory_enabled: true,
-          locale: 'en',
-          voice: { enabled: false, auto_speak: true, continuous: false, voice: '' },
-          tools: [],
-          response_length: 'balanced',
-          tone: 'professional',
-          timezone: 'UTC+3',
-          preferred_provider: 'auto',
-          disabled_providers: [],
-          enabled_local_providers: [],
-          provider_keys: [],
-        },
-      });
-    });
+        body: JSON.stringify({ ...settings, timezone: 'UTC+3' }),
+      }),
+    );
     await authenticatedPage.route('**/api/chat', async route => {
       await route.fulfill({
         status: 200,

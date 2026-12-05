@@ -1,12 +1,14 @@
 import { Fragment, useEffect, useRef, useState } from "react";
-import { api, clearToken, getToken, ApiError, listIdeaProjects, transcribeAudio, uploadDocument, uploadEmailAttachment, uploadMedia, mediaUrl } from "../lib/api";
-import { approvalDescription } from "../lib/approvalDescription";
+import {
+  api, authenticatedFetch, clearToken, ApiError, transcribeAudio,
+  uploadDocument, uploadEmailAttachment, uploadMedia, mediaUrl,
+} from "../lib/api";
 import { errorMessage, friendlyError } from "../lib/errors";
 import { resolveTimeZone } from "../lib/timezone";
 import { toolDetailText } from "../lib/toolDetail";
 import type {
-  ApprovalInfo, AppSettings, Artifact, BrowserStatus, ChatMessage, ChatResponse, IdeaProject,
-  CallResult, CitationRef, DiagramRef, OllamaRouteEvent, PlanStep, SourceRef, User, VoiceSettings,
+  ApprovalInfo, AppSettings, Artifact, BrowserStatus, ChatMessage, ChatResponse,
+  CallResult, ChatAttachment, CitationRef, DiagramRef, OllamaRouteEvent, PlanStep, SourceRef, Task, User, VoiceSettings,
 } from "../lib/types";
 import {
   createRecognizer, readRecognition, recordUntilStopped, speak, stopSpeaking,
@@ -49,131 +51,87 @@ interface ChatPlan {
 interface UiMessage {
   role: "user" | "assistant";
   text: string;
+  attachments?: ChatAttachment[];
   finalized?: boolean;
   error?: boolean;
-  progress?: string;
+  waitingLong?: boolean;
   tools?: ToolChip[];
   sources?: SourceRef[];
   intent?: string;
   agentic?: boolean;
   plan?: ChatPlan;
-  deviceEvents?: Array<{
-    key: string;
-    label: string;
-    latencyMs?: number;
-    screenshotDataUrl?: string;
-  }>;
   artifacts?: Artifact[];
   citations?: CitationRef[];
   diagrams?: DiagramRef[];
+  mathFastPath?: boolean;
   created_at?: string;
 }
+
+const savedAttachments = (meta: Record<string, unknown> | undefined): ChatAttachment[] => {
+  const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : undefined;
+  const saved = meta?.attachments;
+  if (Array.isArray(saved)) {
+    const attachments = saved.flatMap((value, index) => {
+      const item = asRecord(value);
+      const kind = item?.kind;
+      if (
+        !item
+        || typeof item.id !== "string"
+        || typeof item.name !== "string"
+        || !["image", "audio", "video", "document"].includes(String(kind))
+      ) return [];
+      const url = typeof item.url === "string" && (
+        item.url.startsWith("/api/artifacts/")
+        || /^\/api\/documents\/[A-Za-z0-9_-]+\/file$/.test(item.url)
+      ) ? item.url : undefined;
+      return [{
+        id: item.id || `attachment-${index}`,
+        name: item.name,
+        kind: kind as ChatAttachment["kind"],
+        mime_type: typeof item.mime_type === "string" ? item.mime_type : undefined,
+        url,
+      }];
+    });
+    if (attachments.length > 0) return attachments;
+  }
+
+  const serialized = asRecord(meta?.lc);
+  const data = asRecord(serialized?.data);
+  if (!Array.isArray(data?.content)) return [];
+  return data.content.flatMap((block, index) => {
+    const item = asRecord(block);
+    if (item?.type !== "image_url") return [];
+    const imageUrl = item.image_url;
+    const url = typeof imageUrl === "string"
+      ? imageUrl
+      : asRecord(imageUrl)?.url;
+    return typeof url === "string"
+      && /^data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=\r\n]+$/i.test(url)
+      ? [{
+        id: `legacy-image-${index}`,
+        name: "Attached image",
+        kind: "image" as const,
+        url,
+      }]
+      : [];
+  });
+};
 
 const STEP_ICON: Record<string, string> = {
   pending: "○", active: "◐", done: "✓", failed: "✗", skipped: "⊘",
 };
 
 const RECOGNIZED_TOOLS: Record<string, string> = {
-  discover_available_device_capabilities: "checkingDevice",
   search_web: "webSearching",
   browse_page: "browsingPage",
   open_url: "openingPage",
-  request_remote_url: "openingPage",
-  close_local_app: "closingApp",
-  close_paired_android_app: "returningHome",
-  get_remote_device_action_status: "checkingActionResult",
-  inspect_local_app: "readingScreen",
-  open_registered_local_app: "openingApp",
-  open_youtube: "openingPage",
-  request_remote_android_url: "openingOnPhone",
-  request_remote_windows_action: "controllingComputer",
-  click_local_app_control: "interactingWithApp",
-  type_local_app_text: "typingInApp",
-  press_local_app_key: "usingAppKeyboard",
-  request_remote_android_action: "controllingPhone",
-  send_whatsapp_message: "sendingWhatsAppMessage",
-};
-
-const DEVICE_PROGRESS_LABELS: Record<string, string> = {
-  device_online: "phoneCommandPollRecent",
-  device_offline: "phoneOffline",
-  device_poll_unavailable: "phoneCommandPollUnavailable",
-  command_queued: "phoneCommandQueued",
-  command_delivery_pending: "phoneCommandDeliveryPending",
-  device_received: "phoneCommandAcknowledged",
-  action_executing: "phoneActionExecuting",
-  action_verified: "phoneActionVerified",
-  action_failed: "phoneActionFailed",
-  action_unconfirmed: "phoneActionUnconfirmed",
-  action_cancelled: "phoneActionCancelled",
-  phone_text_entered: "phoneTextEntered",
-  whatsapp_draft_verified: "whatsappDraftVerified",
-  whatsapp_send_approved: "whatsappSendApproved",
-  whatsapp_message_submitted: "whatsappMessageSubmitted",
-  workflow_action_started: "phoneActionExecuting",
-  workflow_action_verified: "phoneActionVerified",
-  workflow_action_failed: "phoneActionFailed",
 };
 
 const toolLabel = (name: string, t: (k: string) => string): string =>
   RECOGNIZED_TOOLS[name] ? t(RECOGNIZED_TOOLS[name]) : name;
-
-const ANDROID_ACTION_ACTIVITY: Record<string, string> = {
-  launch_app: "openingApp",
-  inspect_screen: "readingScreen",
-  capture_screenshot: "readingScreen",
-  identify_controls: "readingScreen",
-  open_search: "interactingWithPhone",
-  search_contact: "typingOnPhone",
-  verify_search: "readingScreen",
-  open_conversation: "interactingWithPhone",
-  verify_conversation: "readingScreen",
-  focus_composer: "interactingWithPhone",
-  verify_composer: "readingScreen",
-  type_message: "typingOnPhone",
-  verify_draft: "readingScreen",
-  "android.screen.inspect": "readingScreen",
-  "android.screen.click": "interactingWithPhone",
-  "android.screen.tap": "interactingWithPhone",
-  "android.screen.long_press": "interactingWithPhone",
-  "android.screen.scroll": "scrollingPhone",
-  "android.screen.swipe": "scrollingPhone",
-  "android.screen.type": "typingOnPhone",
-  "android.screen.key": "usingPhoneKeyboard",
-  "android.screen.back": "navigatingPhone",
-  "android.screen.home": "returningHome",
-  "android.screen.notifications": "checkingNotifications",
-  "android.screen.quick_settings": "openingPhoneSettings",
-  "android.screen.app_switcher": "navigatingPhone",
-  "android.screen.set_brightness": "adjustingPhoneBrightness",
-};
-
-const toolActivityLabel = (
-  name: string,
-  args: Record<string, unknown>,
-  t: (k: string) => string,
-): string => {
-  const action = typeof args.action === "string" ? args.action : "";
-  const launchesAndroidApp = name === "request_remote_android_action"
-    && ["android.app.launch", "android.launcher.open"].includes(action);
-  if (
-    name === "open_paired_android_app"
-    || name === "open_local_app"
-    || launchesAndroidApp
-  ) {
-    const rawAppName = typeof args.app_name === "string" ? args.app_name.trim() : "";
-    const appName = rawAppName.length <= 40 && !/[\u0000-\u001f\u007f]/.test(rawAppName)
-      ? rawAppName
-      : "";
-    return appName ? `${t("opening")} ${appName}…` : t("openingApp");
-  }
-  if (name === "request_remote_android_action") {
-    const activityKey = ANDROID_ACTION_ACTIVITY[action];
-    if (activityKey) return t(activityKey);
-  }
-  const label = toolLabel(name, t);
-  return label.endsWith("…") ? label : `${label}…`;
-};
 
 interface EmailTaskResult {
   status: string;
@@ -234,6 +192,8 @@ interface Props {
   onRamRoute?: (event: OllamaRouteEvent | null) => void;
   onOpenRun?: (runId: string) => void;
 }
+
+type ConversationLocale = "en" | "sw";
 
 /* Fix #4: Specialised rendering for send_email approvals. Instead of showing
    raw JSON, this renders a friendly TO / SUBJECT / MESSAGE card that matches
@@ -405,6 +365,9 @@ export function ChatView({
   const [timezone, setTimezone] = useState("Africa/Nairobi");
   const displayTimezone = resolveTimeZone(timezone);
   const [input, setInput] = useState("");
+  const [conversationLocale, setConversationLocale] = useState<ConversationLocale | null>(null);
+  const [conversationLocaleLoading, setConversationLocaleLoading] = useState(false);
+  const [conversationLocaleSaving, setConversationLocaleSaving] = useState(false);
   const [editingPromptIndex, setEditingPromptIndex] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [model, setModel] = useState("");
@@ -416,8 +379,6 @@ export function ChatView({
   const [showWorking, setShowWorking] = useState<boolean>(
     () => localStorage.getItem("jalora_show_working") !== "false",
   );
-  const [ideaProjects, setIdeaProjects] = useState<IdeaProject[]>([]);
-  const [ideaProjectId, setIdeaProjectId] = useState("");
   const [approval, setApproval] = useState<ApprovalInfo | null>(null);
   const [approvalDraft, setApprovalDraft] = useState<Record<string, unknown> | null>(null);
   const [approvalDraftSaving, setApprovalDraftSaving] = useState(false);
@@ -603,7 +564,13 @@ export function ChatView({
         setMessages(
           msgs
             .filter((m) => m.role !== "tool")
-            .map((m) => ({ role: m.role as "user" | "assistant", text: m.content, finalized: true, created_at: m.created_at })),
+            .map((m) => ({
+              role: m.role as "user" | "assistant",
+              text: m.content,
+              attachments: m.role === "user" ? savedAttachments(m.meta) : [],
+              finalized: true,
+              created_at: m.created_at,
+            })),
         );
       } catch {
         /* ignore — chat stays usable */
@@ -611,6 +578,53 @@ export function ChatView({
     })();
     return () => { cancelled = true; };
   }, [active?.id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setConversationLocale(null);
+    setConversationLocaleLoading(Boolean(active?.id));
+    if (!active?.id) return () => { cancelled = true; };
+    api<{ locale_override: ConversationLocale | null }>(
+      `/api/conversations/${active.id}`,
+    )
+      .then((conversation) => {
+        if (!cancelled) setConversationLocale(conversation.locale_override);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          onToast(
+            `${t("conversationLanguageLoadFailed")} ${(err as Error).message}`,
+            true,
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setConversationLocaleLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [active?.id, onToast, t]);
+
+  const changeConversationLocale = async (value: string) => {
+    if (!active?.id) return;
+    const nextLocale = value === "en" || value === "sw" ? value : null;
+    const previousLocale = conversationLocale;
+    setConversationLocale(nextLocale);
+    setConversationLocaleSaving(true);
+    try {
+      await api(`/api/conversations/${active.id}`, {
+        method: "PATCH",
+        body: { locale_override: nextLocale },
+      });
+    } catch (err) {
+      setConversationLocale(previousLocale);
+      onToast(
+        `${t("conversationLanguageSaveFailed")} ${(err as Error).message}`,
+        true,
+      );
+    } finally {
+      setConversationLocaleSaving(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -653,27 +667,6 @@ export function ChatView({
     })();
     return () => { cancelled = true; };
   }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    listIdeaProjects().then((items) => {
-      if (!cancelled) setIdeaProjects(items);
-    }).catch((error: unknown) => {
-      if (!cancelled) onToast(errorMessage(error, t), true);
-    });
-    return () => { cancelled = true; };
-  }, [onToast, t]);
-
-  useEffect(() => {
-    if (!active?.id) {
-      setIdeaProjectId("");
-      return;
-    }
-    const linked = ideaProjects.find((project) =>
-      project.conversation_ids.includes(active.id),
-    );
-    setIdeaProjectId(linked?.id || "");
-  }, [active?.id, ideaProjects]);
 
   useEffect(() => {
     voiceRef.current = voice;
@@ -799,6 +792,12 @@ export function ChatView({
     if (!finalText) return;
     const intentHint = promptAction?.intent;
     const capabilityHint = promptAction?.category;
+    const sentAttachments: ChatAttachment[] = pendingRef.current.map((item) => ({
+      id: item.id,
+      name: item.name,
+      kind: item.kind,
+      url: item.url,
+    }));
     syncPending([]);
     setBusy(true);
     streamingRef.current = true;
@@ -809,7 +808,13 @@ export function ChatView({
     setPromptAction(null);
     setEditingPromptIndex(null);
     const sentAt = new Date().toISOString();
-    const userMsg: UiMessage = { role: "user", text: finalText, finalized: true, created_at: sentAt };
+    const userMsg: UiMessage = {
+      role: "user",
+      text: finalText,
+      attachments: sentAttachments,
+      finalized: true,
+      created_at: sentAt,
+    };
     const replyIdx = messages.length + 1;
     setMessages((prev) => [
       ...prev, userMsg, { role: "assistant", text: "", tools: [], created_at: sentAt },
@@ -817,14 +822,47 @@ export function ChatView({
 
     let liveText = "";
     let streamed = false;
+    let terminalEventSeen = false;
     let terminalReply: string | null = null;
+    let streamTaskId = "";
     runningChip.current.clear();
 
     const finalize = (idx: number, changes: Partial<UiMessage>) => {
       setMessages((prev) => prev.map((m, i) => (i === idx ? { ...m, ...changes } : m)));
     };
 
-    const directEmail = ideaProjectId || media_ids.length || document_ids.length
+    const recoverTaskOutcome = async () => {
+      try {
+        const task = await api<Task>(`/api/tasks/${encodeURIComponent(streamTaskId)}`);
+        if (task.status === "completed" && task.result?.trim()) {
+          finalize(replyIdx, {
+            text: task.result,
+            finalized: true,
+            error: false,
+          });
+        } else if (task.status === "failed" && task.error?.trim()) {
+          finalize(replyIdx, {
+            text: task.error,
+            finalized: true,
+            error: true,
+          });
+        } else {
+          finalize(replyIdx, {
+            text: t("taskOutcomeUnverified"),
+            finalized: true,
+            error: true,
+          });
+        }
+      } catch (recoveryError) {
+        finalize(replyIdx, {
+          text: `${t("taskOutcomeUnverified")} ${errorMessage(recoveryError, t)}`,
+          finalized: true,
+          error: true,
+        });
+      }
+    };
+
+    const directEmail = media_ids.length || document_ids.length
       ? false
       : isDirectEmailRequest(finalText);
     if (directEmail) {
@@ -859,21 +897,21 @@ export function ChatView({
       return;
     }
 
+    const longWaitTimer = window.setTimeout(
+      () => finalize(replyIdx, { waitingLong: true }),
+      30_000,
+    );
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     runRef.current = null;
 
     try {
-      const resp = await fetch("/api/chat", {
+      const resp = await authenticatedFetch("/api/chat", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${getToken()}`,
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: finalText,
           conversation_id: active?.id ?? convIdRef.current ?? null,
-          idea_project_id: ideaProjectId || null,
           stream: true,
           media_ids,
           document_ids,
@@ -917,18 +955,6 @@ export function ChatView({
             const conv = event.conversation_id as string | undefined;
             if (conv && !active?.id) {
               convIdRef.current = conv;
-              if (ideaProjectId) {
-                setIdeaProjects((current) => current.map((project) =>
-                  project.id === ideaProjectId
-                    ? {
-                      ...project,
-                      conversation_ids: project.conversation_ids.includes(conv)
-                        ? project.conversation_ids
-                        : [...project.conversation_ids, conv],
-                    }
-                    : project,
-                ));
-              }
               /* Notify parent so the sidebar shows the new conversation. App.tsx
                  uses a separate chatKey for the ChatView key, so this state
                  update does NOT cause a remount mid-stream. */
@@ -939,6 +965,7 @@ export function ChatView({
               runId: String(event.run_id || ""),
               taskId: String(event.task_id || ""),
             };
+            streamTaskId = String(event.task_id || "");
             onReloadConversations();
             break;
           }
@@ -946,25 +973,21 @@ export function ChatView({
             const tk = (event.text as string) || "";
             if (!streamed) {
               liveText += tk;
-              finalize(replyIdx, { text: liveText, finalized: false, progress: undefined });
+              finalize(replyIdx, { text: liveText, finalized: false });
             }
             break;
           }
           case "tool_start": {
             const name = String(event.name || "tool");
             const callId = String(event.call_id || "");
-            const rawArgs = event.args;
-            const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
-              ? rawArgs as Record<string, unknown>
-              : {};
             setMessages((prev) => prev.map((m, i) => {
               if (i !== replyIdx) return m;
               const tools = [...(m.tools || []), {
-                name, status: "running" as const, label: toolActivityLabel(name, args, t),
+                name, status: "running" as const, label: `${toolLabel(name, t)}…`,
                 call_id: callId || undefined,
               }];
               if (callId) runningChip.current.add(callId);
-              return { ...m, tools, progress: undefined, finalized: false };
+              return { ...m, tools, finalized: false };
             }));
             break;
           }
@@ -981,22 +1004,14 @@ export function ChatView({
                   : (c.name === (event.name as string || "") && c.status === "running");
                 // Coding/exec tools carry full output via `detail`; keep the
                 // chip label short and expose the rest in the expandable feed.
-                const activity = c.label.endsWith("…") ? c.label.slice(0, -1) : c.label;
                 const label = detailText
-                  ? `${activity} ${ok ? "✓" : "✗"}`
-                  : `${activity} ${ok ? "✓" : "✗"}${msg ? ` — ${msg.slice(0, 80)}` : ""}`;
+                  ? `${toolLabel(c.name, t)} ${ok ? "✓" : "✗"}`
+                  : `${toolLabel(c.name, t)} ${ok ? "✓" : "✗"}${msg ? ` — ${msg.slice(0, 80)}` : ""}`;
                 return match
                   ? { ...c, status: ok ? ("ok" as const) : ("fail" as const), detail, label }
                   : c;
               });
-              const hasRunningTool = tools.some((tool) => tool.status === "running");
-              return {
-                ...m,
-                tools,
-                progress: hasRunningTool
-                  ? undefined
-                  : t(ok ? "evaluatingResults" : "checkingActionResult"),
-              };
+              return { ...m, tools };
             }));
             if (callId) runningChip.current.delete(callId);
             break;
@@ -1011,67 +1026,15 @@ export function ChatView({
               finalize(replyIdx, {
                 intent,
                 agentic: intent === "task" || signals.includes("multi_step"),
-                progress: intent === "research" ? t("searchingResearch") : t("planningTask"),
               });
             }
             break;
           }
-          case "status":
-            finalize(replyIdx, { progress: t("switchingModel") });
-            break;
-          case "device_progress": {
-            const activeRun = runRef.current;
-            const runId = String(event.run_id || "");
-            const taskId = String(event.task_id || "");
-            const stage = String(event.stage || "");
-            const action = String(event.action || "");
-            const labelKey = (
-              stage === "workflow_action_started"
-                ? ANDROID_ACTION_ACTIVITY[action]
-                : undefined
-            ) || DEVICE_PROGRESS_LABELS[stage];
-            if (
-              !activeRun?.runId
-              || !activeRun.taskId
-              || runId !== activeRun.runId
-              || taskId !== activeRun.taskId
-              || !labelKey
-            ) {
-              break;
+          case "math_fast_path":
+            if (event.method === "sympy") {
+              finalize(replyIdx, { mathFastPath: true });
             }
-            const commandId = String(event.command_id || "");
-            const toolCallId = String(event.tool_call_id || "");
-            const workflowStep = Number(event.workflow_step);
-            const workflowSuffix = Number.isInteger(workflowStep)
-              ? `:step-${workflowStep}`
-              : "";
-            const key = `${runId}:${taskId}:${commandId || toolCallId || "device"}:${stage}${workflowSuffix}`;
-            const latency = Number(event.latency_ms);
-            const screenshotDataUrl = String(event.screen_image_data_url || "");
-            setMessages((prev) => prev.map((m, i) => {
-              if (i !== replyIdx || m.finalized) return m;
-              const deviceEvents = m.deviceEvents || [];
-              if (deviceEvents.some((item) => item.key === key)) return m;
-              return {
-                ...m,
-                progress: t(labelKey),
-                deviceEvents: [
-                  ...deviceEvents,
-                  {
-                    key,
-                    label: t(labelKey),
-                    ...(Number.isFinite(latency) && latency >= 0
-                      ? { latencyMs: latency }
-                      : {}),
-                    ...(screenshotDataUrl.startsWith("data:image/jpeg;base64,")
-                      ? { screenshotDataUrl }
-                      : {}),
-                  },
-                ],
-              };
-            }));
             break;
-          }
           case "plan": {
             const steps = (event.steps as PlanStep[]) || [];
             const reason = (event.reason as string) || undefined;
@@ -1124,12 +1087,12 @@ export function ChatView({
             break;
           }
           case "done": {
+            terminalEventSeen = true;
             streamed = true;
             terminalReply = String(event.reply || liveText);
             finalize(replyIdx, {
               text: terminalReply,
               finalized: true,
-              progress: undefined,
               created_at: new Date().toISOString(),
               sources: (event.sources as SourceRef[]) || [],
               intent: String(event.intent || "") || undefined,
@@ -1155,13 +1118,13 @@ export function ChatView({
             break;
           }
           case "error": {
+            terminalEventSeen = true;
             const err = event.error as { code?: string; details?: string } | undefined;
             runningChip.current.clear();
             finalize(replyIdx, {
               text: friendlyError(err?.code, err?.details, t),
               finalized: true,
               error: true,
-              progress: undefined,
             });
             break;
           }
@@ -1199,6 +1162,16 @@ export function ChatView({
           text: terminalReply ?? liveText,
           finalized: true,
         });
+      } else if (!terminalEventSeen) {
+        if (streamTaskId) {
+          await recoverTaskOutcome();
+        } else {
+          finalize(replyIdx, {
+            text: t("chatStreamEnded"),
+            finalized: true,
+            error: true,
+          });
+        }
       }
     } catch (err) {
       if ((err as Error)?.name === "AbortError") {
@@ -1207,15 +1180,23 @@ export function ChatView({
             ? `${liveText}\n\n⏹ ${t("stopped")}`
             : `⏹ ${t("stopped")}`,
           finalized: true,
-          progress: undefined,
         });
+      } else if (streamed) {
+        finalize(replyIdx, {
+          text: terminalReply ?? liveText,
+          finalized: true,
+          error: false,
+        });
+      } else if (streamTaskId) {
+        await recoverTaskOutcome();
       } else {
-        const message = errorMessage(err, t);
-        if (!String(message).includes("Invalid JSON")) {
-          finalize(replyIdx, { text: message, finalized: true, error: true, progress: undefined });
-        }
+          const message = errorMessage(err, t);
+          if (!String(message).includes("Invalid JSON")) {
+            finalize(replyIdx, { text: message, finalized: true, error: true });
+          }
       }
     } finally {
+      window.clearTimeout(longWaitTimer);
       abortRef.current = null;
       runRef.current = null;
       runningChip.current.clear();
@@ -1628,7 +1609,22 @@ export function ChatView({
     <>
       <div className="view-header">
         {active?.title && <h2>{active.title}</h2>}
-        {model && <span className="model-badge">{model}</span>}
+        <div className="chat-header-controls">
+          <label className="conversation-language">
+            <span>{t("conversationLanguage")}</span>
+            <select
+              aria-label={t("conversationLanguage")}
+              value={conversationLocale ?? ""}
+              disabled={!active?.id || conversationLocaleLoading || conversationLocaleSaving}
+              onChange={(event) => void changeConversationLocale(event.target.value)}
+            >
+              <option value="">{t("useAccountLanguage")}</option>
+              <option value="en">English</option>
+              <option value="sw">Kiswahili</option>
+            </select>
+          </label>
+          {model && <span className="model-badge">{model}</span>}
+        </div>
       </div>
 
       <div className="msg-list">
@@ -1746,6 +1742,37 @@ export function ChatView({
                         copyLabel={t("copy")}
                         onCopyMath={(source) => void copyMessage(source)}
                       />
+                      {m.role === "user" && m.attachments && m.attachments.length > 0 && (
+                        <div className="message-attachments">
+                          {m.attachments.map((attachment) => {
+                            const url = mediaUrl(attachment.url);
+                            if (attachment.kind === "image" && url) {
+                              return (
+                                <img
+                                  className="message-attachment-image"
+                                  key={attachment.id}
+                                  src={url}
+                                  alt={attachment.name}
+                                />
+                              );
+                            }
+                            if (attachment.kind === "audio" && url) {
+                              return <audio key={attachment.id} controls src={url}>{attachment.name}</audio>;
+                            }
+                            if (attachment.kind === "video" && url) {
+                              return <video className="message-attachment-video" key={attachment.id} controls src={url}>{attachment.name}</video>;
+                            }
+                            if (attachment.kind === "document" && url) {
+                              return <a className="message-attachment-file" key={attachment.id} href={url} download>{attachment.name}</a>;
+                            }
+                            return (
+                              <span className="message-attachment-file" key={attachment.id}>
+                                {attachment.name}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
                       {m.role === "assistant" && Array.isArray(m.diagrams) && m.diagrams.length > 0 && (
                         <div className="diagrams">
                           {m.diagrams.map((d) => (
@@ -1763,6 +1790,12 @@ export function ChatView({
                     <span className="plan-icon">◇</span>
                     <span className="intent-label">{t("intentLabel")}: {m.intent}</span>
                     {m.agentic && <span className="intent-label">{t("agentTasks")}</span>}
+                  </div>
+                )}
+                {m.role === "assistant" && m.mathFastPath && (
+                  <div className="plan-icon-row math-fast-path" role="status">
+                    <span className="plan-icon">∑</span>
+                    <span className="intent-label">{t("mathFastPath")}</span>
                   </div>
                 )}
                 {Array.isArray(m.plan?.steps) && m.plan.steps.length > 0 && (
@@ -1784,43 +1817,14 @@ export function ChatView({
                     )}
                   </div>
                 )}
-                {m.deviceEvents && m.deviceEvents.length > 0 && (
-                  <div
-                    className="device-progress-events"
-                    role="log"
-                    aria-label={t("phoneProgress")}
-                    aria-live="polite"
-                  >
-                    {m.deviceEvents.map((event) => (
-                      <div className="device-progress-event" key={event.key}>
-                        <span className="device-progress-dot" aria-hidden="true">●</span>
-                        <span>{event.label}</span>
-                        {event.latencyMs != null && (
-                          <span className="device-progress-latency">
-                            {event.latencyMs} ms
-                          </span>
-                        )}
-                        {event.screenshotDataUrl && (
-                          <img
-                            className="device-progress-screenshot"
-                            src={event.screenshotDataUrl}
-                            alt={event.label}
-                          />
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
                 {Array.isArray(m.tools) && m.tools.length > 0 && (
                   <div>
-                    <div className="ws-tools" role="status" aria-live="polite">
-                      {m.tools.map((c, ci) => (
-                        <span key={ci} className={`tool-chip ${c.status === "running" ? "" : c.status}`}>
-                          <span className="dot" />
-                          <span className="label">{c.label}</span>
-                        </span>
-                      ))}
-                    </div>
+                    {m.tools.map((c, ci) => (
+                      <span key={ci} className={`tool-chip ${c.status === "running" ? "" : c.status}`}>
+                        <span className="dot" />
+                        <span className="label">{c.label}</span>
+                      </span>
+                    ))}
                     {m.tools.some((c) => toolDetailText(c.detail)) && (
                       <div className="ws-tool-details">
                         {m.tools.filter((c) => toolDetailText(c.detail)).map((c, ci) => (
@@ -1837,13 +1841,13 @@ export function ChatView({
                   !m.finalized &&
                   !m.text &&
                   !m.error &&
-                  (m.progress ||
-                    ((!Array.isArray(m.tools) || m.tools.length === 0) &&
-                      !m.plan &&
-                      (m.artifacts ?? []).length === 0 &&
-                      (m.sources ?? []).length === 0)) && (
-                    <div className="thinking" role="status" aria-live="polite">
-                      <span className="pm-spinner">…</span> {m.progress || (m.intent === "research" ? t("searchingResearch") : t("searchingThink"))}
+                  (!Array.isArray(m.tools) || m.tools.length === 0) &&
+                  !m.plan &&
+                  (m.artifacts ?? []).length === 0 &&
+                  (m.sources ?? []).length === 0 && (
+                    <div className="thinking">
+                      <span className="pm-spinner">…</span> {m.intent === "research" ? t("searchingResearch") : t("searchingThink")}
+                      {m.waitingLong && <div role="status">{t("longWaitNotice")}</div>}
                     </div>
                   )}
                 {Array.isArray(m.artifacts) && m.artifacts.length > 0 && (
@@ -1963,21 +1967,6 @@ export function ChatView({
       </div>
 
       <div className="composer-wrap">
-        {ideaProjects.length > 0 && (
-          <label className="idea-context-select">
-            <span>{t("ideaChatContext")}</span>
-            <select
-              value={ideaProjectId}
-              disabled={busy}
-              onChange={(event) => setIdeaProjectId(event.target.value)}
-            >
-              <option value="">{t("ideaNoChatProject")}</option>
-              {ideaProjects.map((project) => (
-                <option key={project.id} value={project.id}>{project.title}</option>
-              ))}
-            </select>
-          </label>
-        )}
         {browserStatus?.session_open && (
           <div className="browser-strip">
             <span className="browser-dot" />
@@ -2029,11 +2018,6 @@ export function ChatView({
                 </span>
               )}
             </span>
-            {approvalDescription(approval.tool_name, approval.arguments) && (
-              <p className={`muted small${approval.tool_name === "send_whatsapp_message" ? " whatsapp-send-description" : ""}`}>
-                {approvalDescription(approval.tool_name, approval.arguments)}
-              </p>
-            )}
             <span>
               {approval.run_id && onOpenRun && (
                 <button
@@ -2046,12 +2030,8 @@ export function ChatView({
                   {t("taskOpenDetails")}
                 </button>
               )}{" "}
-              <button className="btn small" onClick={() => decide(false)}>
-                {t(approval.tool_name === "send_whatsapp_message" ? "cancel" : "deny")}
-              </button>{" "}
-              <button className="btn primary small" onClick={() => decide(true)}>
-                {t(approval.tool_name === "send_whatsapp_message" ? "approveSend" : "approve")}
-              </button>
+              <button className="btn small" onClick={() => decide(false)}>{t("deny")}</button>{" "}
+              <button className="btn primary small" onClick={() => decide(true)}>{t("approve")}</button>
             </span>
           </div>
         )}
@@ -2350,7 +2330,7 @@ export function ChatView({
                 </div>
               ) : (
                 <>
-                  <div className={["send_email", "send_email_batch", "send_whatsapp_message"].includes(approval?.tool_name || "") ? "approval-modal-content" : undefined}>
+                  <div className={["send_email", "send_email_batch"].includes(approval?.tool_name || "") ? "approval-modal-content" : undefined}>
                     {approval?.tool_name !== "request_user_input" && (
                       <p>
                         {approval?.tool_name === "send_email_batch"
@@ -2362,21 +2342,7 @@ export function ChatView({
                             .replace("{level}", String(approval?.level || ""))}
                       </p>
                     )}
-                    {approval?.tool_name === "send_whatsapp_message" ? (
-                      <div className="whatsapp-approval-card">
-                        <p>
-                          <strong>{t("applicationName")}:</strong> WhatsApp
-                        </p>
-                        <p>
-                          <strong>{t("recipientLabel")}:</strong>{" "}
-                          {String(approval.arguments?.recipient || "")}
-                        </p>
-                        <p><strong>{t("exactMessage")}:</strong></p>
-                        <pre className="whatsapp-approval-message">
-                          {String(approval.arguments?.message ?? "")}
-                        </pre>
-                      </div>
-                    ) : approval?.tool_name === "make_call" ? (
+                    {approval?.tool_name === "make_call" ? (
                       <div className="approval-call">
                         <div className="approval-call-line">
                           📞{" "}
@@ -2477,7 +2443,7 @@ export function ChatView({
               {!needsCredentials && (
                 <p className="muted small">{t("taskApprovalScopeHint")}</p>
               )}
-              <div className={`row end gap${["send_email", "send_email_batch", "send_whatsapp_message"].includes(approval?.tool_name || "") ? " approval-modal-actions" : ""}`}>
+              <div className={`row end gap${["send_email", "send_email_batch"].includes(approval?.tool_name || "") ? " approval-modal-actions" : ""}`}>
                 {approval?.run_id && onOpenRun && (
                   <button
                     className="btn small"
@@ -2490,17 +2456,11 @@ export function ChatView({
                   </button>
                 )}
                 <button className="btn danger" disabled={approving} onClick={() => decide(false)}>
-                  {approval?.tool_name === "request_user_input"
-                    ? t("userInputCancel")
-                    : approval?.tool_name === "send_whatsapp_message"
-                      ? t("cancel")
-                      : t("deny")}
+                  {approval?.tool_name === "request_user_input" ? t("userInputCancel") : t("deny")}
                 </button>
                 <button className="btn primary" disabled={approving} onClick={() => decide(true)}>
                   {approval?.tool_name === "request_user_input"
                     ? t("userInputContinue")
-                    : approval?.tool_name === "send_whatsapp_message"
-                      ? t("approveSend")
                     : needsCredentials
                       ? t("saveAndApprove")
                       : t("approve")}
@@ -2702,9 +2662,7 @@ function ArtifactImage({ url, alt }: { url: string; alt: string }) {
     let cancelled = false;
     void (async () => {
       try {
-        const resp = await fetch(url, {
-          headers: { Authorization: `Bearer ${getToken()}` },
-        });
+        const resp = await authenticatedFetch(url);
         if (!resp.ok) return;
         const blob = await resp.blob();
         if (cancelled) return;
@@ -2728,9 +2686,7 @@ function ArtifactImage({ url, alt }: { url: string; alt: string }) {
  * server-provided file name. */
 async function downloadArtifact(a: Artifact, fallbackName = "artifact") {
   try {
-    const resp = await fetch(a.download_url || a.url, {
-      headers: { Authorization: `Bearer ${getToken()}` },
-    });
+    const resp = await authenticatedFetch(a.download_url || a.url);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const blob = await resp.blob();
     triggerDownload(blob, a.file_name || a.title || fallbackName);

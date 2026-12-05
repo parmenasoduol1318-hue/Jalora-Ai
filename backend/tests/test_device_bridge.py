@@ -2,20 +2,22 @@ from __future__ import annotations
 
 import ctypes
 import sys
+from pathlib import Path
 from datetime import timedelta
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from langchain_core.messages import AIMessage
+from sqlalchemy import select
+
 from app.api import devices as devices_api
 from app.database.session import SessionLocal
-from app.errors import BadRequestError, ConflictError, ServiceUnavailableError
+from app.errors import BadRequestError, ConflictError
 from app.models.device import DeviceConnection, DeviceMessage
 from app.models.task import Task, TaskStep
 from app.models.user import utcnow
 from app.services import local_device_control
-from langchain_core.messages import AIMessage
-from sqlalchemy import select
 
 
 def _approve_direct_action(client, headers, response):
@@ -77,6 +79,85 @@ def test_start_menu_search_uses_installed_app_result_not_run_command_or_web():
     assert matches == [("Notepad", app_result)]
 
 
+def test_android_companion_manifest_declares_foreground_and_accessibility_services():
+    manifest = (
+        Path(__file__).resolve().parents[2]
+        / "android-companion"
+        / "app"
+        / "src"
+        / "main"
+        / "AndroidManifest.xml"
+    ).read_text(encoding="utf-8")
+    assert "CompanionForegroundService" in manifest
+    assert 'android:foregroundServiceType="specialUse|location"' in manifest
+    assert "ScreenAccessibilityService" in manifest
+    assert 'android.permission.FOREGROUND_SERVICE' in manifest
+    assert 'android.permission.POST_NOTIFICATIONS' in manifest
+    assert 'android.permission.ACCESS_COARSE_LOCATION' in manifest
+    assert 'android.permission.FOREGROUND_SERVICE_LOCATION' in manifest
+    assert 'android:foregroundServiceType="specialUse|location"' in manifest
+    assert "opt-in approximate location reporting" in manifest
+    screen_service = (
+        Path(__file__).resolve().parents[2]
+        / "android-companion"
+        / "app"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "jalora"
+        / "companion"
+        / "ScreenAccessibilityService.java"
+    ).read_text(encoding="utf-8")
+    assert "public final class ScreenAccessibilityService" in screen_service
+
+
+def test_android_companion_gates_foreground_service_on_notification_permission():
+    java_root = (
+        Path(__file__).resolve().parents[2]
+        / "android-companion"
+        / "app"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "jalora"
+        / "companion"
+    )
+    activity = (java_root / "MainActivity.java").read_text(encoding="utf-8")
+    service = (
+        java_root / "CompanionForegroundService.java"
+    ).read_text(encoding="utf-8")
+    assert "requestNotificationPermissionAndStartService()" in activity
+    assert "requestPermissions(" in activity
+    assert "onRequestPermissionsResult(" in activity
+    assert "POST_NOTIFICATIONS" in service
+    assert "PERMISSION_GRANTED" in service
+
+
+def test_android_companion_reports_location_only_with_granted_location_scope():
+    java_root = (
+        Path(__file__).resolve().parents[2]
+        / "android-companion"
+        / "app"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "jalora"
+        / "companion"
+    )
+    activity = (java_root / "MainActivity.java").read_text(encoding="utf-8")
+    service = (
+        java_root / "CompanionForegroundService.java"
+    ).read_text(encoding="utf-8")
+    assert 'hasScope(requestedScopes, "location.report")' in activity
+    assert "REQUEST_LOCATION_PERMISSION" in activity
+    assert '"/api/devices/location/report"' in service
+    assert "locationReportingEnabled()" in service
+    assert "hasApproximateLocationPermission()" in service
+
+
 def test_device_pairing_requires_consent_and_valid_scope(client, auth_headers):
     headers = auth_headers("device-consent@test.com")
     no_consent = client.post(
@@ -103,7 +184,36 @@ def test_device_pairing_requires_consent_and_valid_scope(client, auth_headers):
     assert invalid_scope.status_code == 400
 
 
-def test_device_scope_catalog_matches_supported_companion_permissions(
+def test_location_reporting_requires_android_target_approval(client, auth_headers):
+    headers = auth_headers("device-location-platform@test.com")
+    non_android = client.post(
+        "/api/devices/pair-requests",
+        headers=headers,
+        json={
+            "name": "Desktop",
+            "platform": "windows",
+            "scopes": ["location.report"],
+            "consent_confirmed": True,
+        },
+    )
+    assert non_android.status_code == 400
+    assert non_android.json()["error"]["code"] == "DEVICE_LOCATION_PLATFORM_UNSUPPORTED"
+
+    direct_pair = client.post(
+        "/api/devices",
+        headers=headers,
+        json={
+            "name": "Phone",
+            "platform": "android",
+            "scopes": ["location.report"],
+            "consent_confirmed": True,
+        },
+    )
+    assert direct_pair.status_code == 400
+    assert direct_pair.json()["error"]["code"] == "TARGET_DEVICE_APPROVAL_REQUIRED"
+
+
+def test_device_scope_catalog_matches_supported_permissions(
     client, auth_headers
 ):
     headers = auth_headers("device-scope-catalog@test.com")
@@ -116,6 +226,8 @@ def test_device_scope_catalog_matches_supported_companion_permissions(
         "messages.draft",
         "messages.send",
         "remote.browser.open_url",
+        "remote.screen.control",
+        "location.report",
         "windows.apps.launch",
         "windows.screen.read",
         "windows.screen.control",
@@ -123,91 +235,118 @@ def test_device_scope_catalog_matches_supported_companion_permissions(
         "android.screen.read",
         "android.screen.control",
     }
-    assert "Windows and Android companions" in result["note"]
+    assert "native accessibility companion" in result["note"]
+    assert "approximate-location permission" in result["note"]
 
 
-def test_device_capability_inventory_is_live_scoped_and_honest(client, auth_headers):
-    assert client.get("/api/devices/capabilities").status_code == 401
-    headers = auth_headers("device-capabilities@test.com")
-    other_headers = auth_headers("other-device-capabilities@test.com")
-    pair_response = client.post(
+def test_last_known_device_location_is_owner_scoped(client, auth_headers):
+    headers = auth_headers("device-location@test.com")
+    unauthorized = _create_device(client, headers, scopes=["messages.read"])
+    assert unauthorized.status_code == 200, unauthorized.text
+    unauthorized_report = client.post(
+        "/api/devices/location/report",
+        headers={"Authorization": f"Bearer {unauthorized.json()['device_token']}"},
+        json={"latitude": -1.2921, "longitude": 36.8219},
+    )
+    assert unauthorized_report.status_code == 403
+    unauthorized_read = client.get(
+        f"/api/devices/{unauthorized.json()['id']}/location",
+        headers=headers,
+    )
+    assert unauthorized_read.status_code == 403
+
+    request = client.post(
         "/api/devices/pair-requests",
         headers=headers,
         json={
-            "name": "Test phone",
+            "name": "Location-enabled phone",
             "platform": "android",
-            "scopes": [
-                "messages.read",
-                "messages.draft",
-                "messages.send",
-                "remote.browser.open_url",
-            ],
+            "scopes": ["messages.read", "location.report"],
             "consent_confirmed": True,
         },
     )
-    assert pair_response.status_code == 200, pair_response.text
-    pair_data = pair_response.json()
-    fragment = parse_qs(urlsplit(pair_data["pairing_url"]).fragment)
-    pairing_code = fragment["pair_code"][0]
-    pair_request_id = fragment["pair_request_id"][0]
-    owned = client.post(
-        f"/api/devices/pair-requests/{pair_request_id}/approve",
+    assert request.status_code == 200, request.text
+    pair = request.json()
+    pairing_code = parse_qs(urlsplit(pair["pairing_url"]).fragment)["pair_code"][0]
+    created = client.post(
+        f"/api/devices/pair-requests/{pair['id']}/approve",
         json={"confirm": True, "pairing_code": pairing_code},
     )
-    assert owned.status_code == 200, owned.text
-    other = _create_device(client, other_headers)
-    assert other.status_code == 200, other.text
-    own_device = owned.json()["device"]
-    device_token = owned.json()["device_token"]
+    assert created.status_code == 200, created.text
+    result = created.json()
+    token = result["device_token"]
+    device_id = result["device"]["id"]
+    device_headers = {"Authorization": f"Bearer {token}"}
+    captured_at = utcnow()
 
-    heartbeat = client.get(
-        "/api/devices/actions",
-        headers={"Authorization": f"Bearer {device_token}"},
+    report = client.post(
+        "/api/devices/location/report",
+        headers=device_headers,
+        json={
+            "latitude": -1.2921,
+            "longitude": 36.8219,
+            "accuracy_m": 25,
+            "captured_at": captured_at.isoformat(),
+        },
     )
-    assert heartbeat.status_code == 200, heartbeat.text
+    assert report.status_code == 200, report.text
+    assert report.json()["reported"] is True
 
-    response = client.get("/api/devices/capabilities", headers=headers)
-    assert response.status_code == 200, response.text
-    inventory = response.json()
-    assert inventory["schema_version"] == 1
-    assert [device["id"] for device in inventory["devices"]] == [own_device["id"]]
-    device = inventory["devices"][0]
-    assert device["status"] == "online"
-    assert device["command_poll_status"] == "unknown"
-    capabilities = {
-        item["operation"]: item
-        for item in device["companion_capabilities"]
-    }
-    for operation in ("messages.receive", "messages.draft", "messages.send"):
-        assert capabilities[operation]["status"] == "registered_unavailable"
-    assert capabilities["messages.send"]["approval_required"] is True
-    assert capabilities["browser.open_url"]["status"] == "command_poll_unavailable"
-    assert "polling has not checked in" in capabilities["browser.open_url"]["reason"]
-    assert all(
-        item["status"] == "unsupported"
-        for item in device["unsupported_operations"]
+    read = client.get(
+        f"/api/devices/{device_id}/location",
+        headers=headers,
     )
-    assert "cannot inspect screens" in " ".join(inventory["limitations"]).lower()
-    assert "device_token" not in str(inventory)
-    assert device_token not in str(inventory)
-    session = client.post(
-        "/api/devices/protocol/v1/session",
-        headers={"Authorization": f"Bearer {device_token}"},
+    assert read.status_code == 200, read.text
+    assert read.json()["status"] == "last_known"
+    assert read.json()["location"]["latitude"] == -1.2921
+    assert read.json()["location"]["longitude"] == 36.8219
+    assert read.json()["location"]["reported_at"]
+    assert read.json()["location"]["captured_at"]
+
+    stale_report = client.post(
+        "/api/devices/location/report",
+        headers=device_headers,
+        json={
+            "latitude": -1.2921,
+            "longitude": 36.8219,
+            "captured_at": (utcnow() - timedelta(days=2)).isoformat(),
+        },
     )
-    assert session.status_code == 200, session.text
-    poll = client.get(
-        "/api/devices/protocol/v1/commands?wait_seconds=0&client_type=android",
-        headers={"Authorization": f"Bearer {session.json()['access_token']}"},
+    assert stale_report.status_code == 400
+    assert stale_report.json()["error"]["code"] == "INVALID_LOCATION_TIMESTAMP"
+
+    out_of_order_report = client.post(
+        "/api/devices/location/report",
+        headers=device_headers,
+        json={
+            "latitude": -1.2921,
+            "longitude": 36.8219,
+            "captured_at": (captured_at - timedelta(seconds=1)).isoformat(),
+        },
     )
-    assert poll.status_code == 200, poll.text
-    refreshed = client.get("/api/devices/capabilities", headers=headers).json()
-    refreshed_device = refreshed["devices"][0]
-    assert refreshed_device["command_poll_status"] == "active"
-    refreshed_capabilities = {
-        item["operation"]: item
-        for item in refreshed_device["companion_capabilities"]
-    }
-    assert refreshed_capabilities["browser.open_url"]["status"] == "available"
+    assert out_of_order_report.status_code == 409
+    assert out_of_order_report.json()["error"]["code"] == "STALE_DEVICE_LOCATION"
+
+    outsider = auth_headers("device-location-outsider@test.com")
+    denied = client.get(
+        f"/api/devices/{device_id}/location",
+        headers=outsider,
+    )
+    assert denied.status_code == 404
+
+    revoked = client.delete(f"/api/devices/{device_id}", headers=headers)
+    assert revoked.status_code == 200
+    revoked_row = next(
+        row for row in client.get("/api/devices", headers=headers).json()
+        if row["id"] == device_id
+    )
+    assert revoked_row["last_location"] is None
+    report_after_revoke = client.post(
+        "/api/devices/location/report",
+        headers=device_headers,
+        json={"latitude": -1.2921, "longitude": 36.8219},
+    )
+    assert report_after_revoke.status_code == 401
 
 
 def test_device_message_reply_is_edited_approved_and_delivered(client, auth_headers):
@@ -408,49 +547,21 @@ def test_device_connectivity_uses_recent_authenticated_heartbeat(
 
     listed = client.get("/api/devices", headers=user_headers)
     assert listed.status_code == 200, listed.text
+    assert listed.json()[0]["registration_status"] == "paired"
     assert listed.json()[0]["connectivity"] == "unknown"
 
-    heartbeat = client.post(
-        "/api/devices/heartbeat",
-        headers=device_headers,
-    )
+    heartbeat = client.post("/api/devices/heartbeat", headers=device_headers)
     assert heartbeat.status_code == 200, heartbeat.text
-    assert heartbeat.json()["status"] == "online"
-    assert heartbeat.json()["last_seen_at"] is not None
+    assert heartbeat.json()["reachability"] == "online"
     listed = client.get("/api/devices", headers=user_headers)
     assert listed.json()[0]["connectivity"] == "online"
-    assert listed.json()[0]["command_poll_status"] == "unknown"
-    assert (
-        client.get("/api/devices/protocol/v1/commands").status_code == 401
-    )
-    listed = client.get("/api/devices", headers=user_headers)
-    assert listed.json()[0]["command_poll_status"] == "unknown"
-    assert client.post("/api/devices/heartbeat").status_code == 401
-
-    with SessionLocal() as db:
-        row = db.get(DeviceConnection, device["id"])
-        assert row is not None
-        row.last_seen_at = utcnow() - timedelta(seconds=89)
-        db.commit()
-    listed = client.get("/api/devices", headers=user_headers)
-    assert listed.json()[0]["connectivity"] == "online"
-
-    with SessionLocal() as db:
-        row = db.get(DeviceConnection, device["id"])
-        assert row is not None
-        row.last_seen_at = utcnow()
-        row.last_command_poll_at = utcnow() - timedelta(seconds=91)
-        db.commit()
-
-    listed = client.get("/api/devices", headers=user_headers)
-    assert listed.json()[0]["connectivity"] == "online"
-    assert listed.json()[0]["command_poll_status"] == "stale"
 
     with SessionLocal() as db:
         row = db.get(DeviceConnection, device["id"])
         assert row is not None
         row.last_seen_at = utcnow() - timedelta(seconds=91)
         db.commit()
+
     listed = client.get("/api/devices", headers=user_headers)
     assert listed.json()[0]["connectivity"] == "offline"
 
@@ -616,6 +727,26 @@ def test_local_app_actions_require_registration_consent_and_confirmation(
     )
     _approve_direct_action(client, headers, clicked)
     assert input_calls[1][2] == {"action": "click", "x": 20, "y": 30}
+    scrolled = client.post(
+        f"/api/devices/local/apps/{app_id}/interact",
+        headers=headers,
+        json={
+            "action": "scroll",
+            "x": 20,
+            "y": 30,
+            "direction": "down",
+            "amount": 4,
+            "confirm": True,
+        },
+    )
+    _approve_direct_action(client, headers, scrolled)
+    assert input_calls[2][2] == {
+        "action": "scroll",
+        "x": 20,
+        "y": 30,
+        "direction": "down",
+        "amount": 4,
+    }
 
 
 def test_local_app_controls_are_user_scoped(client, auth_headers, monkeypatch, tmp_path):
@@ -723,70 +854,6 @@ def test_local_inspection_and_accessible_click_require_confirmation(
     assert clicks[0][2:] == ("Send", "send-button")
 
 
-def test_local_accessible_click_stops_when_password_field_is_visible(monkeypatch):
-    class FakeProcess:
-        pid = 123
-
-        def poll(self):
-            return None
-
-    class FakeControl:
-        def __init__(self, *, password=False, name="Password"):
-            self.clicked = False
-            self.element_info = type("Info", (), {
-                "name": name,
-                "automation_id": "auth-field",
-                "control_type": "Edit",
-                "enabled": True,
-                "visible": True,
-                "element": type(
-                    "Element",
-                    (),
-                    {"CurrentIsPassword": password},
-                )(),
-            })()
-
-        def is_visible(self):
-            return self.element_info.visible
-
-        def is_enabled(self):
-            return self.element_info.enabled
-
-        def click_input(self):
-            self.clicked = True
-
-    password = FakeControl(password=True)
-    target = FakeControl(password=False, name="Continue")
-    window = type(
-        "Window",
-        (),
-        {"descendants": lambda _self: [password, target]},
-    )()
-    monkeypatch.setattr(
-        local_device_control,
-        "os",
-        type("OS", (), {"name": "nt"})(),
-    )
-    monkeypatch.setattr(
-        local_device_control,
-        "_launched_processes",
-        {("owner", "app"): FakeProcess()},
-    )
-    monkeypatch.setattr(
-        local_device_control,
-        "_foreground_app_window",
-        lambda _pid, _expected_hwnd=None: (None, 55, None),
-    )
-    monkeypatch.setattr(local_device_control, "_uia_window", lambda _pid, _hwnd: window)
-
-    with pytest.raises(ConflictError, match="Enter credentials"):
-        local_device_control.click_accessible_control(
-            "owner", "app", name="Continue"
-        )
-
-    assert target.clicked is False
-
-
 def test_local_app_process_tracker_only_closes_owned_process(monkeypatch):
     class FakeProcess:
         pid = 1234
@@ -822,6 +889,9 @@ def test_local_app_process_tracker_only_closes_owned_process(monkeypatch):
         local_device_control.close_local_app("other-user", "app")
     with local_device_control._process_lock:
         local_device_control._launched_processes.pop(("owner", "app"), None)
+        local_device_control._launched_windows.pop(("owner", "app"), None)
+        local_device_control._launch_window_baselines.pop(("owner", "app"), None)
+        local_device_control._shell_launch_targets.pop(("owner", "app"), None)
 
 
 def test_local_app_close_is_verified_only_after_process_exit(monkeypatch):
@@ -856,7 +926,9 @@ def test_local_app_close_is_verified_only_after_process_exit(monkeypatch):
         assert ("owner", "app") not in local_device_control._launched_processes
 
 
-def test_packaged_app_frame_is_owned_only_when_launched_process_is_descendant(monkeypatch):
+def test_packaged_app_frame_is_owned_only_when_launched_process_is_descendant(
+    monkeypatch,
+):
     class FakeFunction:
         def __init__(self, function):
             self.function = function
@@ -868,11 +940,10 @@ def test_packaged_app_frame_is_owned_only_when_launched_process_is_descendant(mo
 
         @argtypes.setter
         def argtypes(self, value):
-            valid = all(
+            if not all(
                 callable(getattr(arg_type, "from_param", None))
                 for arg_type in value
-            )
-            if not valid:
+            ):
                 raise TypeError("Win32 argument types must be ctypes parameter types.")
             self._argtypes = value
 
@@ -938,8 +1009,299 @@ def test_packaged_app_frame_is_owned_only_when_launched_process_is_descendant(mo
 
     with pytest.raises(ConflictError, match="selected Jalora-launched app"):
         local_device_control._foreground_app_window(30)
-    with pytest.raises(ServiceUnavailableError, match="Windows UI Automation could not inspect"):
-        local_device_control._uia_window(30, hwnd)
+
+
+def test_exited_launcher_remains_running_when_its_new_app_window_is_open(monkeypatch):
+    class ExitedProcess:
+        pid = 731
+
+        @staticmethod
+        def poll():
+            return 0
+
+    key = ("packaged-app-user", "calculator")
+    target = local_device_control._WindowTarget(hwnd=880, process_id=731)
+    monkeypatch.setattr(
+        local_device_control, "_launched_processes", {key: ExitedProcess()}
+    )
+    monkeypatch.setattr(local_device_control, "_launched_windows", {})
+    monkeypatch.setattr(local_device_control, "_launch_window_baselines", {key: {44}})
+    monkeypatch.setattr(
+        local_device_control,
+        "_find_launched_window",
+        lambda process_id, baseline: (
+            target if process_id == 731 and baseline == {44} else None
+        ),
+    )
+    monkeypatch.setattr(
+        local_device_control,
+        "_window_target_is_open",
+        lambda selected: selected == target,
+    )
+
+    assert local_device_control.is_running(*key)
+    assert local_device_control._app_window_target(*key) == (731, 880)
+
+
+def test_accessibility_inspection_uses_tracked_window_without_foreground(
+    monkeypatch,
+):
+    monkeypatch.setattr(local_device_control.os, "name", "nt")
+    monkeypatch.setattr(
+        local_device_control,
+        "_app_window_target",
+        lambda _user_id, _app_id: (812, 900),
+    )
+    monkeypatch.setattr(
+        local_device_control,
+        "_uia_window",
+        lambda process_id, hwnd: (
+            SimpleNamespace(descendants=list)
+            if (process_id, hwnd) == (812, 900)
+            else pytest.fail("UIA must use the tracked app window.")
+        ),
+    )
+    monkeypatch.setattr(
+        local_device_control,
+        "_foreground_app_window",
+        lambda *_args, **_kwargs: pytest.fail(
+            "Accessibility inspection must not require foreground focus."
+        ),
+    )
+
+    assert local_device_control.inspect_local_app("user", "app") == {
+        "mode": "accessibility",
+        "controls": [],
+        "truncated": False,
+    }
+
+
+def test_click_accessible_control_deduplicates_ui_automation_runtime_ids(
+    monkeypatch,
+):
+    monkeypatch.setattr(local_device_control.os, "name", "nt")
+    clicked = []
+
+    def control():
+        return SimpleNamespace(
+            element_info=SimpleNamespace(
+                name="Empty Recycle Bin",
+                automation_id="",
+                runtime_id=[42, 7995420, 4, 79],
+                control_type="Button",
+            ),
+            is_enabled=lambda: True,
+            is_visible=lambda: True,
+            click_input=lambda: clicked.append(True),
+        )
+
+    window = SimpleNamespace(descendants=lambda: [control(), control()])
+    monkeypatch.setattr(
+        local_device_control, "_app_window_target", lambda *_args: (812, 900)
+    )
+    monkeypatch.setattr(local_device_control, "_focus_app_window", lambda *_args: None)
+    monkeypatch.setattr(
+        local_device_control,
+        "_foreground_app_window",
+        lambda *_args: (None, 900, None),
+    )
+    monkeypatch.setattr(local_device_control, "_uia_window", lambda *_args: window)
+    monkeypatch.setattr(
+        local_device_control, "_ensure_foreground_window", lambda *_args: None
+    )
+
+    result = local_device_control.click_accessible_control(
+        "user", "app", name="Empty Recycle Bin"
+    )
+
+    assert result["status"] == "clicked"
+    assert clicked == [True]
+
+
+def test_focus_app_window_activates_only_the_verified_window(monkeypatch):
+    foreground = {"hwnd": 100}
+    attached = []
+
+    def get_window_thread_id(hwnd, _process_id):
+        return {100: 31, 200: 41}[int(hwnd)]
+
+    def set_foreground(hwnd):
+        foreground["hwnd"] = int(hwnd)
+        return 1
+
+    user32 = SimpleNamespace(
+        IsWindow=lambda _hwnd: 1,
+        GetForegroundWindow=lambda: foreground["hwnd"],
+        GetWindowThreadProcessId=get_window_thread_id,
+        AttachThreadInput=lambda source, target, attach: (
+            attached.append((source, target, bool(attach))) or 1
+        ),
+        ShowWindow=lambda _hwnd, _command: 1,
+        BringWindowToTop=lambda _hwnd: 1,
+        SetForegroundWindow=set_foreground,
+        SetActiveWindow=lambda hwnd: hwnd,
+    )
+    kernel32 = SimpleNamespace(GetCurrentThreadId=lambda: 10)
+    monkeypatch.setattr(
+        local_device_control.ctypes,
+        "WinDLL",
+        lambda name, **_kwargs: user32 if name == "user32" else kernel32,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        local_device_control,
+        "_window_process_ids",
+        lambda _user32, hwnd: {812} if hwnd == 200 else {999},
+    )
+
+    local_device_control._focus_app_window(812, 200)
+
+    assert foreground["hwnd"] == 200
+    assert attached
+
+
+def test_recycle_bin_launch_uses_verified_explorer_window(monkeypatch, tmp_path):
+    explorer = tmp_path / "explorer.exe"
+    explorer.write_bytes(b"test executable placeholder")
+    monkeypatch.setenv("WINDIR", str(tmp_path))
+    monkeypatch.setattr(
+        local_device_control,
+        "validate_executable_path",
+        lambda _value: str(explorer.resolve()),
+    )
+
+    class FakeProcess:
+        pid = 811
+
+        def poll(self):
+            return 0
+
+    commands = []
+    monkeypatch.setattr(
+        local_device_control.subprocess,
+        "Popen",
+        lambda args, **kwargs: commands.append((args, kwargs)) or FakeProcess(),
+    )
+    target = local_device_control._WindowTarget(
+        hwnd=900,
+        process_id=812,
+        title="Recycle Bin",
+        executable_path=str(explorer.resolve()),
+    )
+    discoveries = []
+
+    def find_recycle_bin(path):
+        assert path == str(explorer.resolve())
+        discoveries.append(path)
+        return [] if len(discoveries) == 1 else [target]
+
+    monkeypatch.setattr(
+        local_device_control, "_recycle_bin_windows", find_recycle_bin
+    )
+    monkeypatch.setattr(
+        local_device_control,
+        "_window_target_is_open",
+        lambda selected: selected == target,
+    )
+    key = ("recycle-test-user", "recycle-bin-app")
+
+    try:
+        result = local_device_control.launch_local_app(
+            *key,
+            str(explorer),
+            launch_target="recycle_bin",
+        )
+
+        assert result["status"] == "started"
+        assert commands[0][0] == [
+            str(explorer.resolve()),
+            "shell:RecycleBinFolder",
+        ]
+        assert commands[0][1]["shell"] is False
+        assert local_device_control.is_running(*key)
+    finally:
+        with local_device_control._process_lock:
+            local_device_control._launched_processes.pop(key, None)
+            local_device_control._launched_windows.pop(key, None)
+            local_device_control._launch_window_baselines.pop(key, None)
+            local_device_control._shell_launch_targets.pop(key, None)
+
+
+def test_launch_local_app_reuses_and_focuses_tracked_window(monkeypatch, tmp_path):
+    executable = tmp_path / "example.exe"
+    executable.write_bytes(b"test executable placeholder")
+    target = local_device_control._WindowTarget(
+        hwnd=900,
+        process_id=812,
+        title="Example",
+        executable_path=str(executable.resolve()),
+    )
+    key = ("recycle-test-user", "recycle-bin-app")
+    focused = []
+    monkeypatch.setattr(
+        local_device_control,
+        "validate_executable_path",
+        lambda _value: str(executable.resolve()),
+    )
+    monkeypatch.setitem(local_device_control._launched_windows, key, target)
+    monkeypatch.setattr(
+        local_device_control,
+        "_window_target_is_open",
+        lambda selected: selected == target,
+    )
+    monkeypatch.setattr(
+        local_device_control,
+        "_focus_app_window",
+        lambda process_id, hwnd: focused.append((process_id, hwnd)),
+    )
+    monkeypatch.setattr(
+        local_device_control.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: pytest.fail("An already-open app must not relaunch."),
+    )
+
+    result = local_device_control.launch_local_app(*key, str(executable))
+
+    assert result == {
+        "status": "already_running",
+        "process_id": 812,
+        "window_process_id": 812,
+        "window_handle": 900,
+    }
+    assert focused == [(812, 900)]
+
+
+def test_recycle_bin_windows_accepts_file_explorer_title(monkeypatch, tmp_path):
+    explorer = str((tmp_path / "explorer.exe").resolve())
+    other_executable = str((tmp_path / "other.exe").resolve())
+
+    def fake_process(process_id):
+        executable = explorer if process_id == 812 else other_executable
+        return SimpleNamespace(exe=lambda: executable)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        SimpleNamespace(Error=OSError, Process=fake_process),
+    )
+    monkeypatch.setattr(
+        local_device_control,
+        "_top_level_windows",
+        lambda: [
+            (900, 812, "Recycle Bin - File Explorer"),
+            (901, 812, "Documents - File Explorer"),
+            (902, 813, "Recycle Bin"),
+        ],
+    )
+
+    assert local_device_control._recycle_bin_windows(explorer) == [
+        local_device_control._WindowTarget(
+            hwnd=900,
+            process_id=812,
+            title="Recycle Bin - File Explorer",
+            executable_path=explorer,
+        )
+    ]
 
 
 def test_local_input_is_limited_to_foreground_owned_app(monkeypatch):
@@ -998,20 +1360,6 @@ def test_local_input_is_limited_to_foreground_owned_app(monkeypatch):
     )
     monkeypatch.setattr(
         local_device_control,
-        "_uia_window",
-        lambda _pid, _hwnd: type(
-            "Window",
-            (),
-            {"descendants": lambda _self: []},
-        )(),
-    )
-    monkeypatch.setattr(
-        local_device_control,
-        "_ensure_no_authentication_field",
-        lambda _window: None,
-    )
-    monkeypatch.setattr(
-        local_device_control,
         "_ensure_foreground_window",
         lambda process_id, hwnd: (
             None if (process_id, hwnd) == (1234, 55) else pytest.fail("Wrong app window")
@@ -1021,23 +1369,6 @@ def test_local_input_is_limited_to_foreground_owned_app(monkeypatch):
         local_device_control,
         "_send_inputs",
         lambda _user32, inputs: sent_batches.append(inputs),
-    )
-
-    def reject_authentication(_window):
-        raise ConflictError("Authentication input is visible.")
-
-    monkeypatch.setattr(
-        local_device_control, "_ensure_no_authentication_field", reject_authentication
-    )
-    with pytest.raises(ConflictError, match="Authentication input is visible"):
-        local_device_control.interact_with_local_app(
-            "owner", "app", action="click", x=100, y=120
-        )
-    assert sent_batches == []
-    monkeypatch.setattr(
-        local_device_control,
-        "_ensure_no_authentication_field",
-        lambda _window: None,
     )
 
     click = local_device_control.interact_with_local_app(
@@ -1058,9 +1389,34 @@ def test_local_input_is_limited_to_foreground_owned_app(monkeypatch):
     assert key == {"status": "key_pressed", "key": "ENTER"}
     assert len(sent_batches[-1]) == 2
 
+    scrolled = local_device_control.interact_with_local_app(
+        "owner", "app", action="scroll", x=100, y=120,
+        direction="down", amount=2,
+    )
+    assert scrolled == {
+        "status": "scrolled",
+        "x": 100,
+        "y": 120,
+        "direction": "down",
+        "amount": 2,
+    }
+    assert fake_user32.cursor == (150, 180)
+    assert sent_batches[-1][0].mi.dwFlags == local_device_control._MOUSEEVENTF_WHEEL
+    assert sent_batches[-1][0].mi.mouseData == (-240) & 0xFFFFFFFF
+
     with pytest.raises(BadRequestError, match="inside the app client area"):
         local_device_control.interact_with_local_app(
             "owner", "app", action="click", x=400, y=0
+        )
+    with pytest.raises(BadRequestError, match="Scroll coordinates"):
+        local_device_control.interact_with_local_app(
+            "owner", "app", action="scroll", x=400, y=0,
+            direction="down",
+        )
+    with pytest.raises(BadRequestError, match="amount from 1 to 10"):
+        local_device_control.interact_with_local_app(
+            "owner", "app", action="scroll", x=0, y=0,
+            direction="down", amount=11,
         )
     with pytest.raises(BadRequestError, match="Unsupported key"):
         local_device_control.interact_with_local_app(

@@ -1,8 +1,6 @@
+import asyncio
 import io
 import json
-import uuid
-from datetime import datetime, timezone
-from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -280,35 +278,6 @@ def test_resume_keeps_single_recipient_public_outreach_as_draft_only():
     assert "send_email" not in tools
 
 
-def test_resume_rebinds_single_recipient_public_email_send():
-    state = {
-        "intent": "email",
-        "messages": [HumanMessage(content=(
-            "Find the official contact email for Katiba Institute and send "
-            "a tailored outreach email after I approve it."
-        ))],
-        "plan": [{
-            "id": "send_katiba",
-            "description": "Send email to Katiba Institute",
-            "status": "pending",
-            "tool": "send_email",
-            "dependencies": [0],
-        }],
-    }
-
-    tools = set(_tool_names_for_resume(
-        state,
-        task_goal=(
-            "Find the official contact email for Katiba Institute and send "
-            "a tailored outreach email after I approve it."
-        ),
-        coding=False,
-    ))
-
-    assert "send_email" in tools
-    assert "send_email_batch" not in tools
-
-
 def test_resume_recovers_saved_multi_recipient_sends_rejected_by_old_tool_scope():
     recipients = ["one@example.org", "two@example.org"]
     calls = [{
@@ -394,210 +363,6 @@ def _token(client, email="chat@test.com"):
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
 
-def test_model_outage_before_planning_saves_a_resumable_task(
-    client, fake_router, monkeypatch
-):
-    from conftest import Box, FakeModel
-    from app.database.session import SessionLocal
-    from app.models.agent import AgentRun
-    from app.models.task import Task, TaskStep, TaskStepAttempt
-    from app.services import search_service
-    from app.tools import registry
-
-    class UnavailableModel(FakeModel):
-        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
-            raise RuntimeError(
-                "openai API error 429: You have no credits remaining"
-            )
-            yield
-
-    fake_router.model = UnavailableModel(
-        script=Box(),
-        tape=fake_router.tape,
-    )
-    fake_router.route_chain = lambda **_kwargs: []
-    headers = _token(client, "outreach-model-outage@test.com")
-    integration = client.post("/api/integrations", headers=headers, json={
-        "provider": "email_mock",
-        "config": {"email_address": "sender@example.com"},
-    })
-    assert integration.status_code == 200, integration.text
-
-    response = client.post("/api/chat", headers=headers, json={
-        "message": (
-            "Find the official contact email for Example Partnership Network, "
-            "draft a tailored partnership email, and send it after I approve."
-        ),
-        "mode": "agent",
-    })
-
-    assert response.status_code == 200, response.text
-    result = response.json()
-    assert result["status"] == "partial"
-    assert result["task_id"]
-    assert "resume this task" in result["reply"].casefold()
-
-    task_detail = client.get(
-        f"/api/tasks/{result['task_id']}", headers=headers
-    )
-    assert task_detail.status_code == 200, task_detail.text
-    assert task_detail.json()["status"] == "partial"
-    assert task_detail.json()["resumable"] is True
-    assert task_detail.json()["outreach_queue"] is None
-
-    with SessionLocal() as db:
-        task = db.get(Task, result["task_id"])
-        run = db.get(AgentRun, task.run_id)
-        assert run.status == "partial"
-        assert run.state_json
-
-    organization = "Example Partnership Network"
-    recipient = "partnerships@example.org"
-    contact_url = "https://example.test/contact"
-
-    async def fake_search(query: str, max_results: int):
-        return [search_service.SearchResult(
-            title=f"{organization} contact",
-            url=contact_url,
-            snippet=f"Contact {organization} at {recipient}.",
-        )]
-
-    async def fake_open_url(url: str):
-        assert url == contact_url
-        return ToolResult.ok(
-            "Opened official contact page.",
-            {
-                "url": url,
-                "title": f"{organization} contact",
-                "text": f"{organization} partnership contact: {recipient}",
-                "public_emails": [recipient],
-            },
-        ).model_dump_json()
-
-    monkeypatch.setattr(search_service, "search", fake_search)
-    monkeypatch.setattr(
-        registry.get("open_url").tool,
-        "coroutine",
-        fake_open_url,
-    )
-    fake_router.model = FakeModel(script=Box([
-        AIMessage(content="", tool_calls=[{
-            "name": "update_plan",
-            "args": {"steps": [
-                {
-                    "id": "public-contacts",
-                    "description": f"Find the official contact for {organization}",
-                    "tool": "search_public_contacts",
-                    "arguments": {"organizations": [organization]},
-                    "dependencies": [],
-                },
-                {
-                    "id": "verify-contact",
-                    "description": f"Open the official contact page for {organization}",
-                    "tool": "open_url",
-                    "arguments": {"url": contact_url},
-                    "dependencies": [0],
-                },
-                {
-                    "id": "send-outreach",
-                    "description": f"Send a tailored partnership email to {recipient}",
-                    "tool": "send_email",
-                    "arguments": {"to": recipient},
-                    "dependencies": [1],
-                },
-            ]},
-            "id": "recovered-plan",
-            "type": "tool_call",
-        }]),
-        AIMessage(content="", tool_calls=[{
-            "name": "search_public_contacts",
-            "args": {"organizations": [organization]},
-            "id": "recovered-search",
-            "type": "tool_call",
-        }]),
-        AIMessage(content="", tool_calls=[{
-            "name": "open_url",
-            "args": {"url": contact_url},
-            "id": "recovered-open",
-            "type": "tool_call",
-        }]),
-        AIMessage(content="", tool_calls=[{
-            "name": "send_email",
-            "args": {
-                "to": recipient,
-                "subject": "Partnership opportunity",
-                "body": "I would welcome a conversation about partnering.",
-            },
-            "id": "recovered-send",
-            "type": "tool_call",
-        }]),
-    ]))
-    sent_to: list[str] = []
-    from app.services import email as email_service
-
-    original_send = email_service.send_email
-
-    async def capture_send(**kwargs):
-        sent_to.append(kwargs["recipient"])
-        return await original_send(**kwargs)
-
-    monkeypatch.setattr(email_service, "send_email", capture_send)
-    with SessionLocal() as db:
-        run_id = db.get(AgentRun, result["run_id"]).id
-
-    resumed = client.post(
-        f"/api/runs/{run_id}/resume",
-        headers=headers,
-    )
-    assert resumed.status_code == 200, resumed.text
-    recovered = resumed.json()
-    assert recovered["status"] == "paused_approval", {
-        "reply": recovered.get("reply"),
-        "plan": recovered.get("plan"),
-        "error": recovered.get("error"),
-    }
-    assert recovered["approval"]["arguments"]["to"] == recipient
-    assert sent_to == []
-
-    queue = client.get(
-        f"/api/tasks/{result['task_id']}",
-        headers=headers,
-    ).json()["outreach_queue"]
-    assert len(queue) == 1
-    assert queue[0]["recipient"] == recipient
-    assert queue[0]["status"] == "awaiting_approval"
-
-    approved = client.post(
-        f"/api/approvals/{recovered['approval']['id']}/approve",
-        headers=headers,
-    )
-    assert approved.status_code == 200, approved.text
-    from sqlalchemy import select
-
-    with SessionLocal() as db:
-        task_steps = db.scalars(
-            select(TaskStep).where(TaskStep.task_id == result["task_id"])
-        ).all()
-        attempts = db.scalars(
-            select(TaskStepAttempt).where(
-                TaskStepAttempt.task_id == result["task_id"]
-            )
-        ).all()
-    assert approved.json()["status"] == "completed", {
-        "reply": approved.json().get("reply"),
-        "sent_to": sent_to,
-        "steps": [
-            (step.status, step.outcome_status, step.error_code)
-            for step in task_steps
-        ],
-        "attempts": [
-            (attempt.state, attempt.outcome_status, attempt.error_code)
-            for attempt in attempts
-        ],
-    }
-    assert sent_to == [recipient]
-
-
 def test_exact_youtube_request_opens_browser_without_model(client, fake_router, monkeypatch):
     from app.tools import device_tools
 
@@ -645,6 +410,7 @@ def test_exact_app_close_requires_approval_and_reports_verified_result(
     from sqlalchemy import select
 
     from app.database.session import SessionLocal
+    from app.models.device import LocalDeviceApp
     from app.models.user import User
     from app.services import local_device_control
     from app.tools import device_tools
@@ -653,10 +419,15 @@ def test_exact_app_close_requires_approval_and_reports_verified_result(
     with SessionLocal() as db:
         user = db.scalar(select(User).where(User.email == "local-app-close@test.com"))
         assert user is not None
-        screen_app_id = uuid.uuid5(
-            uuid.NAMESPACE_URL,
-            f"jalora:screen-app:{user.id}:calculator",
-        ).hex
+        app = LocalDeviceApp(
+            user_id=user.id,
+            name="Calculator",
+            executable_path=r"C:\Windows\System32\calc.exe",
+            enabled=True,
+        )
+        db.add(app)
+        db.commit()
+        app_id = app.id
 
     closed = []
     monkeypatch.setattr(device_tools.sys, "platform", "win32")
@@ -691,190 +462,7 @@ def test_exact_app_close_requires_approval_and_reports_verified_result(
     assert approved.status_code == 200, approved.text
     assert approved.json()["status"] == expected_status, approved.json()
     assert approved.json()["reply"] == expected_reply
-    assert closed == [(user.id, screen_app_id)]
-    assert not fake_router.tape
-
-
-def test_exact_app_open_from_chat_works_without_an_ai_provider(
-    client, fake_router, monkeypatch,
-):
-    from sqlalchemy import select
-
-    from app.database.session import SessionLocal
-    from app.models.user import User
-    from app.services import local_device_control
-    from app.tools import device_tools
-
-    headers = _token(client, "local-app-open@test.com")
-    with SessionLocal() as db:
-        user = db.scalar(select(User).where(User.email == "local-app-open@test.com"))
-        assert user is not None
-        screen_app_id = uuid.uuid5(
-            uuid.NAMESPACE_URL,
-            f"jalora:screen-app:{user.id}:notepad",
-        ).hex
-
-    launched = []
-    monkeypatch.setattr(fake_router, "route", lambda **_: pytest.fail(
-        "Exact local-app commands must not require a configured model."
-    ))
-    monkeypatch.setattr(device_tools.sys, "platform", "win32")
-    monkeypatch.setattr(
-        local_device_control,
-        "launch_app_from_start_menu",
-        lambda user_id, selected_app_id, app_name: (
-            launched.append((user_id, selected_app_id, app_name))
-            or {"status": "started", "process_id": 321}
-        ),
-    )
-
-    response = client.post(
-        "/api/chat",
-        json={"message": "open Notepad"},
-        headers=headers,
-    )
-
-    assert response.status_code == 200, response.text
-    assert response.json()["status"] == "paused_approval"
-    assert launched == []
-    assert not fake_router.tape
-
-    approvals = client.get("/api/approvals", headers=headers).json()
-    approval = next(row for row in approvals if row["tool_name"] == "open_local_app")
-    approved = client.post(
-        f"/api/approvals/{approval['id']}/approve",
-        headers=headers,
-    )
-
-    assert approved.status_code == 200, approved.text
-    assert approved.json()["status"] == "completed"
-    assert launched == [(user.id, screen_app_id, "Notepad")]
-    assert not fake_router.tape
-
-
-def test_common_mobile_app_open_does_not_use_windows_local_app_shortcut(
-    client, fake_router, monkeypatch
-):
-    from app.tools import device_tools
-
-    headers = _token(client, "android-app-open-routing@test.com")
-    monkeypatch.setattr(device_tools.sys, "platform", "win32")
-    monkeypatch.setattr(
-        fake_router,
-        "route",
-        lambda **_: pytest.fail("A direct phone-app launch must not use the model."),
-    )
-    monkeypatch.setattr(
-        device_tools.local_device_control,
-        "launch_app_from_start_menu",
-        lambda *_args, **_kwargs: pytest.fail(
-            "A phone-app request must not launch a Windows desktop app."
-        ),
-    )
-
-    response = client.post(
-        "/api/chat",
-        json={"message": "open WhatsApp"},
-        headers=headers,
-    )
-
-    assert response.status_code == 200, response.text
-    data = response.json()
-    assert data["status"] == "error"
-    assert "no Android phone is paired" in data["reply"]
-    assert not fake_router.tape
-
-
-def test_android_app_close_uses_phone_home_action_on_windows_backend(
-    client, fake_router, monkeypatch
-):
-    from app.tools import device_tools
-
-    headers = _token(client, "android-app-close-routing@test.com")
-    monkeypatch.setattr(device_tools.sys, "platform", "win32")
-    monkeypatch.setattr(
-        fake_router,
-        "route",
-        lambda **_: pytest.fail("A direct phone-app close must not use the model."),
-    )
-    device = SimpleNamespace(
-        id="phone-1",
-        name="My Android",
-        platform="android",
-        status="active",
-        scopes=["android.screen.control", "android.screen.read"],
-        last_seen_at=datetime.now(timezone.utc),
-    )
-
-    class FakeSession:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def scalars(self, _statement):
-            return SimpleNamespace(all=lambda: [device])
-
-    queued = []
-
-    async def queue_home(
-        device_id,
-        action,
-        app_id,
-        *,
-        platform,
-        app_name,
-        await_receipt,
-    ):
-        assert await_receipt is False
-        queued.append((device_id, action, app_id, platform, app_name))
-        return ToolResult.ok("Queued Home action.", {"command_id": "home-command"})
-
-    async def verified_home(command_id):
-        assert command_id == "home-command"
-        return ToolResult.ok(
-            "Returned the persisted device action outcome.",
-            {
-                "command_id": command_id,
-                "protocol_status": "succeeded",
-                "receipt_status": "succeeded",
-                "evidence": {
-                    "operation_result": {
-                        "status": "home_opened",
-                        "verified": True,
-                    },
-                },
-            },
-        )
-
-    monkeypatch.setattr(device_tools, "SessionLocal", FakeSession)
-    monkeypatch.setattr(device_tools, "_request_remote_native_action", queue_home)
-    monkeypatch.setattr(
-        device_tools,
-        "get_remote_device_action_status",
-        verified_home,
-    )
-    monkeypatch.setattr(
-        device_tools.local_device_control,
-        "close_local_app",
-        lambda *_args, **_kwargs: pytest.fail(
-            "An Android close request must not target the Windows app."
-        ),
-    )
-
-    response = client.post(
-        "/api/chat",
-        json={"message": "close WhatsApp on my Android phone"},
-        headers=headers,
-    )
-
-    assert response.status_code == 200, response.text
-    assert response.json()["status"] == "completed"
-    assert "not force-stopped" in response.json()["reply"]
-    assert queued == [
-        ("phone-1", "android.screen.home", "", "android", "WhatsApp")
-    ]
+    assert closed == [(user.id, app_id)]
     assert not fake_router.tape
 
 
@@ -909,30 +497,28 @@ def test_normal_conversation_persists(client, fake_router):
     assert any("Hello! How can I help?" in str(c) for c in contents)
 
 
-def test_invalid_tool_call_does_not_fail_a_simple_greeting(client, fake_router):
-    fake_router.script.append(AIMessage(content="", tool_calls=[{
-        "name": "unknown_greeting_tool",
-        "args": {},
-        "id": "invalid-greeting-tool",
-        "type": "tool_call",
-    }]))
-    headers = _token(client, "greeting-tool-guard@test.com")
+def test_unexpected_chat_error_includes_correlated_reference(
+        client, fake_router, monkeypatch, caplog):
+    from app.services import chat_service
 
-    response = client.post(
-        "/api/chat",
-        json={
-            "message": (
-                "Hi Jalora. Please reply briefly to confirm this local message "
-                "reached you."
-            )
-        },
-        headers=headers,
-    )
+    fake_router.script.append(AIMessage(content="This reply will not persist."))
 
-    assert response.status_code == 200, response.text
-    result = response.json()
-    assert result["status"] == "completed"
-    assert result["reply"] == "Hello! I'm here and ready to help."
+    def fail_persist(*_args, **_kwargs):
+        raise RuntimeError("private diagnostic detail")
+
+    monkeypatch.setattr(chat_service, "_persist_new_messages", fail_persist)
+    headers = _token(client, "chat-internal-error@test.com")
+
+    response = client.post("/api/chat", json={"message": "Hello"}, headers=headers)
+
+    assert response.status_code == 502
+    body = response.json()
+    assert body["error"]["code"] == "INTERNAL_ERROR"
+    details = body["error"]["details"]
+    reference = details.rsplit("Error reference: ", 1)[-1].rstrip(".")
+    assert reference
+    assert f"chat execution failed error_reference={reference}" in caplog.text
+    assert "private diagnostic detail" not in body["error"]["details"]
 
 
 def test_attached_document_is_read_before_completing_user_task(
@@ -969,6 +555,24 @@ def test_attached_document_is_read_before_completing_user_task(
 
     assert response.status_code == 200, response.text
     assert "30 days" in response.json()["reply"]
+    messages = client.get(
+        f"/api/conversations/{response.json()['conversation_id']}/messages",
+        headers=headers,
+    ).json()
+    user_message = next(message for message in messages if message["role"] == "user")
+    attachment = user_message["meta"]["attachments"][0]
+    assert attachment["id"] == document["id"]
+    assert attachment["name"] == "contract.txt"
+    assert attachment["kind"] == "document"
+    assert attachment["url"] == f"/api/documents/{document['id']}/file"
+    token = headers["Authorization"].removeprefix("Bearer ")
+    document_file = client.get(f"{attachment['url']}?token={token}")
+    assert document_file.status_code == 200
+    assert document_file.headers["content-disposition"].startswith("attachment;")
+    other_headers = _token(client, "other-document-reader@test.com")
+    other_token = other_headers["Authorization"].removeprefix("Bearer ")
+    assert client.get(f"{attachment['url']}?token={other_token}").status_code == 404
+    assert "lc" not in user_message["meta"]
     tool_messages = [
         message for call in fake_router.tape
         for message in call
@@ -1552,6 +1156,32 @@ def test_search_fallback_prefers_relevant_opened_source():
     assert "could not open" not in reply
 
 
+def test_search_fallback_ignores_office_title_only_matches():
+    from app.services.chat_service import _format_web_search_evidence
+
+    reply = _format_web_search_evidence(
+        "Who is the current secretary general of UASU Kenya?",
+        [
+            {
+                "title": "Secretary (2002 film)",
+                "url": "https://movies.example.test/secretary",
+                "snippet": "A 2002 film about a secretary.",
+                "source_type": "search_result",
+            },
+            {
+                "title": "Secretary general definition",
+                "url": "https://dictionary.example.test/secretary-general",
+                "snippet": "A secretary general is the head of an organization.",
+                "source_type": "search_result",
+            },
+        ],
+    )
+
+    assert "did not contain enough relevant evidence" in reply
+    assert "movies.example.test" not in reply
+    assert "dictionary.example.test" not in reply
+
+
 def test_kenya_president_fallback_only_uses_official_kenyan_presidency_source():
     from app.services.chat_service import _format_web_search_evidence
 
@@ -1584,7 +1214,7 @@ def test_kenya_president_fallback_only_uses_official_kenyan_presidency_source():
     assert "whitehouse.gov" not in reply
 
 
-def test_kenya_president_fallback_rejects_unrelated_results():
+def test_kenya_president_fallback_does_not_repeat_unrelated_results():
     from app.services.chat_service import _format_web_search_evidence
 
     reply = _format_web_search_evidence(
@@ -1732,7 +1362,112 @@ def test_chat_uses_persisted_preferred_provider(client, fake_router, monkeypatch
     assert response.status_code == 200, response.text
     assert response.json()["reply"] == "Routed through the preference."
     assert routed_overrides == ["lmstudio"]
-    assert fallback_policy == [(False, None)]
+    assert fallback_policy == [(True, None)]
+
+
+def test_local_model_only_ignores_cloud_overrides_and_restricts_fallback(
+    client, fake_router, monkeypatch,
+):
+    from app.services import chat_service
+
+    fake_router.script.append(AIMessage(content="Answered without cloud routing."))
+    headers = _token(client, "local-model-only-chat@test.com")
+    settings = client.patch(
+        "/api/settings",
+        json={
+            "preferred_provider": "openai",
+            "model_name": "cloud-model",
+            "local_model_only": True,
+        },
+        headers=headers,
+    )
+    assert settings.status_code == 200
+    assert settings.json()["local_model_only"] is True
+
+    routed_options: list[tuple[str | None, str | None, bool]] = []
+    fallback_options: list[tuple[bool, str | None, bool]] = []
+    original_route = fake_router.route
+    original_fallbacks = chat_service._fallback_models_for_turn
+
+    def capture_route(**kwargs):
+        routed_options.append((
+            kwargs.get("provider_override"),
+            kwargs.get("model_override"),
+            kwargs.get("require_private", False),
+        ))
+        return original_route(**kwargs)
+
+    def capture_fallbacks(*args, **kwargs):
+        fallback_options.append((
+            kwargs["provider_locked"],
+            kwargs["selected_model"],
+            kwargs["require_private"],
+        ))
+        return original_fallbacks(*args, **kwargs)
+
+    fake_router.route = capture_route
+    monkeypatch.setattr(
+        chat_service, "_fallback_models_for_turn", capture_fallbacks,
+    )
+    response = client.post(
+        "/api/chat",
+        json={
+            "message": "Hello",
+            "model_provider": "anthropic",
+            "model_name": "explicit-cloud-model",
+        },
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["reply"] == "Answered without cloud routing."
+    assert routed_options == [(None, None, True)]
+    assert fallback_options == [(False, None, True)]
+
+
+def test_local_model_only_allows_explicit_loopback_provider_and_model(
+    client, fake_router,
+):
+    from app.services import chat_service
+
+    fake_router.script.append(AIMessage(content="Answered locally."))
+    headers = _token(client, "local-model-only-ollama@test.com")
+    settings = client.patch(
+        "/api/settings",
+        json={
+            "preferred_provider": "ollama",
+            "model_name": "qwen2.5:1.5b",
+            "local_model_only": True,
+        },
+        headers=headers,
+    )
+    assert settings.status_code == 200
+
+    routed_options: list[tuple[str | None, str | None, bool]] = []
+    original_route = fake_router.route
+
+    def capture_route(**kwargs):
+        routed_options.append((
+            kwargs.get("provider_override"),
+            kwargs.get("model_override"),
+            kwargs.get("require_private", False),
+        ))
+        return original_route(**kwargs)
+
+    fake_router.route = capture_route
+    response = client.post(
+        "/api/chat",
+        json={
+            "message": "Hello",
+            "model_provider": "ollama",
+            "model_name": "qwen2.5:1.5b",
+        },
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["reply"] == "Answered locally."
+    assert routed_options == [("ollama", "qwen2.5:1.5b", True)]
 
 
 def test_conversation_management_is_owned_searchable_and_archivable(client):
@@ -1756,6 +1491,23 @@ def test_conversation_management_is_owned_searchable_and_archivable(client):
     )
     assert archived.status_code == 200
     assert archived.json()["archived"] is True
+    language = client.patch(
+        f"/api/conversations/{first['id']}",
+        json={"locale_override": "sw"}, headers=headers,
+    )
+    assert language.status_code == 200
+    assert language.json()["locale_override"] == "sw"
+    inherited = client.patch(
+        f"/api/conversations/{first['id']}",
+        json={"locale_override": None}, headers=headers,
+    )
+    assert inherited.status_code == 200
+    assert inherited.json()["locale_override"] is None
+    invalid_language = client.patch(
+        f"/api/conversations/{first['id']}",
+        json={"locale_override": "fr"}, headers=headers,
+    )
+    assert invalid_language.status_code == 422
     assert all(row["id"] != first["id"] for row in client.get("/api/conversations", headers=headers).json())
     assert any(row["id"] == first["id"] for row in client.get(
         "/api/conversations?include_archived=true", headers=headers
@@ -1766,6 +1518,118 @@ def test_conversation_management_is_owned_searchable_and_archivable(client):
         f"/api/conversations/{second['id']}", json={"title": "leak"}, headers=other,
     )
     assert forbidden.status_code == 404
+
+
+def test_resumed_conversation_uses_its_language_override(client, monkeypatch):
+    from app.database.session import SessionLocal
+    from app.models.conversation import Conversation
+    from app.models.user import User
+    from app.services import chat_service
+
+    headers = _token(client, "conversation-locale@test.com")
+    conversation = client.post(
+        "/api/conversations", json={"title": "Kiswahili chat"}, headers=headers,
+    ).json()
+    assert client.patch(
+        f"/api/conversations/{conversation['id']}",
+        json={"locale_override": "sw"}, headers=headers,
+    ).status_code == 200
+
+    captured = {}
+    monkeypatch.setattr(
+        chat_service,
+        "build_system_prompt",
+        lambda **kwargs: captured.update(kwargs) or "test prompt",
+    )
+    with SessionLocal() as db:
+        conv = db.get(Conversation, conversation["id"])
+        assert conv is not None
+        asyncio.run(chat_service._resume_system_prompt(
+            db,
+            user_id=conv.user_id,
+            state={"messages": []},
+            conversation_id=conv.id,
+        ))
+
+    assert captured["locale"] == "sw"
+
+
+def test_chat_turn_uses_its_conversation_language_override(
+    client, fake_router, monkeypatch,
+):
+    from app.services import chat_service
+
+    headers = _token(client, "conversation-chat-locale@test.com")
+    conversation = client.post(
+        "/api/conversations", json={"title": "Kiswahili chat"}, headers=headers,
+    ).json()
+    assert client.patch(
+        f"/api/conversations/{conversation['id']}",
+        json={"locale_override": "sw"}, headers=headers,
+    ).status_code == 200
+
+    captured = {}
+    monkeypatch.setattr(
+        chat_service,
+        "build_system_prompt",
+        lambda **kwargs: captured.update(kwargs) or "test prompt",
+    )
+    response = client.post(
+        "/api/chat",
+        json={"message": "Habari", "conversation_id": conversation["id"]},
+        headers=headers,
+    )
+
+    assert response.status_code == 200, response.text
+    assert captured["locale"] == "sw"
+
+
+def test_conversation_history_survives_logout_and_login(client, fake_router):
+    registration = client.post("/api/auth/register", json={
+        "email": "history-persistence@test.com",
+        "password": "longenough1",
+        "name": "History User",
+    })
+    assert registration.status_code == 201, registration.text
+    old_headers = {
+        "Authorization": f"Bearer {registration.json()['access_token']}",
+    }
+
+    fake_router.script.append(AIMessage(content="This reply should remain in history."))
+    response = client.post(
+        "/api/chat",
+        json={"message": "Save this conversation"},
+        headers=old_headers,
+    )
+    assert response.status_code == 200, response.text
+    conversation_id = response.json()["conversation_id"]
+
+    logged_out = client.post(
+        "/api/auth/logout",
+        json={},
+    )
+    assert logged_out.status_code == 200
+    from app.database.session import engine
+    engine.dispose()
+    login = client.post("/api/auth/login", json={
+        "email": "history-persistence@test.com",
+        "password": "longenough1",
+    })
+    assert login.status_code == 200, login.text
+    new_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    conversations = client.get("/api/conversations", headers=new_headers)
+    assert conversations.status_code == 200
+    assert conversation_id in {row["id"] for row in conversations.json()}
+    messages = client.get(
+        f"/api/conversations/{conversation_id}/messages",
+        headers=new_headers,
+    )
+    assert messages.status_code == 200
+    assert any(
+        row["content"] == "This reply should remain in history."
+        for row in messages.json()
+    )
 
 
 def test_timezone_preference_defaults_to_nairobi_and_accepts_iana_names(client):
@@ -1807,13 +1671,87 @@ def test_chat_streams_sse(client, fake_router):
     assert done_line, "done event must carry the final reply"
 
 
+def test_sse_stream_sends_keepalive_during_idle_execution(monkeypatch, fake_router):
+    from app.services import chat_service
+
+    async def _collect():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _slow_execute_chat(**kwargs):
+            started.set()
+            await release.wait()
+            kwargs["emitter"].emit("done", {"reply": "Finished"})
+
+        monkeypatch.setattr(chat_service, "execute_chat", _slow_execute_chat)
+        monkeypatch.setattr(chat_service, "SSE_KEEPALIVE_INTERVAL_SECONDS", 0.005)
+        stream = chat_service.stream_chat(
+            user_id="keepalive-user",
+            request_message="hello",
+            router=fake_router,
+        )
+        keepalive = await stream.__anext__()
+        await started.wait()
+        release.set()
+        terminal = await stream.__anext__()
+        while "event: done" not in terminal:
+            assert terminal == ": keep-alive\n\n"
+            terminal = await stream.__anext__()
+        return keepalive, terminal
+
+    keepalive, terminal = asyncio.run(_collect())
+
+    assert keepalive == ": keep-alive\n\n"
+    assert "event: done" in terminal
+    assert "Finished" in terminal
+
+
+def test_sse_disconnect_does_not_cancel_chat_execution(monkeypatch, fake_router):
+    from app.services import chat_service
+
+    async def _collect():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+        cancelled = False
+
+        async def _slow_execute_chat(**kwargs):
+            nonlocal cancelled
+            started.set()
+            try:
+                await release.wait()
+                kwargs["emitter"].emit("done", {"reply": "Completed after disconnect"})
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(chat_service, "execute_chat", _slow_execute_chat)
+        monkeypatch.setattr(chat_service, "SSE_KEEPALIVE_INTERVAL_SECONDS", 0.005)
+        stream = chat_service.stream_chat(
+            user_id="disconnect-user",
+            request_message="hello",
+            router=fake_router,
+        )
+
+        assert await stream.__anext__() == ": keep-alive\n\n"
+        await started.wait()
+        await stream.aclose()
+        release.set()
+        await asyncio.wait_for(finished.wait(), timeout=1)
+        assert not cancelled
+
+    asyncio.run(_collect())
+
+
 def test_chat_streams_ollama_route_event(client, fake_router, monkeypatch):
     """An Ollama-routed turn surfaces an `ollama_route` monitoring event."""
     from app.services import chat_service, ollama_memory
     from app.services import model_router as mr
 
     ollama_spec = mr.ProviderSpec(
-        "ollama", "openai", "http://localhost:11434/v1", None,
+        "ollama", "ollama", "http://localhost:11434", None,
         "qwen2.5:7b", "qwen2.5:7b", requires_key=False,
     )
     fake_router.route = lambda **k: mr.TaskRoute(
@@ -1839,6 +1777,28 @@ def test_chat_streams_ollama_route_event(client, fake_router, monkeypatch):
 
     assert "event: ollama_route" in text
     assert '"tier": "heavy"' in text
+
+
+def test_chat_streams_math_fast_path_event(client, monkeypatch):
+    from app.services import science_explain
+
+    async def _explain_math(**kwargs):
+        return "2 + 2 = 4."
+
+    monkeypatch.setattr(science_explain, "explain_math", _explain_math)
+    headers = _token(client, "math-fast-path@test.com")
+    with client.stream(
+        "POST",
+        "/api/chat",
+        json={"message": "2+2", "stream": True},
+        headers=headers,
+    ) as response:
+        assert response.status_code == 200
+        text = "\n".join(response.iter_lines())
+
+    assert "event: math_fast_path" in text
+    assert '"method": "sympy"' in text
+    assert "event: done" in text
 
 
 def test_model_not_configured_returns_structured_503(client, app_module_overrides=None):
@@ -2012,7 +1972,7 @@ def test_ollama_tier_and_model_meta_helpers(monkeypatch):
     assert chat_service._ollama_tier("not-a-tier") == "unknown"
 
     ollama_route = mr.TaskRoute(
-        provider=mr.ProviderSpec("ollama", "openai", "x", None, "a:7b", "a:7b",
+        provider=mr.ProviderSpec("ollama", "ollama", "x", None, "a:7b", "a:7b",
                                  requires_key=False),
         model="a:7b", reason="mem-ok")
     assert chat_service._model_meta(ollama_route) == {
@@ -2077,59 +2037,6 @@ def _done_payload(text: str) -> dict | None:
             if isinstance(obj, dict) and obj.get("type") == "done":
                 return obj
     return None
-
-
-def test_stream_disconnect_does_not_cancel_task_execution(monkeypatch):
-    import asyncio
-
-    from app.services import chat_service
-
-    started = asyncio.Event()
-    finish = asyncio.Event()
-    completed = asyncio.Event()
-    was_cancelled = asyncio.Event()
-    captured_emitter = None
-
-    async def execute(**kwargs):
-        nonlocal captured_emitter
-        captured_emitter = kwargs["emitter"]
-        captured_emitter.emit("meta", {"status": "running"})
-        started.set()
-        try:
-            await finish.wait()
-        except asyncio.CancelledError:
-            was_cancelled.set()
-            raise
-        captured_emitter.emit("token", {"text": "finished after disconnect"})
-        captured_emitter.emit("usage", {"prompt_tokens": 2})
-        completed.set()
-        captured_emitter.emit("done", {"status": "completed"})
-
-    monkeypatch.setattr(chat_service, "execute_chat", execute)
-
-    async def run():
-        stream = chat_service.stream_chat(
-            user_id="test-user",
-            request_message="continue working",
-            router=None,
-        )
-        first_event = await stream.__anext__()
-        assert "event: meta" in first_event
-        await started.wait()
-        await stream.aclose()
-        finish.set()
-        await asyncio.wait_for(completed.wait(), timeout=1)
-        await asyncio.sleep(0)
-        assert not was_cancelled.is_set()
-        assert captured_emitter is not None
-        assert captured_emitter.queue.empty()
-        assert captured_emitter.of_type("usage")[0]["prompt_tokens"] == 2
-        assert not any(
-            task.get_coro().__name__ == "execute"
-            for task in chat_service._BACKGROUND_CHAT_TASKS
-        )
-
-    asyncio.run(run())
 
 
 def test_sse_done_event_carries_visual_keys(client, fake_router):

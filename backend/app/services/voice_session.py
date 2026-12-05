@@ -74,7 +74,7 @@ logger = logging.getLogger("jalora.voice.live")
 Send = Callable[[dict[str, Any]], Awaitable[None]]
 
 # --- energy VAD + turn shaping (module-level so tests can retune) ---------- #
-SILENCE_MS = 650            # trailing silence that ends an utterance (overridable via settings.voice_vad_silence_ms)
+SILENCE_MS = 300            # trailing silence that ends an utterance (overridable via settings.voice_vad_silence_ms)
 MIN_SPEECH_MS = 250         # ignore blips shorter than this
 MAX_UTTERANCE_MS = 30_000   # hard cap so a long monologue still turns
 ENERGY_RMS = 420.0          # int16 RMS above which a frame counts as speech
@@ -93,6 +93,21 @@ NEGATIVE = {
     "no", "nope", "nah", "don't", "do not", "cancel", "stop", "not now",
     "never mind", "nevermind", "negative", "forget it",
 }
+
+
+def _next_message_timestamp(
+    previous: datetime | None,
+    current: datetime | None = None,
+) -> datetime:
+    """Keep persisted voice turns in order even when the system clock ties."""
+    timestamp = current or datetime.now(timezone.utc)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    if previous is None:
+        return timestamp
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=timezone.utc)
+    return max(timestamp, previous + timedelta(microseconds=1))
 
 
 def _utcnow_iso() -> str:
@@ -163,6 +178,7 @@ class VoiceSession:
         router=None,
         pending_approval: dict[str, Any] | None = None,
         llm_provider: str | None = None,
+        local_model_only: bool = False,
         autonomy: int = 2,
         tool_policies: dict[str, str] | None = None,
         kind: str = "inapp",
@@ -183,6 +199,7 @@ class VoiceSession:
         self._tts = tts
         self._settings = settings
         self._llm_provider = llm_provider
+        self._local_model_only = local_model_only
 
         self._messages: list[BaseMessage] = [
             SystemMessage(content=self._system_prompt())
@@ -192,8 +209,6 @@ class VoiceSession:
         self._silence_ms = 0
         self._in_speech = False
         self._closed = False
-        self._prepared = False
-        self._greeted = False
         self._seq = 0
         self._processing = asyncio.Lock()
 
@@ -280,6 +295,7 @@ class VoiceSession:
             conversation_id=conversation_id, task_id=task_id, run_id=run_id,
             router=router, pending_approval=pending_approval,
             llm_provider=llm_provider, autonomy=autonomy,
+            local_model_only=bool(preferences.get("local_model_only", False)),
             tool_policies=tool_policies, kind=kind,
         )
 
@@ -314,13 +330,20 @@ class VoiceSession:
             base += f"\n\nCurrent call goal: {self.purpose}"
         return base
 
+    def _refresh_local_model_only(self) -> bool:
+        with SessionLocal() as db:
+            user = db.get(User, self.user_id)
+            if user is None:
+                raise RuntimeError("Voice session owner was not found.")
+            preferences = user.prefs if isinstance(user.prefs, dict) else {}
+        self._local_model_only = bool(preferences.get("local_model_only", False))
+        return self._local_model_only
+
     # ------------------------------------------------------------------ #
     # lifecycle
     # ------------------------------------------------------------------ #
 
-    async def prepare(self) -> None:
-        if self._closed or self._prepared:
-            return
+    async def start(self) -> None:
         set_tool_context(ToolContext(
             user_id=self.user_id, task_id=self.task_id,
             conversation_id=self.conversation_id,
@@ -337,13 +360,6 @@ class VoiceSession:
             "stt": self._stt.describe(),
             "tts": self._tts.describe(),
         })
-        self._prepared = True
-
-    async def start(self) -> None:
-        await self.prepare()
-        if self._closed or self._greeted:
-            return
-        self._greeted = True
         # Greet immediately on call start (like ChatGPT's live call):
         # persist to the call transcript, add to conversation history so the
         # LLM has context, emit the text for the UI, and speak via TTS so the
@@ -352,7 +368,6 @@ class VoiceSession:
         self._messages.append(AIMessage(content=GREETING))
         await self._emit({"type": "greeting", "text": GREETING})
         await self._speak(GREETING)
-        await self._emit({"type": "listening"})
         if self._router is not None and self._pending_approval is not None:
             await self._emit_pending_approval()
 
@@ -378,8 +393,6 @@ class VoiceSession:
         frame_ms = int(len(pcm16) / 2 / max(1, self._sample_rate) * 1000)
         rms = _rms(pcm16)
         if rms >= ENERGY_RMS:
-            if not self._in_speech:
-                await self._emit({"type": "speech_started"})
             self._in_speech = True
             self._speech_ms += frame_ms
             self._silence_ms = 0
@@ -394,7 +407,6 @@ class VoiceSession:
         silence_budget = int(getattr(self._settings, "voice_vad_silence_ms", SILENCE_MS))
         if (self._in_speech and self._silence_ms >= silence_budget
                 and self._speech_ms >= MIN_SPEECH_MS):
-            await self._emit({"type": "transcribing"})
             await self._finalize_utterance()
         elif total_ms >= MAX_UTTERANCE_MS:
             await self._finalize_utterance()
@@ -454,7 +466,6 @@ class VoiceSession:
             text = (text or "").strip()
             if not text:
                 await self._emit({"type": "stt_empty", "provider": provider})
-                await self._emit({"type": "listening"})
                 return
             await self._respond_to_user(text)
 
@@ -462,7 +473,6 @@ class VoiceSession:
         if self._router is not None:
             await self._respond_through_central_agent(text)
             return
-        await self._emit({"type": "thinking"})
         if self._pending_tool is not None:
             verdict = _classify(text)
             if verdict != "unclear":
@@ -517,7 +527,6 @@ class VoiceSession:
         self._persist("user", "speech", text, persist_conversation=False)
         self._messages.append(HumanMessage(content=text))
         await self._emit({"type": "user", "text": text})
-        await self._emit({"type": "thinking"})
         from app.events import ListEmitter
         from app.services.chat_service import execute_chat
 
@@ -911,10 +920,15 @@ class VoiceSession:
         if self._fast_mode:
             provider_override = self._fast_provider() or provider_override
             model_override = self._fast_model()
+        local_model_only = self._refresh_local_model_only()
+        if local_model_only:
+            provider_override = None
+            model_override = None
         chain = router.route_chain(
             provider_override=provider_override,
             ollama_first=True,
             model_override=model_override,
+            require_private=local_model_only,
         )
         chain = await self._within_memory_budget(chain)
         names = voice_tool_names()
@@ -943,7 +957,7 @@ class VoiceSession:
                 last_error = RuntimeError("empty stream")
                 continue
             self._last_route = route.provider.name
-            if first_token_ms:
+            if first_token_ms and not local_model_only:
                 await self._maybe_downgrade(first_token_ms, route.provider.name)
             ai = AIMessage(
                 content=full.content,
@@ -972,10 +986,15 @@ class VoiceSession:
         if self._fast_mode:
             provider_override = self._fast_provider() or provider_override
             model_override = self._fast_model()
+        local_model_only = self._refresh_local_model_only()
+        if local_model_only:
+            provider_override = None
+            model_override = None
         chain = router.route_chain(
             provider_override=provider_override,
             ollama_first=True,
             model_override=model_override,
+            require_private=local_model_only,
         )
         chain = await self._within_memory_budget(chain)
         names = voice_tool_names()
@@ -1244,13 +1263,11 @@ class VoiceSession:
     # ------------------------------------------------------------------ #
 
     async def _speak(self, text: str) -> None:
-        await self._emit({"type": "speaking"})
         try:
             audio, rate, provider = await self._tts.synthesize(text)
         except Exception as exc:  # noqa: BLE001 - never fail the turn on TTS
             logger.warning("TTS failed: %s", exc)
             await self._emit({"type": "tts_error", "detail": str(exc)})
-            await self._emit({"type": "listening"})
             return
         await self._emit_audio_frames(audio, rate, provider)
 
@@ -1322,28 +1339,21 @@ class VoiceSession:
                 ):
                     conversation = db.get(Conversation, self.conversation_id)
                     if conversation is not None and conversation.user_id == self.user_id:
-                        created_at = datetime.now(timezone.utc)
-                        latest_message_at = db.scalar(
+                        previous_timestamp = db.scalar(
                             select(Message.created_at)
                             .where(Message.conversation_id == conversation.id)
-                            .order_by(Message.created_at.desc(), Message.id.desc())
+                            .order_by(
+                                Message.created_at.desc(),
+                                Message.id.desc(),
+                            )
                             .limit(1)
                         )
-                        if latest_message_at is not None:
-                            if latest_message_at.tzinfo is None:
-                                latest_message_at = latest_message_at.replace(
-                                    tzinfo=timezone.utc
-                                )
-                            if created_at <= latest_message_at:
-                                created_at = latest_message_at + timedelta(
-                                    microseconds=1
-                                )
                         db.add(Message(
                             conversation_id=conversation.id,
                             role="assistant" if role == "agent" else "user",
                             content=text,
                             meta={"source": "voice", "call_id": self.call_id},
-                            created_at=created_at,
+                            created_at=_next_message_timestamp(previous_timestamp),
                         ))
                         conversation.updated_at = datetime.now(timezone.utc)
                         db.commit()

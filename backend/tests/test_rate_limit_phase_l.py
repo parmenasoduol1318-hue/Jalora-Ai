@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
+import pytest
+
+from app.services import rate_limiter
 from app.services.rate_limiter import (
     _InMemoryRateLimiter,
     _RedisRateLimiter,
+    RateLimitBackendUnavailable,
     check_rate_limit,
     get_rate_limiter,
 )
@@ -115,6 +120,73 @@ def test_get_rate_limiter_falls_back_to_memory_when_no_redis():
     """When redis_url is None, returns in-memory limiter."""
     rl = get_rate_limiter(None)
     assert isinstance(rl, _InMemoryRateLimiter)
+
+
+def test_production_rate_limiter_fails_closed_when_redis_unavailable(monkeypatch):
+    class _UnavailableRedis:
+        def ping(self):
+            raise OSError("Redis unavailable")
+
+    class _UnavailableLimiter:
+        _r = _UnavailableRedis()
+
+    monkeypatch.setattr(
+        rate_limiter,
+        "get_settings",
+        lambda: SimpleNamespace(is_production=True),
+    )
+    monkeypatch.setattr(
+        rate_limiter,
+        "_RedisRateLimiter",
+        lambda _url: _UnavailableLimiter(),
+    )
+
+    with pytest.raises(RateLimitBackendUnavailable, match="cannot start"):
+        get_rate_limiter("redis://unavailable")
+
+
+def test_production_rate_limiter_does_not_fall_back_after_disconnect(monkeypatch):
+    class _UnavailableRedis:
+        def pipeline(self):
+            raise OSError("Redis unavailable")
+
+    limiter = _RedisRateLimiter.__new__(_RedisRateLimiter)
+    limiter._r = _UnavailableRedis()
+    limiter._fallback = _InMemoryRateLimiter()
+    monkeypatch.setattr(
+        rate_limiter,
+        "get_settings",
+        lambda: SimpleNamespace(is_production=True),
+    )
+
+    with pytest.raises(RateLimitBackendUnavailable, match="cannot continue"):
+        check_rate_limit(limiter, "user-a", 2)
+
+
+def test_http_middleware_returns_503_when_production_redis_disconnects(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    class _UnavailableRedis:
+        def pipeline(self):
+            raise OSError("Redis unavailable")
+
+    limiter = _RedisRateLimiter.__new__(_RedisRateLimiter)
+    limiter._r = _UnavailableRedis()
+    limiter._fallback = _InMemoryRateLimiter()
+    monkeypatch.setattr(
+        rate_limiter,
+        "get_settings",
+        lambda: SimpleNamespace(is_production=True),
+    )
+    monkeypatch.setattr("app.main.get_rate_limiter", lambda redis_url=None: limiter)
+
+    with TestClient(create_app()) as client:
+        response = client.get("/api/auth/me")
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "RATE_LIMITER_UNAVAILABLE"
 
 
 def test_get_list_read_endpoints_are_whitelisted_from_global_budget(monkeypatch):

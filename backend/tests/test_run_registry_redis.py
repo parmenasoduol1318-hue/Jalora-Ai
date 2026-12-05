@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from app.services import run_registry
 
 
@@ -59,6 +61,65 @@ def test_redis_disconnect_during_run_falls_back_to_in_memory(monkeypatch):
     try:
         run_registry.register_active("user-disconnected", "run-1")
         assert run_registry.active_count("user-disconnected") == 1
+    finally:
+        run_registry._reset_backend()
+
+
+def test_production_run_registry_does_not_fall_back_when_redis_unavailable(monkeypatch):
+    class UnavailableRedisBackend:
+        def __init__(self, _redis_url):
+            self._r = self
+
+        def ping(self):
+            raise ConnectionError("Redis unavailable")
+
+    monkeypatch.setattr(run_registry, "_force_in_memory", False)
+    monkeypatch.setattr(
+        run_registry,
+        "get_settings",
+        lambda: SimpleNamespace(
+            redis_url="redis://unavailable",
+            is_production=True,
+        ),
+    )
+    monkeypatch.setattr(run_registry, "_RedisBackend", UnavailableRedisBackend)
+    run_registry._reset_backend()
+
+    try:
+        with pytest.raises(RuntimeError, match="unavailable in production"):
+            run_registry.register_active("user-prod-offline", "run-1")
+        assert not hasattr(run_registry._get_backend, "_cache")
+    finally:
+        run_registry._reset_backend()
+
+
+def test_production_run_registry_surfaces_disconnect_without_local_fallback(monkeypatch):
+    class DisappearingRedisBackend:
+        def __init__(self, _redis_url):
+            self._r = self
+
+        def ping(self):
+            return True
+
+        def register_active(self, _user_id, _run_id):
+            raise ConnectionError("Redis disconnected")
+
+    monkeypatch.setattr(run_registry, "_force_in_memory", False)
+    monkeypatch.setattr(
+        run_registry,
+        "get_settings",
+        lambda: SimpleNamespace(
+            redis_url="redis://flaky",
+            is_production=True,
+        ),
+    )
+    monkeypatch.setattr(run_registry, "_RedisBackend", DisappearingRedisBackend)
+    run_registry._reset_backend()
+
+    try:
+        with pytest.raises(RuntimeError, match="became unavailable in production"):
+            run_registry.register_active("user-prod-disconnected", "run-1")
+        assert type(run_registry._get_backend()) is DisappearingRedisBackend
     finally:
         run_registry._reset_backend()
 

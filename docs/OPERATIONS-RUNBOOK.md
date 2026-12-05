@@ -1,9 +1,10 @@
 # Jalora Operations Runbook
 
-This runbook covers the current local Docker Compose deployment. It is not a
-production certification: the bundled database is SQLite, external provider
-sandboxes and multi-worker production load have not been accepted, and
-off-site backup retention must be arranged by the operator.
+This runbook covers the PostgreSQL + Redis Docker Compose deployment and
+operator-managed PostgreSQL services. Configuration and local regression
+evidence do not constitute production certification: a live PostgreSQL
+migration/restore rehearsal, external provider sandboxes, production load and
+off-site backup retention remain operator acceptance gates.
 
 ## Secrets and first production startup
 
@@ -61,6 +62,46 @@ this rotation.
 
 ## SQLite backup and restore
 
+## PostgreSQL backup and restore
+
+Use PostgreSQL dump/restore for production PostgreSQL. The application
+provides `scripts/postgres_database.py`; matching-version `pg_dump`,
+`pg_restore`, and `psql` must be installed in the operator environment or
+maintenance image. The script uses the URL through libpq environment variables
+instead of placing database credentials in the process command line.
+
+Backup:
+
+```powershell
+$env:JALORA_DATABASE_URL = "postgresql://..."
+python scripts/postgres_database.py backup --destination jalora-postgres-backup.dump
+```
+
+Restore into a separately pre-created, empty database. Keep
+`JALORA_DATABASE_URL` set to the protected application/source database so the
+tool can reject accidentally targeting it; the restore command connects only
+to the explicit target:
+
+```powershell
+$env:JALORA_DATABASE_URL = "postgresql://<source-host>:5432/jalora"
+$restoreTarget = "postgresql://<restore-host>:5432/jalora_restore_test"
+python scripts/postgres_database.py restore .\jalora-postgres-backup.dump `
+  --target-database-url $restoreTarget --confirm-target-is-empty
+if ($LASTEXITCODE -ne 0) { throw "Restore failed; inspect the isolated target." }
+```
+
+The helper validates the dump, rejects the configured source database, checks
+that the target contains no user objects, and does not use destructive
+`pg_restore --clean` flags. A failed restore may leave partial objects in the
+target; inspect or recreate that isolated target before retrying. It never
+creates a database or changes the application URL. Verify representative users,
+conversations, tasks, approvals, organizations and Real Estate records in the
+separate database before any production cutover. Run Alembic migrations against
+that target and verify `alembic current` equals the approved target.
+
+The PostgreSQL backup script is not a substitute for provider-managed backups,
+point-in-time recovery or off-site encrypted retention.
+
 The backup command uses SQLite's online backup API, so committed WAL data is
 included in a consistent snapshot. It validates the result and refuses to
 overwrite an existing backup:
@@ -99,9 +140,9 @@ if ($LASTEXITCODE -ne 0) { throw "Application health check failed." }
 ```
 
 Keep the pre-restore copy until application health and representative user data
-have been checked. The restore tool is for file-based SQLite only. For other
-database engines, use the vendor's backup and restore tooling; PostgreSQL is
-not certified by this deployment.
+have been checked. The SQLite tool is for local file-based databases only. The
+PostgreSQL helper has focused mocked and URL tests, but a live PostgreSQL
+backup/restore rehearsal has not been run in this environment.
 
 ## Schema changes and image rollback
 
@@ -114,6 +155,11 @@ not certified by this deployment.
    because Alembic provides a downgrade function.
 5. Verify `/api/health`, key user flows, and application logs after recovery.
 
+The real-estate monetary migration preflights every legacy amount before
+changing column types. It refuses fractional-cent values and values outside
+`NUMERIC(14,2)` rather than rounding them. Resolve any reported rows using an
+approved accounting policy and a verified backup before retrying.
+
 Legacy unversioned schemas that do not match the current lifecycle contract
 must not be stamped as current; preserve a copy and follow the migration error
 instructions rather than manually changing `alembic_version`.
@@ -121,14 +167,16 @@ instructions rather than manually changing `alembic_version`.
 ## Health, limits, and incident response
 
 - `/api/health` is an unauthenticated liveness/readiness signal; it returns
-  HTTP 503 when the database probe fails. Do not use it to infer provider
-  delivery or device availability.
+  HTTP 503 when the database or configured Redis probe fails, or persistent
+  storage is unavailable. Do not use it to infer provider delivery or device
+  availability.
 - `/api/metrics` requires authentication. Metrics use route templates rather
   than user-supplied path segments. Counters are process-local; they are not an
   aggregated multi-worker monitoring backend.
-- Redis-backed rate limits are shared across workers while Redis is healthy.
-  The in-memory fallback is bounded and intentionally process-local; it is not
-  an acceptable substitute for production multi-worker capacity testing.
+- Redis-backed rate limits and run coordination are shared across workers.
+  Development may use bounded process-local fallbacks; production requires
+  reachable Redis and fails closed rather than silently switching to local
+  state.
 - In a suspected credential or account incident, restrict external access,
   stop affected integrations, revoke provider credentials and user sessions,
   preserve relevant logs/backups, rotate keys with the documented credential

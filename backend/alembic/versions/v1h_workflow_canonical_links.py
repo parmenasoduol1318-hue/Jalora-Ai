@@ -13,6 +13,14 @@ depends_on = None
 
 
 def upgrade() -> None:
+    if bool(getattr(op.get_context(), "as_sql", False)):
+        op.add_column("workflow_execution_records", sa.Column("task_id", sa.String(32), nullable=True))
+        op.add_column("workflow_execution_records", sa.Column("run_id", sa.String(32), nullable=True))
+        op.add_column("workflow_step_results", sa.Column("task_step_id", sa.String(32), nullable=True))
+        op.create_index("ix_workflow_execution_records_task_id", "workflow_execution_records", ["task_id"])
+        op.create_index("ix_workflow_execution_records_run_id", "workflow_execution_records", ["run_id"])
+        op.create_index("ix_workflow_step_results_task_step_id", "workflow_step_results", ["task_step_id"])
+        return
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     execution_columns = {
@@ -66,6 +74,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if bool(getattr(op.get_context(), "as_sql", False)):
+        op.drop_index("ix_workflow_step_results_task_step_id", table_name="workflow_step_results")
+        op.drop_index("ix_workflow_execution_records_run_id", table_name="workflow_execution_records")
+        op.drop_index("ix_workflow_execution_records_task_id", table_name="workflow_execution_records")
+        with op.batch_alter_table("workflow_step_results") as batch:
+            batch.drop_column("task_step_id")
+        with op.batch_alter_table("workflow_execution_records") as batch:
+            batch.drop_column("run_id")
+            batch.drop_column("task_id")
+        return
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     for table, index_name in (

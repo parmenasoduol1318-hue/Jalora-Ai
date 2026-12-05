@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import base64
+import hmac
+import struct
+import time
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -25,7 +29,11 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(user_id: str, email: str) -> str:
+def create_access_token(
+    user_id: str,
+    email: str,
+    session_id: str,
+) -> str:
     settings = get_settings()
     now = datetime.now(timezone.utc)
     payload = {
@@ -34,6 +42,7 @@ def create_access_token(user_id: str, email: str) -> str:
         "iat": now,
         "exp": now + timedelta(minutes=settings.jwt_expire_minutes),
         "iss": "jalora",
+        "sid": session_id,
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
@@ -73,3 +82,39 @@ def create_refresh_token(user_id: str, secret_key: str | None = None) -> str:
     hash it via ``hash_refresh_token`` before persisting.
     """
     return secrets.token_urlsafe(32)
+
+
+def create_totp_secret(length: int = 20) -> str:
+    return base64.b32encode(secrets.token_bytes(length)).decode("ascii").rstrip("=")
+
+
+def totp_code(secret: str, *, for_time: int | None = None) -> str:
+    cleaned = secret.strip().upper().replace(" ", "")
+    padding = "=" * ((8 - len(cleaned) % 8) % 8)
+    key = base64.b32decode(cleaned + padding, casefold=True)
+    counter = (int(time.time()) if for_time is None else int(for_time)) // 30
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{binary % 1_000_000:06d}"
+
+
+def verify_totp(secret: str, code: str, *, window: int = 1) -> bool:
+    candidate = "".join(str(code).split())
+    if not candidate.isdigit() or len(candidate) != 6:
+        return False
+    current = int(time.time()) // 30
+    return any(
+        secrets.compare_digest(totp_code(secret, for_time=(counter * 30)), candidate)
+        for counter in range(current - window, current + window + 1)
+    )
+
+
+def provision_uri(secret: str, account_name: str, issuer: str = "Jalora") -> str:
+    from urllib.parse import quote
+
+    return (
+        "otpauth://totp/"
+        f"{quote(issuer)}:{quote(account_name)}"
+        f"?secret={quote(secret)}&issuer={quote(issuer)}&algorithm=SHA1&digits=6&period=30"
+    )

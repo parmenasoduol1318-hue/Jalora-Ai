@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = 60 * 24
 
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    real_estate_moderator_user_ids: str = ""
 
     # AI providers -----------------------------------------------------------
     openai_api_key: str | None = None
@@ -60,22 +61,27 @@ class Settings(BaseSettings):
     anthropic_model: str = "claude-sonnet-4-5"
 
     google_api_key: str | None = None
-    google_model: str = "gemini-3.5-flash-lite"
+    google_model: str = "gemini-3.8-flash"
+    google_fallback_models: str = ""
 
     groq_api_key: str | None = None
-    groq_model: str = "openai/gpt-oss-20b"
+    groq_model: str = "openai/gpt-oss-120b"
+    groq_fallback_models: str = "qwen/qwen3.8-27b,llama-3.3-70b-versatile"
 
     deepseek_api_key: str | None = None
     deepseek_model: str = "deepseek-chat"
 
     mistral_api_key: str | None = None
-    mistral_model: str = "mistral-small-latest"
+    mistral_model: str = "mistral-large-latest"
+    mistral_fallback_models: str = "codestral-latest"
 
     openrouter_api_key: str | None = None
     openrouter_model: str = "openrouter/free"
+    openrouter_fallback_models: str = ""
 
     nvidia_api_key: str | None = None
-    nvidia_model: str = "nvidia/nemotron-3.5-lightning-30b-a3b"
+    nvidia_model: str = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+    nvidia_fallback_models: str = ""
 
     # Agent chat generation limits. Long research, computation, and artifact
     # workflows need more time and output room; both remain bounded/configurable.
@@ -88,6 +94,11 @@ class Settings(BaseSettings):
 
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
+    ollama_coding_model: str = "qwen2.5-coder:7b"
+
+    # The enhanced router can be disabled to restore the legacy provider order.
+    advanced_llm_router_enabled: bool = True
+    free_models_only: bool = False
 
     # LMStudio — local, keyless, OpenAI-compatible endpoint.
     # Runs on localhost; defaults to the standard LMStudio server port.
@@ -99,9 +110,8 @@ class Settings(BaseSettings):
     jan_base_url: str | None = None
     jan_model: str = "llama3-8b-instruct"
 
-    # Compatibility preference for local-provider clients. Chat routing opts
-    # into local endpoints through the per-user preferred_provider setting or
-    # an explicit provider override; automatic routing skips them by default.
+    # Preferred local provider for auto-routing when no cloud key is set or as
+    # the first fallback. Options: "lmstudio" (default), "jan", "ollama".
     local_provider_preference: str = "lmstudio"
 
     # Cohere — cloud provider with OpenAI-compatible endpoint.
@@ -110,7 +120,8 @@ class Settings(BaseSettings):
 
     # Cerebras Cloud — cloud provider with OpenAI-compatible endpoint.
     cerebras_api_key: str | None = None
-    cerebras_model: str = "qwen-3.8-27b"
+    cerebras_model: str = "gpt-oss-120b"
+    cerebras_fallback_models: str = "qwen-3.8-27b"
 
     # Perplexity — cloud provider with OpenAI-compatible endpoint.
     perplexity_api_key: str | None = None
@@ -145,13 +156,13 @@ class Settings(BaseSettings):
 
     # Ollama generation options (stage 4): tuned defaults sent with every
     # local model call. num_ctx scales per tier so the heavy model gets a real
-    # long context while the survival model stays fast and small. top_p is
+    # long context while the survival model can handle larger agent prompts. top_p is
     # relaxed a touch and repeat_penalty raised to cut repetition hallucinations
     # on the small models; temperature stays at the 0.6 sweet spot.
     ollama_num_ctx_heavy: int = 32768
     ollama_num_ctx_mid: int = 16384
     ollama_num_ctx_light: int = 16384
-    ollama_num_ctx_survival: int = 8192
+    ollama_num_ctx_survival: int = 16384
     ollama_top_p: float = 0.9
     ollama_repeat_penalty: float = 1.15
 
@@ -311,16 +322,18 @@ class Settings(BaseSettings):
     voice_max_seconds: int = 600
     # Voice latency / speed tuning (Phase 1 live call):
     #   * voice_vad_silence_ms — trailing silence before a user's utterance is
-    #     finalised and sent to STT. 650ms avoids cutting off natural pauses
-    #     between phrases while keeping turn-taking responsive.
+    #     finalised and sent to STT. 300ms keeps real-time feel vs. the 800ms
+    #     conservative default; raise for noisy environments.
     #   * voice_fast_model — optional smaller Ollama/cloud model the live-voice
     #     path prefers for speed; empty = use the normal tier ladder.
     #   * voice_stream_tokens — when True, LLM tokens are pushed incrementally
     #     into TTS so the assistant speaks while still generating (overlapped
-    #     speech). The streaming path is covered by offline tests.
-    voice_vad_silence_ms: int = 650
+    #     speech). When False (the default for now, to keep the buffered path
+    #     and the existing offline tests stable), the whole reply is buffered
+    #     first. Flip to True once the streaming TTS sink is proven offline.
+    voice_vad_silence_ms: int = 300
     voice_fast_model: str | None = None
-    voice_stream_tokens: bool = True
+    voice_stream_tokens: bool = False
     # Optional cloud STT providers (only used when selected/falling back).
     deepgram_api_key: str | None = None
 
@@ -349,9 +362,8 @@ class Settings(BaseSettings):
     # Single source for public URLs: the OAuth callback derives from it, so dev
     # (:5173 Vite) / served (:8000) / deployed only differ by this one value.
     public_base_url: str = "http://localhost:5173"
-    # Browser destination after an OAuth flow or device pairing is completed.
-    # Keep distinct from public_base_url, which must remain the backend origin
-    # for provider callbacks.
+    # Browser return target after server-side OAuth finishes. Defaults to the
+    # public base URL for existing local development setups.
     frontend_base_url: str | None = None
 
     # Phase E (§34-38, §76): Gmail OAuth2. The official sending address for
@@ -537,19 +549,45 @@ class Settings(BaseSettings):
         return f"{self.public_base_url.rstrip('/')}/api/integrations/oauth/callback"
 
     @property
-    def spa_base_url(self) -> str:
-        """Return the browser app origin, keeping backend callback URLs separate."""
-        if self.frontend_base_url:
-            return self.frontend_base_url.rstrip("/")
-
-        public_base = self.public_base_url.rstrip("/")
-        if urlsplit(public_base).hostname in {"localhost", "127.0.0.1", "::1"}:
-            return public_base
-        return "https://jalora-ai.vercel.app"
-
-    @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def cors_origin_regex(self) -> str | None:
+        origins = self.cors_origin_list
+        vercel_origins = [
+            origin for origin in origins
+            if origin.startswith("https://") and origin.endswith(".vercel.app")
+        ]
+        if not vercel_origins:
+            return None
+        escaped = "|".join(
+            origin.replace(".", r"\.").replace("*", r".*")
+            for origin in vercel_origins
+        )
+        return rf"^(?:{escaped})$"
+
+    @property
+    def normalized_database_url(self) -> str:
+        url = (self.database_url or "").strip()
+        if url.startswith("postgres://"):
+            return "postgresql+psycopg://" + url[len("postgres://"):]
+        if url.startswith("postgresql://"):
+            return "postgresql+psycopg://" + url[len("postgresql://"):]
+        if url.startswith("postgresql+psycopg://"):
+            return url
+        if url.startswith("postgresql+psycopg2://"):
+            return "postgresql+psycopg://" + url[len("postgresql+psycopg2://"):]
+        return url
+
+    @property
+    def database_dialect(self) -> str:
+        parsed = urlsplit(self.normalized_database_url)
+        if parsed.scheme.startswith("postgresql"):
+            return "postgresql"
+        if parsed.scheme.startswith("sqlite"):
+            return "sqlite"
+        return parsed.scheme
 
     @property
     def is_production(self) -> bool:
@@ -616,6 +654,72 @@ def validate_settings(settings: Settings) -> list[str]:
             raise RuntimeError(
                 "JALORA_CREDENTIALS_ENCRYPTION_KEY must be a valid Fernet key."
             ) from exc
+        database_url = settings.normalized_database_url
+        if not database_url:
+            raise RuntimeError("JALORA_DATABASE_URL must be set in production.")
+        if database_url.startswith("sqlite"):
+            raise RuntimeError(
+                "SQLite is not an approved multi-instance production database. "
+                "Set JALORA_DATABASE_URL to a supported PostgreSQL URL."
+            )
+        if not database_url.startswith("postgresql"):
+            raise RuntimeError(
+                "Production database URL must use PostgreSQL. "
+                "Unsupported database URL scheme."
+            )
+        if not settings.redis_url:
+            raise RuntimeError(
+                "JALORA_REDIS_URL must be set in production; process-local "
+                "rate limiting and run coordination are not production-safe."
+            )
+        origins = settings.cors_origin_list
+        if not origins:
+            raise RuntimeError("JALORA_CORS_ORIGINS must contain trusted HTTPS origins.")
+        for origin in origins:
+            parsed_origin = urlsplit(origin)
+            if (
+                parsed_origin.scheme != "https"
+                or not parsed_origin.hostname
+                or parsed_origin.path
+                or parsed_origin.query
+                or parsed_origin.fragment
+                or "*" in origin
+                or parsed_origin.hostname.lower() in {"localhost", "127.0.0.1", "::1"}
+            ):
+                raise RuntimeError(
+                    "JALORA_CORS_ORIGINS must contain exact public HTTPS origins "
+                    "without wildcards or localhost."
+                )
+        public_base = urlsplit(settings.public_base_url)
+        if (
+            public_base.scheme != "https"
+            or not public_base.hostname
+            or public_base.hostname.lower() in {"localhost", "127.0.0.1", "::1"}
+            or public_base.path
+            or public_base.query
+            or public_base.fragment
+        ):
+            raise RuntimeError(
+                "JALORA_PUBLIC_BASE_URL must be an HTTPS URL on the public deployment host."
+            )
+        frontend_base = urlsplit(settings.frontend_base_url or "")
+        frontend_origin = (
+            f"{frontend_base.scheme}://{frontend_base.netloc}"
+            if frontend_base.scheme and frontend_base.netloc
+            else ""
+        )
+        if (
+            frontend_base.scheme != "https"
+            or not frontend_base.hostname
+            or frontend_base.path
+            or frontend_base.query
+            or frontend_base.fragment
+            or frontend_origin not in origins
+        ):
+            raise RuntimeError(
+                "JALORA_FRONTEND_BASE_URL must be an exact HTTPS origin included "
+                "in JALORA_CORS_ORIGINS."
+            )
         if not settings.any_chat_provider_configured():
             warnings.append("No AI provider API key configured; chat will be unavailable.")
     else:

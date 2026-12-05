@@ -32,7 +32,7 @@ jalora/
 ├── docs/                    Deployment, operations and project documentation
 ├── data/                    Local runtime data; production data must be persisted
 ├── Dockerfile               Builds the frontend and backend container
-├── docker-compose.yml       Local single-host app + Redis deployment
+├── docker-compose.yml       Local single-host app + PostgreSQL + Redis deployment
 ├── .dockerignore            Excludes local and secret files from image builds
 └── .gitignore               Excludes local secrets and generated files from Git
 ```
@@ -44,12 +44,47 @@ directories; the current `Dockerfile` builds from `backend/`,
 `frontend-react/`, and two maintenance scripts under `scripts/`. Do not assume
 the other root directories are present inside the container.
 
-The Dockerfile and Compose file describe an alternative single-host Docker
-deployment. For the Render + Vercel setup below, Render runs the backend and
-Vercel builds/hosts the frontend separately; use persistent backend storage for
-the database and generated files.
+The Dockerfile and Compose file describe a single-host Docker deployment with
+PostgreSQL, Redis, and a persistent Jalora data volume. For the Render + Vercel
+setup below, use Render-managed PostgreSQL and Redis plus a persistent disk for
+uploaded and generated files; Vercel hosts the frontend separately.
+
+## Single-host Docker Compose
+
+The Compose stack uses PostgreSQL, Redis, and a named persistent volume for
+uploads, generated files, and workspaces. Create an untracked root `.env` and
+provide the following values from a secret manager or generated locally:
+
+| Variable | Required value |
+|---|---|
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Dedicated database credentials |
+| `JALORA_DATABASE_URL` | PostgreSQL URL pointing to `db:5432` and the same database |
+| `JALORA_JWT_SECRET` | Random secret of at least 32 characters |
+| `JALORA_CREDENTIALS_ENCRYPTION_KEY` | Separate valid Fernet key |
+| `JALORA_CORS_ORIGINS` | Exact public HTTPS frontend origin(s), comma-separated |
+| `JALORA_PUBLIC_BASE_URL` | Public HTTPS API origin |
+| `JALORA_FRONTEND_BASE_URL` | Exact frontend origin also listed in CORS |
+
+Compose sets `JALORA_REDIS_URL` to its private Redis service. Never add public
+ports for PostgreSQL or Redis. Start with `docker compose up -d --build` and
+verify `docker compose ps` and `http://localhost:8000/api/health`. Put the
+service behind an HTTPS reverse proxy before exposing it publicly. This
+single-host configuration does not replace live database backup/restore drills
+or production concurrency acceptance.
 
 ## Render: FastAPI backend
+
+### PostgreSQL requirement
+
+Production no longer treats SQLite as an approved multi-instance database.
+Set `JALORA_DATABASE_URL` to a PostgreSQL URL. Render commonly supplies
+`postgres://...`; the application accepts and normalizes it to
+`postgresql+psycopg://...`. Supplied URLs such as
+`postgresql://...` and `postgresql+psycopg://...` are also accepted.
+
+The backend declares `psycopg[binary]` in `backend/requirements.txt`.
+Do not add a separate PostgreSQL URL for Vercel; only the browser-facing
+frontend origin belongs in `JALORA_CORS_ORIGINS`.
 
 Create a **Web Service** in Render connected to this GitHub repository, then set:
 
@@ -78,58 +113,198 @@ python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().d
 | `JALORA_ENV` | `production` |
 | `JALORA_JWT_SECRET` | First command's output; at least 32 characters |
 | `JALORA_CREDENTIALS_ENCRYPTION_KEY` | Second command's output; valid Fernet key, different from JWT secret |
-| `JALORA_CORS_ORIGINS` | Your exact Vercel origin, e.g. `https://jalora.vercel.app` (no path or trailing slash) |
-| `JALORA_PUBLIC_BASE_URL` | Your public **Render backend** URL, e.g. `https://jalora-api.onrender.com` |
+| `JALORA_DATABASE_URL` | Render PostgreSQL internal URL (`postgres://...` is normalized by the app) |
+| `JALORA_REDIS_URL` | Render Redis internal URL; required for production startup |
+| `JALORA_CORS_ORIGINS` | `https://jalora-ai.vercel.app` (frontend origin only; no path or trailing slash) |
+| `JALORA_PUBLIC_BASE_URL` | `https://jalora-ai.onrender.com` (public Render backend URL; never localhost in production) |
+| `JALORA_FRONTEND_BASE_URL` | `https://jalora-ai.vercel.app` (browser destination after OAuth) |
+| `JALORA_GMAIL_CLIENT_ID` / `JALORA_GMAIL_CLIENT_SECRET` | Google Cloud OAuth client ID and secret; shared by Gmail, Calendar, and Drive |
+| `JALORA_GMAIL_REDIRECT_URI` | Leave empty to derive from `JALORA_PUBLIC_BASE_URL`, or set `https://jalora-ai.onrender.com/api/integrations/gmail/callback` |
 | One model-provider key | For example `JALORA_OPENAI_API_KEY` or `JALORA_ANTHROPIC_API_KEY` |
 
-The Vercel URL belongs in CORS because it is the browser origin. The Render URL
-belongs in `JALORA_PUBLIC_BASE_URL` because OAuth callbacks and server webhooks
-must reach the backend. Register the callback URLs derived from the Render URL
-with OAuth providers. If you add a custom domain, use its exact HTTPS origin(s)
-instead.
+Keep these values distinct: CORS must allow the Vercel browser origin, while
+`JALORA_PUBLIC_BASE_URL` must be the Render backend origin because OAuth
+callbacks and server webhooks must reach the backend. Do not set
+`JALORA_CORS_ORIGINS` to the backend URL. Register the callback URLs derived
+from the Render URL with OAuth providers. If you add a custom domain, use its
+exact HTTPS origin(s) instead.
+
+For Vercel, set its API/proxy environment to the exact Render HTTPS backend
+origin. Use an exact allowlist in `JALORA_CORS_ORIGINS`, for example:
+
+```text
+JALORA_CORS_ORIGINS=https://jalora-ai.vercel.app
+JALORA_PUBLIC_BASE_URL=https://jalora-api.onrender.com
+JALORA_FRONTEND_BASE_URL=https://jalora-ai.vercel.app
+```
+
+Do not add a path or trailing slash. Preview deployments require their exact
+HTTPS origins to be added intentionally; wildcard Vercel origins are not
+silently implied by the default configuration.
+
+Set these three URL-related Render variables distinctly:
+
+```text
+JALORA_PUBLIC_BASE_URL=https://jalora-ai.onrender.com
+JALORA_FRONTEND_BASE_URL=https://jalora-ai.vercel.app
+JALORA_CORS_ORIGINS=https://jalora-ai.vercel.app
+```
+
+`JALORA_PUBLIC_BASE_URL` is the backend callback origin; `JALORA_FRONTEND_BASE_URL`
+is where a browser lands after connecting an integration; and
+`JALORA_CORS_ORIGINS` is the permitted browser origin. Do not use the old
+`http://localhost:8000` Gmail callback or localhost as the production public
+base. Device-pair links are generated on the frontend origin, for example
+`https://jalora-ai.vercel.app/device-companion#pair_request_id=...&pair_code=...`;
+the fragment contains a short-lived pairing capability and is generated per
+request.
+
+In Google Cloud Console, use an OAuth client of type **Web application** and
+add both of these Authorized redirect URIs:
+
+```text
+https://jalora-ai.onrender.com/api/integrations/gmail/callback
+https://jalora-ai.onrender.com/api/integrations/oauth/callback
+```
+
+The second callback is shared by Google Calendar and Drive. The application
+identifies which integration to complete from the returned OAuth `state`; the
+provider does not need to be added to the callback URL. No Authorized
+JavaScript origin is required for this server-side OAuth flow. In the Google
+OAuth consent screen, enable the Gmail, Calendar, and Drive APIs/scopes you
+intend to use and add your account as a test user while the app is in Testing.
+Google may require verification for some scopes before allowing general
+production users.
+
+Gmail (the mailbox integration), Calendar, and Drive all use the same Google
+OAuth client credentials in Render: `JALORA_GMAIL_CLIENT_ID` and
+`JALORA_GMAIL_CLIENT_SECRET`. After saving those values and the URL settings,
+redeploy the Render service, then use each Connect action in JALORA and approve
+the requested access in Google. Existing localhost callback entries may remain
+in the Google client for local development; they are not used by production.
+
+Other cloud providers require their own provider-app credentials in Render and
+their callback URL registered with that provider:
+
+| Integration | Render credential variables | Provider callback |
+|---|---|---|
+| Slack | `JALORA_SLACK_CLIENT_ID`, `JALORA_SLACK_CLIENT_SECRET` | `https://jalora-ai.onrender.com/api/integrations/oauth/callback` |
+| GitHub | `JALORA_GITHUB_CLIENT_ID`, `JALORA_GITHUB_CLIENT_SECRET` | `https://jalora-ai.onrender.com/api/integrations/oauth/callback` |
+| Notion | `JALORA_NOTION_CLIENT_ID`, `JALORA_NOTION_CLIENT_SECRET` | `https://jalora-ai.onrender.com/api/integrations/oauth/callback` |
+| Spotify | `JALORA_SPOTIFY_CLIENT_ID`, `JALORA_SPOTIFY_CLIENT_SECRET` | `https://jalora-ai.onrender.com/api/integrations/oauth/callback` |
+| Dropbox | `JALORA_DROPBOX_CLIENT_ID`, `JALORA_DROPBOX_CLIENT_SECRET` | `https://jalora-ai.onrender.com/api/integrations/oauth/callback` |
+| Stripe Connect | `JALORA_STRIPE_CLIENT_ID`, `JALORA_STRIPE_CLIENT_SECRET` | `https://jalora-ai.onrender.com/api/integrations/oauth/callback` |
+
+Only configure the providers you intend to use. Their app credentials and
+provider-side scopes/permissions must also be enabled in each provider's
+developer console.
 
 ### Render persistent data
 
+Create a Render PostgreSQL database and Redis instance and use their private
+internal connection URLs in `JALORA_DATABASE_URL` and `JALORA_REDIS_URL`.
+Production startup rejects SQLite, missing Redis, wildcard/non-HTTPS CORS
+origins, and a frontend origin not present in the exact CORS allowlist.
+
 Render's local filesystem is not persistent across deploys unless you attach a
-persistent disk. Add a disk mounted at `/var/data`, then set:
+persistent disk. Add a disk mounted at `/var/data` for uploaded/generated files,
+then set:
 
 ```text
 JALORA_DATA_DIR=/var/data
 JALORA_UPLOAD_DIR=/var/data/uploads
 JALORA_OUTPUTS_DIR=/var/data/outputs
+JALORA_WORKSPACES_DIR=/var/data/workspaces
 JALORA_CREATIVE_DIR=/var/data/uploads
-JALORA_DATABASE_URL=sqlite:////var/data/jalora.db
 ```
 
-Keep a single backend instance when using SQLite and provision a disk plan that
-supports persistent storage. Without the disk and these paths, database records
-and generated/uploaded files can be lost when Render replaces the instance.
-Arrange backups separately.
+PostgreSQL data lives in the managed database, not on this disk. Without the
+persistent disk and these paths, generated/uploaded files can be lost when
+Render replaces the instance. Arrange provider-managed backups, encrypted
+off-site copies, and restore drills separately. Keep one API process/instance
+until production concurrency, scheduler failover, and worker behavior have
+passed an environment-specific acceptance test; do not infer those guarantees
+from the local test suite.
 
 Also configure **at least one** model provider on Render:
 
-| Provider | Render variable |
-|---|---|
-| OpenAI | `JALORA_OPENAI_API_KEY` |
-| Anthropic | `JALORA_ANTHROPIC_API_KEY` |
-| Google | `JALORA_GOOGLE_API_KEY` |
-| Groq | `JALORA_GROQ_API_KEY` |
-| DeepSeek | `JALORA_DEEPSEEK_API_KEY` |
-| Mistral | `JALORA_MISTRAL_API_KEY` |
-| OpenRouter | `JALORA_OPENROUTER_API_KEY` |
-| Ollama | `JALORA_OLLAMA_BASE_URL`, `JALORA_OLLAMA_MODEL` (Ollama must be publicly/reliably reachable from Render) |
+| Provider | Render key variable | Default model | OpenAI-compatible base URL |
+|---|---|---|---|
+| Google AI Studio | `JALORA_GOOGLE_API_KEY` | `gemini-3.8-flash` | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| Groq | `JALORA_GROQ_API_KEY` | `openai/gpt-oss-120b` | `https://api.groq.com/openai/v1` |
+| Cerebras | `JALORA_CEREBRAS_API_KEY` | `gpt-oss-120b` | `https://api.cerebras.ai/v1` |
+| OpenRouter | `JALORA_OPENROUTER_API_KEY` | `openrouter/free` | `https://openrouter.ai/api/v1` |
+| NVIDIA NIM | `JALORA_NVIDIA_API_KEY` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | `https://integrate.api.nvidia.com/v1` |
+| Mistral | `JALORA_MISTRAL_API_KEY` | `mistral-large-latest` | `https://api.mistral.ai/v1` |
+| OpenAI | `JALORA_OPENAI_API_KEY` | Configured by `JALORA_OPENAI_MODEL` | `https://api.openai.com/v1` |
+| Anthropic | `JALORA_ANTHROPIC_API_KEY` | Configured by `JALORA_ANTHROPIC_MODEL` | `https://api.anthropic.com` |
+| DeepSeek | `JALORA_DEEPSEEK_API_KEY` | Configured by `JALORA_DEEPSEEK_MODEL` | `https://api.deepseek.com/v1` |
+| Ollama | `JALORA_OLLAMA_BASE_URL`, `JALORA_OLLAMA_MODEL` | Configured by `JALORA_OLLAMA_MODEL` | Your reachable Ollama `/v1` endpoint |
 
-Add only keys for providers you actually use. A local Ollama URL such as
+Jalora supports Google, Groq, Cerebras, OpenRouter, NVIDIA NIM, and Mistral
+through their OpenAI-compatible chat endpoints. Their model IDs are configurable
+with the corresponding `JALORA_*_MODEL` variables; the listed defaults are
+starting choices, not a guarantee of free availability. Free quotas, account
+eligibility, model names, and tool-calling support can change by provider.
+Configure a provider key in Render for a shared service key, or each signed-in
+user can connect their own key in Jalora **Settings → Providers**. User keys
+are encrypted at rest and not returned by the API.
+
+Create provider keys in their official dashboards:
+
+| Provider | API key page |
+|---|---|
+| Google AI Studio | [Get API key](https://aistudio.google.com/apikey) |
+| Groq | [Groq API keys](https://console.groq.com/keys) |
+| Cerebras | [Cerebras Cloud](https://cloud.cerebras.ai/) |
+| OpenRouter | [OpenRouter keys](https://openrouter.ai/keys) |
+| NVIDIA NIM | [NVIDIA Build](https://build.nvidia.com/) |
+| Mistral | [Mistral API keys](https://console.mistral.ai/api-keys) |
+
+Add these values as Render environment variables for a shared service key.
+Alternatively, each user can paste their own key in Jalora **Settings →
+Providers**; per-user keys are encrypted at rest. The application cannot create
+provider accounts or keys on a user's behalf.
+
+Automatic routing prefers Groq, Google AI Studio, Cerebras, NVIDIA NIM,
+Mistral, OpenRouter, and Ollama, then the existing providers and local
+alternatives.
+The router can be rolled back to its legacy provider ordering with
+`JALORA_ADVANCED_LLM_ROUTER_ENABLED=false`. Comma-separated alternates can be
+configured with `JALORA_GROQ_FALLBACK_MODELS`,
+`JALORA_CEREBRAS_FALLBACK_MODELS`, `JALORA_GOOGLE_FALLBACK_MODELS`,
+`JALORA_MISTRAL_FALLBACK_MODELS`, `JALORA_NVIDIA_FALLBACK_MODELS`, and
+`JALORA_OPENROUTER_FALLBACK_MODELS`.
+
+The configured models are one model per provider by default, except OpenRouter's
+`openrouter/free` router, which chooses among OpenRouter's currently available
+free models. In Settings, **Use free models only** restricts routing to local
+providers and explicitly `:free` OpenRouter models. It never falls back to a
+paid provider; local fallback is Ollama/LM Studio/Jan. Configure only verified
+free model IDs in `JALORA_OPENROUTER_FALLBACK_MODELS`. Free quotas and model
+availability can change. Transient errors (rate limits, service errors, and
+connection/timeouts) enter a cooldown; authentication, invalid-model, and
+malformed-request errors are not retried as transient failures. In Settings,
+manually preferred providers stay pinned unless **Allow fallback when a
+preferred provider is unavailable** is enabled.
+
+Consult each provider's model catalog for current availability; the provider
+may change model access or require enabling a model. A local Ollama URL such as
 `http://localhost:11434` will not reach Ollama on your personal computer from
 Render.
 
-Ollama and LM Studio are disabled for each account by default. A user can opt
-in from Settings, but the provider URL/model remain server-level configuration:
-in a hosted deployment, opting in uses the deployment's configured endpoint,
-not a model server running on that user's phone or laptop. Do not enable a
-shared local endpoint for untrusted users.
+For an optional live connectivity and tool-calling check, configure the
+providers you authorize and run `python scripts/verify_providers.py` from the
+`backend` directory. It reports provider/model, latency, and tool-call support;
+it does not execute the sample tool or print credentials or model responses.
 
 ## Vercel: React frontend
+
+For the current deployment, the Jalora interface is at
+<https://jalora-ai.vercel.app>. The Render host
+<https://jalora-ai.onrender.com> is the API service; its root status JSON is
+not the frontend. Direct navigation to `/chat` and the API health rewrite were
+verified on 2026-11-25.
 
 Create a Vercel project from the same GitHub repository and set:
 
@@ -179,8 +354,9 @@ to the Render backend. The rewrite preserves the request path and query string,
 so `/api/tasks?status=running` is forwarded as
 `https://jalora-ai.onrender.com/api/tasks?status=running`. Authorization
 headers, request bodies (including multipart uploads), and streaming responses
-are sent through this HTTP rewrite; authentication in this app uses bearer
-tokens, not cookies.
+are sent through this HTTP rewrite. Most protected requests use bearer access
+tokens; session renewal and logout also use the HttpOnly refresh cookie. The
+frontend sends same-origin credentials through the Vercel rewrite.
 
 The live voice WebSocket is **not** sent through the HTTP rewrite. The frontend
 uses `VITE_API_WS_ORIGIN` to connect with `wss://jalora-ai.onrender.com/api/voice/live`.
@@ -198,11 +374,11 @@ appropriate. The Vercel `/api` rewrite makes browser HTTP requests same-origin;
 this CORS allowlist is still the correct explicit backend policy for any direct
 browser-to-Render HTTP requests.
 
-At the time this guide was checked, a direct CORS preflight from
-`https://jalora-ai.vercel.app` to Render returned `400` without an
-`Access-Control-Allow-Origin` header. The Render environment variable must be
-updated in the dashboard and the service redeployed; this repository cannot
-change Render's live environment on your behalf.
+An earlier check found a failed direct CORS preflight. On 2026-11-25, a direct
+preflight from `https://jalora-ai.vercel.app` to Render returned `200` with
+`Access-Control-Allow-Origin: https://jalora-ai.vercel.app` and
+`Access-Control-Allow-Credentials: true`. Recheck after deployment changes;
+this preflight does not validate authenticated requests or cookie attributes.
 
 After both services deploy, check the backend directly and through the Vercel
 proxy:
@@ -229,9 +405,9 @@ WebSocket setting is active.
 - **Other provider integrations:** set only the needed
   `JALORA_SLACK_*`, `JALORA_GITHUB_*`, `JALORA_NOTION_*`, `JALORA_SPOTIFY_*`,
   `JALORA_DROPBOX_*`, `JALORA_STRIPE_*`, or `JALORA_AMADEUS_*` variables.
-- **Redis/tracing/features:** add `JALORA_REDIS_URL`,
-  `JALORA_TRACING_*`, voice, image, maps, scheduler, and rate-limit settings
-  only when required. The exact supported names/defaults are listed in
+- **Redis/tracing/features:** `JALORA_REDIS_URL` is mandatory in production.
+  Add `JALORA_TRACING_*`, voice, image, maps, scheduler, and other feature
+  settings only when required. The exact supported names/defaults are listed in
   [`backend/.env.example`](../backend/.env.example); put backend variables in
   Render, not Vercel.
 

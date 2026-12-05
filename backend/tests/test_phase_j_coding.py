@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -63,15 +64,18 @@ def test_null_byte_rejected(client):
     assert exc.value.code == "INVALID_PATH"
 
 
-def test_symlink_escape_rejected(client, tmp_path, external_directory_link):
+def test_symlink_escape_rejected(client, tmp_path):
     _, user_id = _user(client, "esc4@test.com")
     root = _workspace(user_id)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "outside.txt").write_text("top secret", encoding="utf-8")
-    external_directory_link(root / "link", outside)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("top secret", encoding="utf-8")
+    link = root / "link.txt"
+    try:
+        os.symlink(outside, link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation not permitted on this platform")
     with pytest.raises(sandbox.SandboxError) as exc:
-        sandbox.read_file(user_id, "link/outside.txt")
+        sandbox.read_file(user_id, "link.txt")
     assert exc.value.code == "PATH_ESCAPE"
 
 

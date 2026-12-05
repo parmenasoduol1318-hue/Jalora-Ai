@@ -8,28 +8,39 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from app.config import Settings
-from app.errors import BadRequestError, ModelNotConfiguredError
+from app.errors import (
+    BadRequestError,
+    ModelNotConfiguredError,
+    ServiceUnavailableError,
+)
 from app.services import model_router as mr
 from app.services import ollama_memory
+from app.services import provider_health
+from app.services import provider_extensions
 from app.services.model_router import ModelRouter, estimate_complexity
 
 _PROVIDER_KEY_ENV = (
     "JALORA_OPENAI_API_KEY", "JALORA_ANTHROPIC_API_KEY", "JALORA_GOOGLE_API_KEY",
     "JALORA_GROQ_API_KEY", "JALORA_DEEPSEEK_API_KEY", "JALORA_MISTRAL_API_KEY",
     "JALORA_OPENROUTER_API_KEY", "JALORA_TAVILY_API_KEY", "JALORA_DEFAULT_PROVIDER",
-    "JALORA_POOLSIDE_API_KEY", "JALORA_NVIDIA_API_KEY",
+    "JALORA_POOLSIDE_API_KEY", "JALORA_CEREBRAS_API_KEY", "JALORA_NVIDIA_API_KEY",
 )
 
 # ``app.services.provider_extensions`` (imported via ``app.main`` in conftest)
-# registers local providers in AUTO_PRIORITY, but they require explicit opt-in.
+# appends local alternatives after the preferred cloud providers, with Ollama
+# preceding LM Studio and Jan as the first keyless runtime.
+LOCAL_FALLBACK = "ollama"
 LOCAL_KEYLESS = ("lmstudio", "jan", "ollama")
 
 
 @pytest.fixture(autouse=True)
 def _clean_provider_env(monkeypatch):
     """Tests must not see keys from the developer's shell or jalora/.env."""
+    provider_health.reset()
     for name in _PROVIDER_KEY_ENV:
         monkeypatch.delenv(name, raising=False)
+    yield
+    provider_health.reset()
 
 
 def _settings(**overrides) -> Settings:
@@ -51,11 +62,11 @@ def test_unknown_provider_override_rejected():
 
 
 def test_unconfigured_provider_override_falls_back():
-    # A soft preference for a provider that is not configured falls back only
-    # to another provider the user has configured.
+    # A soft preference for a provider that is not configured must not fail
+    # the turn: route silently to the next available provider (local, keyless).
     router = ModelRouter(_settings())
-    with pytest.raises(ModelNotConfiguredError):
-        router.route(provider_override="openai")
+    route = router.route(provider_override="openai")
+    assert route.provider.name == LOCAL_FALLBACK
 
 
 def test_provider_override_selects_spec():
@@ -74,13 +85,45 @@ def test_poolside_provider_uses_official_openai_compatible_endpoint():
     assert route.model == "laguna-s-2.1"
 
 
-def test_nvidia_provider_uses_official_openai_compatible_endpoint():
-    router = ModelRouter(_settings(nvidia_api_key="nvidia-test-key"))
-    route = router.route(provider_override="nvidia")
-    assert route.provider.name == "nvidia"
-    assert route.provider.base_url == "https://integrate.api.nvidia.com/v1"
-    assert route.provider.api_key == "nvidia-test-key"
-    assert route.model == "nvidia/nemotron-3.5-lightning-30b-a3b"
+def test_requested_openai_compatible_providers_use_configured_models():
+    settings = _settings(
+        google_api_key="google-test",
+        google_model="gemini-3.5-flash-lite",
+        groq_api_key="groq-test",
+        groq_model="openai/gpt-oss-20b",
+        cohere_api_key="cohere-test",
+        cerebras_api_key="cerebras-test",
+        cerebras_model="qwen-3.8-27b",
+        openrouter_api_key="openrouter-test",
+        openrouter_model="openrouter/free",
+        nvidia_api_key="nvidia-test",
+        nvidia_model="nvidia/nemotron-3.5-lightning-30b-a3b",
+        mistral_api_key="mistral-test",
+        mistral_model="mistral-small-latest",
+    )
+    router = ModelRouter(settings)
+    expected = {
+        "google": ("https://generativelanguage.googleapis.com/v1beta/openai",
+                   "gemini-3.5-flash-lite", "google-test"),
+        "groq": ("https://api.groq.com/openai/v1",
+                 "openai/gpt-oss-20b", "groq-test"),
+        "cohere": ("https://api.cohere.ai/compatibility/v1",
+                   "command-r-plus", "cohere-test"),
+        "cerebras": ("https://api.cerebras.ai/v1",
+                     "qwen-3.8-27b", "cerebras-test"),
+        "openrouter": ("https://openrouter.ai/api/v1",
+                       "openrouter/free", "openrouter-test"),
+        "nvidia": ("https://integrate.api.nvidia.com/v1",
+                   "nvidia/nemotron-3.5-lightning-30b-a3b", "nvidia-test"),
+        "mistral": ("https://api.mistral.ai/v1",
+                    "mistral-small-latest", "mistral-test"),
+    }
+
+    for provider, (base_url, model, api_key) in expected.items():
+        route = router.route(provider_override=provider)
+        assert route.provider.base_url == base_url
+        assert route.model == model
+        assert route.provider.api_key == api_key
 
 
 def test_pinned_default_provider_wins():
@@ -91,160 +134,65 @@ def test_pinned_default_provider_wins():
 
 
 def test_pinned_default_provider_unconfigured_falls_back():
-    # A pinned cloud default is a soft hint, but local endpoints are not an
-    # implicit automatic fallback.
+    # A pinned default that is not configured is a soft hint: auto-routing
+    # takes over (local providers are keyless), so open-source-only setups work.
     router = ModelRouter(_settings(default_provider="groq"))
-    with pytest.raises(ModelNotConfiguredError):
-        router.route(message="hello")
+    route = router.route(message="hello")
+    assert route.provider.name == LOCAL_FALLBACK
 
 
 def test_auto_picks_first_configured_by_priority():
-    router = ModelRouter(_settings(anthropic_api_key="a", openai_api_key="sk-x"))
+    router = ModelRouter(_settings(
+        groq_api_key="gsk-x",
+        google_api_key="g-x",
+        cerebras_api_key="c-x",
+    ))
     route = router.route(message="hello")
-    assert route.provider.name == "openai"
+    assert route.provider.name == "groq"
     assert route.reason.startswith("auto (simple, text)")
 
 
 def test_complexity_uses_strong_model():
     router = ModelRouter(_settings(openai_api_key="sk-x"))
-    simple = router.route(message="hi")
-    complex_ = router.route(message="research and compare architectures step by step")
+    disabled = ["groq", "google", "cerebras", "nvidia", "mistral", "openrouter", "ollama"]
+    simple = router.route(message="hi", disabled=disabled)
+    complex_ = router.route(
+        message="research and compare architectures step by step",
+        disabled=disabled,
+    )
     assert simple.model == "gpt-4o-mini"
     assert complex_.model == "gpt-4o"
 
 
-@pytest.mark.parametrize(
-    ("provider", "api_key_setting", "mapping_name"),
-    [
-        ("groq", "groq_api_key", "groq"),
-        ("google", "google_api_key", "google_ai_studio"),
-        ("openrouter", "openrouter_api_key", "openrouter"),
-        ("mistral", "mistral_api_key", "mistral"),
-        ("nvidia", "nvidia_api_key", "nvidia_nim"),
-        ("cerebras", "cerebras_api_key", "cerebras"),
-    ],
-)
-def test_complex_reasoning_model_mapping_is_used_for_provider_overrides(
-    provider, api_key_setting, mapping_name
-):
-    settings = _settings(**{api_key_setting: "test-provider-key"})
-    router = ModelRouter(settings)
-
-    route = router.route(
-        provider_override=provider,
-        message="research and compare these approaches",
-    )
-
-    configured = mr.COMPLEX_REASONING_MODELS[mapping_name]
-    assert route.provider.name == provider
-    assert route.provider.base_url.rstrip("/") == configured["base_url"].rstrip("/")
-    assert route.model == configured["model"]
-
-
-def test_complex_reasoning_mapping_is_used_for_pinned_provider():
-    router = ModelRouter(
-        _settings(default_provider="mistral", mistral_api_key="mistral-test")
-    )
-
-    route = router.route(message="research and compare these approaches")
-
-    assert route.provider.name == "mistral"
-    assert route.model == mr.COMPLEX_REASONING_MODELS["mistral"]["model"]
-
-
-def test_explicit_model_override_precedes_complex_reasoning_mapping():
-    router = ModelRouter(_settings(groq_api_key="test-provider-key"))
-
-    route = router.route(
-        provider_override="groq",
-        message="research and compare these approaches",
-        model_override="custom-model",
-    )
-
-    assert route.model == "custom-model"
-
-
-def test_complex_reasoning_model_mapping_is_used_in_fallback_chain():
-    router = ModelRouter(
-        _settings(
-            groq_api_key="groq-test",
-            google_api_key="google-test",
-        )
-    )
-
-    routes = router.route_chain(
-        provider_override="groq",
-        message="research and compare these approaches",
-    )
-
-    assert routes[0].provider.name == "groq"
-    assert routes[0].model == mr.COMPLEX_REASONING_MODELS["groq"]["model"]
-    google_route = next(route for route in routes if route.provider.name == "google")
-    assert google_route.model == mr.COMPLEX_REASONING_MODELS[
-        "google_ai_studio"
-    ]["model"]
-
-
-def test_auto_does_not_select_local_endpoints_without_opt_in():
+def test_auto_falls_back_to_local_when_no_keys():
+    # Local providers are keyless, so auto routing still works honestly offline.
     router = ModelRouter(_settings())
-    with pytest.raises(ModelNotConfiguredError):
-        router.route(message="hello")
-
-
-@pytest.mark.parametrize("provider", ["ollama", "lmstudio"])
-def test_local_provider_override_is_an_explicit_opt_in(provider):
-    router = ModelRouter(_settings())
-    route = router.route(provider_override=provider)
-    assert route.provider.name == provider
-
-
-@pytest.mark.parametrize("provider", ["ollama", "lmstudio"])
-def test_pinned_local_default_is_an_explicit_opt_in(provider):
-    router = ModelRouter(_settings(default_provider=provider))
     route = router.route(message="hello")
-    assert route.provider.name == provider
-
-
-def test_auto_route_chain_excludes_local_providers_without_opt_in():
-    router = ModelRouter(_settings(openai_api_key="sk-test"))
-    routes = router.route_chain()
-    assert "ollama" not in [route.provider.name for route in routes]
-    assert "lmstudio" not in [route.provider.name for route in routes]
-
-
-def test_per_user_local_preference_is_an_explicit_opt_in():
-    # chat_service passes the user's preferred_provider through the existing
-    # provider_override route argument.
-    router = ModelRouter(_settings())
-    route = router.route(provider_override="lmstudio")
-    assert route.provider.name == "lmstudio"
-    assert [r.provider.name for r in router.route_chain(
-        provider_override="lmstudio"
-    )][:2] == ["lmstudio", "ollama"]
+    assert route.provider.name == LOCAL_FALLBACK
 
 
 # --- per-user disconnect (provider disabled) -------------------------------
 
 
 def test_disabled_provider_skipped_in_auto():
-    router = ModelRouter(_settings(openai_api_key="sk-x", anthropic_api_key="a-a"))
-    route = router.route(message="hello", disabled=["openai"])
-    assert route.provider.name == "anthropic"
+    router = ModelRouter(_settings(groq_api_key="gsk-x", google_api_key="g-x"))
+    route = router.route(message="hello", disabled=["groq"])
+    assert route.provider.name == "google"
 
 
 def test_disabled_provider_override_falls_back():
     # Even an explicit override is a soft hint when the user has disconnected
     # the provider: fall through to auto-routing instead of erroring.
     router = ModelRouter(_settings(openai_api_key="sk-x"))
-    with pytest.raises(ModelNotConfiguredError):
-        router.route(provider_override="openai", disabled=["openai"])
+    route = router.route(provider_override="openai", disabled=["openai"])
+    assert route.provider.name == LOCAL_FALLBACK
 
 
 def test_pinned_default_provider_disabled_skipped():
     router = ModelRouter(_settings(default_provider="groq", groq_api_key="gsk-test"),
                          )
-    with pytest.raises(ModelNotConfiguredError):
-        router.route(message="hello", disabled=["groq"])
+    route = router.route(message="hello", disabled=["groq"])
+    assert route.provider.name == LOCAL_FALLBACK
 
 
 def test_all_providers_disabled_raises():
@@ -260,6 +208,8 @@ def test_ollama_model_sends_no_auth_header():
     router = ModelRouter(_settings())
     model = router.get_model(router.route(provider_override="ollama"))
     assert model.spec.name == "ollama"
+    assert model.spec.api_style == "ollama"
+    assert model.spec.base_url == "http://localhost:11434"
     headers = model._headers
     assert "Authorization" not in headers
     assert all(headers.values())  # no empty header values
@@ -271,12 +221,81 @@ def test_keyed_provider_sends_bearer_header():
     assert model._headers["Authorization"] == "Bearer sk-test"
 
 
+def test_openrouter_sends_identifying_headers():
+    router = ModelRouter(_settings(openrouter_api_key="or-test"))
+    model = router.get_model(router.route(provider_override="openrouter"))
+    assert model._headers["HTTP-Referer"] == "https://jalora.local"
+    assert model._headers["X-Title"] == "Jalora"
+
+
+def test_free_only_routing_excludes_paid_models_and_providers():
+    router = ModelRouter(_settings(
+        free_models_only=True,
+        openai_api_key="sk-test",
+        openrouter_api_key="or-test",
+        openrouter_model="provider/paid-model",
+        openrouter_fallback_models="provider/free-model:free",
+    ))
+
+    routes = router.route_chain(message="hello")
+
+    assert routes
+    assert all(
+        route.provider.name in {"openrouter", "ollama", "lmstudio", "jan"}
+        for route in routes
+    )
+    assert all(
+        route.provider.name != "openrouter" or route.model.endswith(":free")
+        for route in routes
+    )
+    assert not any(route.provider.name == "openai" for route in routes)
+
+
+def test_per_user_free_only_selects_a_configured_free_openrouter_alternate():
+    router = ModelRouter(_settings(
+        openai_api_key="sk-test",
+        openrouter_api_key="or-test",
+        openrouter_model="provider/paid-model",
+        openrouter_fallback_models="provider/free-model:free",
+    ))
+    route = router.route(message="hello", free_models_only=True)
+
+    assert route.provider.name == "openrouter"
+    assert route.model == "provider/free-model:free"
+
+
+def test_provider_health_cooldown_is_model_scoped_for_rate_limits():
+    from app.services import provider_health
+
+    provider_health.reset()
+    error = provider_health.ProviderRequestError("groq", 429, "30")
+    provider_health.record_failure("groq", "model-a", error, now=100)
+
+    assert provider_health.is_cooling_down("groq", "model-a", now=101)
+    assert not provider_health.is_cooling_down("groq", "model-b", now=101)
+    assert provider_health.is_retryable_provider_error(
+        provider_health.ProviderRequestError(
+            "openrouter", 402, model="provider/model:free"
+        )
+    )
+    assert not provider_health.is_retryable_provider_error(
+        provider_health.ProviderRequestError(
+            "openrouter", 402, model="provider/paid-model"
+        )
+    )
+    assert not provider_health.is_retryable_provider_error(
+        provider_health.ProviderRequestError("groq", 401, model="model-a")
+    )
+
+
 # --- vision routing (modality="image") -------------------------------------
 
 
 def test_image_keeps_vision_capable_chosen_provider():
     router = ModelRouter(_settings(openai_api_key="sk-x"))
-    route = router.route(message="describe", modality="image")
+    route = router.route(
+        message="describe", modality="image", provider_override="openai"
+    )
     assert route.provider.name == "openai"
 
 
@@ -287,13 +306,12 @@ def test_image_keeps_google_when_google_is_the_route():
 
 
 def test_image_switches_to_vision_capable_provider():
-    # Without a configured vision provider, automatic routing must not opt in
-    # to a keyless local endpoint merely because it exists.
-    router = ModelRouter(_settings(deepseek_api_key="d-x"))
+    # Groq is preferred for text but has no vision; only local ollama remains.
+    router = ModelRouter(_settings(groq_api_key="gsk-x"))
     text = router.route(message="hello")
-    assert text.provider.name == "deepseek"
+    assert text.provider.name == "groq"
     image = router.route(message="describe", modality="image")
-    assert image.provider.name == "deepseek"
+    assert image.provider.name == "ollama"
 
 
 def test_image_respects_private_routing():
@@ -301,6 +319,92 @@ def test_image_respects_private_routing():
     router = ModelRouter(_settings(openai_api_key="sk-x"))
     route = router.route(message="describe", prefer_private=True, modality="image")
     assert route.provider.name == "ollama"
+
+
+def test_local_only_routing_ignores_cloud_default_and_never_uses_cloud(monkeypatch):
+    monkeypatch.setattr(
+        provider_extensions, "_loaded_lmstudio_models", lambda _spec: [],
+    )
+    router = ModelRouter(_settings(
+        default_provider="openai",
+        openai_api_key="sk-test",
+    ))
+
+    route = router.route(require_private=True)
+    chain = router.route_chain(require_private=True)
+
+    assert route.provider.name == "ollama"
+    assert route.reason.startswith("local-only")
+    assert chain
+    assert all(
+        router._is_loopback_local_provider(candidate.provider.name)
+        for candidate in chain
+    )
+
+
+def test_local_only_routing_rejects_explicit_cloud_override():
+    router = ModelRouter(_settings(openai_api_key="sk-test"))
+
+    with pytest.raises(BadRequestError) as error:
+        router.route(require_private=True, provider_override="openai")
+
+    assert error.value.code == "LOCAL_ONLY_PROVIDER_REQUIRED"
+
+
+def test_local_only_routing_rejects_non_loopback_local_endpoint():
+    router = ModelRouter(_settings(
+        ollama_base_url="https://models.example.com",
+        lmstudio_base_url="https://studio.example.com/v1",
+        jan_base_url="https://jan.example.com/v1",
+    ))
+
+    with pytest.raises(ServiceUnavailableError) as error:
+        router.route(require_private=True)
+
+    assert error.value.code == "LOCAL_MODEL_UNAVAILABLE"
+
+
+def test_local_only_route_chain_fails_closed_when_local_provider_disabled():
+    router = ModelRouter(_settings(openai_api_key="sk-test"))
+
+    with pytest.raises(ServiceUnavailableError) as error:
+        router.route_chain(
+            require_private=True,
+            disabled=["ollama", "lmstudio", "jan"],
+        )
+
+    assert error.value.code == "LOCAL_MODEL_UNAVAILABLE"
+
+
+def test_cloud_healthcheck_does_not_claim_live_availability():
+    router = ModelRouter(_settings(openai_api_key="sk-test"))
+    result = asyncio.run(router.healthcheck("openai"))
+
+    assert result["available"] is None
+    assert result["live_probe"] is False
+    assert "live generation probe not performed" in result["detail"]
+
+
+def test_loopback_model_requests_bypass_proxy_environment(monkeypatch):
+    local_client = object()
+    cloud_client = object()
+    monkeypatch.setattr(mr, "get_local_async_client", lambda: local_client)
+    monkeypatch.setattr(mr, "get_async_client", lambda: cloud_client)
+    local_model = mr.JaloraChatModel(
+        spec=mr.ProviderSpec(
+            "ollama", "ollama", "http://127.0.0.1:11434", None,
+            "local-model", "local-model", requires_key=False,
+        ),
+    )
+    remote_model = mr.JaloraChatModel(
+        spec=mr.ProviderSpec(
+            "openai", "openai", "https://api.example.com/v1", "key",
+            "remote-model", "remote-model",
+        ),
+    )
+
+    assert local_model._request_async_client() is local_client
+    assert remote_model._request_async_client() is cloud_client
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +421,7 @@ def test_estimate_complexity_markers_and_length():
 
 def _ollama_model(model: str = "qwen2.5:1.5b") -> mr.JaloraChatModel:
     spec = mr.ProviderSpec(
-        "ollama", "openai", "http://ollama/v1", None,
+        "ollama", "ollama", "http://ollama", None,
         "qwen2.5:7b", "qwen2.5:7b", requires_key=False,
     )
     return mr.JaloraChatModel(spec=spec, model_name=model)
@@ -390,6 +494,7 @@ def test_retryable_ollama_never_for_cloud():
 class _FakeStream:
     def __init__(self, status_code, lines=(), body="", json_data=None):
         self.status_code = status_code
+        self.headers = {}
         self._lines = list(lines)
         self._body = body
         self._json_data = json_data
@@ -477,7 +582,6 @@ def test_invalid_tool_arguments_remain_explicitly_invalid():
 
 
 def test_streamed_adjacent_json_arguments_expand_before_tool_execution(monkeypatch):
-    _default_ladder(monkeypatch)
     arguments = '{"query":"Transparency International Kenya"}{"query":"Code for Africa"}'
     event = {
         "choices": [{
@@ -498,12 +602,15 @@ def test_streamed_adjacent_json_arguments_expand_before_tool_execution(monkeypat
         lines=[f"data: {json.dumps(event)}", "data: [DONE]"],
     ))
     monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
-    model = _ollama_model("qwen2.5:1.5b")
+    spec = mr.ProviderSpec(
+        "groq", "openai", "https://api.groq.com/openai/v1", "gsk-x", "m", "m",
+    )
+    model = mr.JaloraChatModel(spec=spec, model_name="m")
 
     async def collect_chunks():
         return [
             chunk async for chunk in
-            model._astream_openai({"model": "qwen2.5:1.5b"})
+            model._astream_openai({"model": "m"})
         ]
 
     chunks = asyncio.run(collect_chunks())
@@ -528,17 +635,18 @@ def test_astream_ollama_retries_once_on_oom(monkeypatch):
         _FakeStream(
             200,
             lines=[
-                'data: {"choices":[{"delta":{"content":"hi"},"index":0}]}',
-                "data: [DONE]",
+                '{"message":{"role":"assistant","content":"hi"},"done":false}',
+                '{"model":"qwen2.5:0.5b","done":true}',
             ],
         ),
     )
     monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
 
     model = _ollama_model("qwen2.5:1.5b")
-    text = asyncio.run(_collect_text(model._astream_openai({"model": "qwen2.5:1.5b"})))
+    text = asyncio.run(_collect_text(model._astream_ollama({"model": "qwen2.5:1.5b"})))
     assert text == "hi"
     assert [c[2].get("model") for c in client.calls] == ["qwen2.5:1.5b", "qwen2.5:0.5b"]
+    assert all(url.endswith("/api/chat") for _, url, _ in client.calls)
 
 
 def test_astream_ollama_non_retryable_raises(monkeypatch):
@@ -547,8 +655,8 @@ def test_astream_ollama_non_retryable_raises(monkeypatch):
     monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
 
     model = _ollama_model("qwen2.5:1.5b")
-    with pytest.raises(RuntimeError, match="API error 400"):
-        asyncio.run(_collect_text(model._astream_openai({"model": "qwen2.5:1.5b"})))
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        asyncio.run(_collect_text(model._astream_ollama({"model": "qwen2.5:1.5b"})))
     assert len(client.calls) == 1
 
 
@@ -559,7 +667,7 @@ def test_astream_cloud_error_not_retried(monkeypatch):
     model = mr.JaloraChatModel(spec=spec, model_name="m")
     client = _FakeStreamClient(_FakeStream(500, body='{"error":"internal"}'))
     monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
-    with pytest.raises(RuntimeError, match="groq API error 500"):
+    with pytest.raises(RuntimeError, match="HTTP 500"):
         asyncio.run(_collect_text(model._astream_openai({"model": "m"})))
     assert len(client.calls) == 1
 
@@ -638,7 +746,7 @@ def test_astream_does_not_retry_non_tpm_rate_limit(monkeypatch):
         )
     )
     monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
-    with pytest.raises(RuntimeError, match="API error 413"):
+    with pytest.raises(RuntimeError, match="HTTP 413"):
         asyncio.run(_collect_text(model._astream_openai({"model": "m"})))
     assert len(client.calls) == 1
 
@@ -656,7 +764,7 @@ def test_astream_does_not_retry_when_used_tpm_leaves_no_input_budget(monkeypatch
         ),
     ))
     monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
-    with pytest.raises(RuntimeError, match="API error 429"):
+    with pytest.raises(RuntimeError, match="HTTP 429"):
         asyncio.run(_collect_text(model._astream_openai({"model": "m", "max_tokens": 4096})))
     assert len(client.calls) == 1
 
@@ -675,12 +783,10 @@ def test_agenerate_ollama_retries_once_on_oom(monkeypatch):
     client = _FakeStreamClient(
         _FakeStream(500, body='{"error":"out-of-memory"}'),
         _FakeStream(200, json_data={
-            "choices": [{
-                "message": {"content": "hi", "role": "assistant"},
-                "finish_reason": "stop",
-                "index": 0,
-            }],
             "model": "qwen2.5:0.5b",
+            "message": {"content": "hi", "role": "assistant"},
+            "prompt_eval_count": 1,
+            "eval_count": 1,
         }),
     )
     monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
@@ -695,21 +801,22 @@ def test_astream_ollama_falls_back_to_next_model_on_empty(monkeypatch):
     """An empty (contentless) tier must fall back to the next model."""
     _default_ladder(monkeypatch)
     client = _FakeStreamClient(
-        _FakeStream(200, lines=["data: [DONE]"]),  # no content at all
+        _FakeStream(200, lines=[]),  # no content at all
         _FakeStream(
             200,
             lines=[
-                'data: {"choices":[{"delta":{"content":"recovered"},"index":0}]}',
-                "data: [DONE]",
+                '{"message":{"role":"assistant","content":"recovered"},"done":false}',
+                '{"model":"qwen2.5:0.5b","done":true}',
             ],
         ),
     )
     monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
 
     model = _ollama_model("qwen2.5:1.5b")
-    text = asyncio.run(_collect_text(model._astream_openai({"model": "qwen2.5:1.5b"})))
+    text = asyncio.run(_collect_text(model._astream_ollama({"model": "qwen2.5:1.5b"})))
     assert text == "recovered"
     assert [c[2].get("model") for c in client.calls] == ["qwen2.5:1.5b", "qwen2.5:0.5b"]
+    assert all(url.endswith("/api/chat") for _, url, _ in client.calls)
 
 
 def test_astream_empty_cloud_stream_yields_nothing(monkeypatch):
@@ -737,26 +844,151 @@ def test_ollama_payload_carries_tiered_sampler_options(monkeypatch):
 
     s = _settings(
         ollama_num_ctx_heavy=32768, ollama_num_ctx_mid=16384,
-        ollama_num_ctx_light=16384, ollama_num_ctx_survival=8192,
+        ollama_num_ctx_light=16384, ollama_num_ctx_survival=16384,
         ollama_top_p=0.9, ollama_repeat_penalty=1.15,
         ollama_model="heavy-m", ollama_mid_model="mid-m",
         ollama_light_model="light-m", ollama_survival_model="life-m",
     )
     monkeypatch.setattr(app_config, "get_settings", lambda: s)
-    monkeypatch.setattr(
-        ollama_memory, "model_tiers",
-        lambda: ["heavy-m", "mid-m", "light-m", "life-m"],
-    )
     assert _ollama_model("heavy-m")._payload([], True)["options"]["num_ctx"] == 32768
     assert _ollama_model("mid-m")._payload([], True)["options"]["num_ctx"] == 16384
     assert _ollama_model("light-m")._payload([], True)["options"]["num_ctx"] == 16384
-    assert _ollama_model("life-m")._payload([], True)["options"]["num_ctx"] == 8192
+    assert _ollama_model("life-m")._payload([], True)["options"]["num_ctx"] == 16384
     payload = _ollama_model("heavy-m")._payload([], True)
     assert payload["options"]["top_p"] == 0.9
     assert payload["options"]["repeat_penalty"] == 1.15
     assert payload["options"]["temperature"] == 0.6
+    assert payload["options"]["num_predict"] == _ollama_model("heavy-m").max_tokens
+    assert "stream_options" not in payload
     # Unknown model names get the mid-tier window (never fail the payload).
     assert _ollama_model("someone-else")._payload([], True)["options"]["num_ctx"] == 16384
+
+
+def test_duplicate_ollama_models_use_lightest_context_and_fallback_order(monkeypatch):
+    from app import config as app_config
+
+    s = _settings(
+        ollama_model="shared-model",
+        ollama_mid_model="mid-model",
+        ollama_light_model="shared-model",
+        ollama_survival_model="shared-model",
+        ollama_num_ctx_heavy=32768,
+        ollama_num_ctx_mid=16384,
+        ollama_num_ctx_light=8192,
+        ollama_num_ctx_survival=4096,
+    )
+    monkeypatch.setattr(app_config, "get_settings", lambda: s)
+    monkeypatch.setattr(mr, "get_settings", lambda: s)
+
+    assert _ollama_model("shared-model")._payload([], True)["options"]["num_ctx"] == 4096
+    assert _ollama_model("shared-model")._ollama_attempt_models("shared-model") == [
+        "shared-model",
+    ]
+    assert _ollama_model("mid-model")._ollama_attempt_models("mid-model") == [
+        "mid-model", "shared-model",
+    ]
+    assert _ollama_model("unknown-model")._ollama_attempt_models("unknown-model") == [
+        "unknown-model",
+    ]
+
+
+def test_ollama_native_messages_map_tool_results_and_images():
+    messages = [
+        HumanMessage(content=[
+            {"type": "text", "text": "Inspect this image"},
+            {"type": "image_url", "image_url": {
+                "url": "data:image/png;base64,aW1hZ2U=",
+            }},
+        ]),
+        AIMessage(content="", tool_calls=[{
+            "name": "search_web",
+            "args": {"query": "Python venv"},
+            "id": "call-search",
+            "type": "tool_call",
+        }]),
+        ToolMessage(content="Found official docs", tool_call_id="call-search"),
+    ]
+
+    assert mr._to_ollama_messages(messages) == [
+        {
+            "role": "user",
+            "content": "Inspect this image",
+            "images": ["aW1hZ2U="],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call-search",
+                "function": {
+                    "name": "search_web",
+                    "arguments": {"query": "Python venv"},
+                },
+            }],
+        },
+        {
+            "role": "tool",
+            "content": "Found official docs",
+            "tool_name": "search_web",
+        },
+    ]
+
+
+def test_ollama_native_stream_parses_text_tool_calls_and_usage(monkeypatch):
+    _default_ladder(monkeypatch)
+    events = [
+        {
+            "model": "qwen2.5:1.5b",
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call-search",
+                    "function": {
+                        "name": "search_web",
+                        "arguments": {"query": "Python venv"},
+                    },
+                }],
+            },
+            "done": False,
+        },
+        {
+            "model": "qwen2.5:1.5b",
+            "message": {"role": "assistant", "content": ""},
+            "done": True,
+            "prompt_eval_count": 12,
+            "eval_count": 3,
+        },
+    ]
+    client = _FakeStreamClient(
+        _FakeStream(200, lines=[json.dumps(event) for event in events])
+    )
+    monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
+
+    model = _ollama_model("qwen2.5:1.5b")
+    chunks = asyncio.run(_collect_chunks(model._astream([HumanMessage(content="find")])) )
+    tool_chunk = next(
+        chunk.message for chunk in chunks
+        if chunk.message.response_metadata.get("complete_tool_calls")
+    )
+    assert tool_chunk.response_metadata["complete_tool_calls"] == [{
+        "name": "search_web",
+        "args": {"query": "Python venv"},
+        "id": "call-search",
+        "type": "tool_call",
+    }]
+    assert chunks[-1].message.response_metadata["token_usage"] == {
+        "prompt_tokens": 12,
+        "completion_tokens": 3,
+        "total_tokens": 15,
+    }
+
+
+async def _collect_chunks(gen):
+    chunks = []
+    async for chunk in gen:
+        chunks.append(chunk)
+    return chunks
 
 
 def test_non_ollama_payload_has_no_options():
@@ -854,4 +1086,4 @@ def test_google_flattens_foreign_provider_tool_history():
 
 
 def test_google_model_default_is_currently_supported():
-    assert Settings(_env_file=None).google_model == "gemini-3.5-flash-lite"
+    assert Settings(_env_file=None).google_model == "gemini-3.8-flash"

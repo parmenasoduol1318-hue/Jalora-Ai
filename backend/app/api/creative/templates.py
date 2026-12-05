@@ -29,6 +29,16 @@ from app.models.user import User
 
 router = APIRouter(dependencies=[Depends(require_creative)])
 
+
+def _validate_template_assets(db: Session, user: User, template_data: dict) -> None:
+    for track in template_data.get("tracks", []):
+        if not isinstance(track, dict):
+            continue
+        for clip in track.get("clips", []):
+            if isinstance(clip, dict) and clip.get("asset_id"):
+                owned_asset(db, user, clip["asset_id"])
+
+
 _BUILTIN_TEMPLATES = [
     {"title": "Cinematic Travel Vlog", "category": "cinematic", "kind": "video",
      "aspect_ratio": "16:9", "tags": ["cinematic", "travel"],
@@ -96,10 +106,12 @@ def list_templates(db: Session = Depends(get_db), user: User = Depends(get_curre
 @router.post("/templates", status_code=status.HTTP_201_CREATED)
 def create_template(req: TemplateCreateRequest, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):
+    template_data = req.template_data or {}
+    _validate_template_assets(db, user, template_data)
     template = CreativeTemplate(
         id=uuid.uuid4().hex, user_id=user.id, title=req.title, category=req.category,
         kind=req.kind, aspect_ratio=req.aspect_ratio, tags_json=req.tags or [],
-        is_public=False, template_data_json=req.template_data or {},
+        is_public=False, template_data_json=template_data,
     )
     db.add(template)
     db.commit()
@@ -113,6 +125,8 @@ def apply_template(template_id: str, req: TemplateApplyRequest,
     template = db.get(CreativeTemplate, template_id)
     if template is None or (template.user_id not in (None, user.id)):
         raise NotFoundError("Template not found.", "TEMPLATE_NOT_FOUND")
+    data = template.template_data_json or {}
+    _validate_template_assets(db, user, data)
     project = CreativeProject(
         id=uuid.uuid4().hex, user_id=user.id,
         title=req.title or template.title,
@@ -120,7 +134,6 @@ def apply_template(template_id: str, req: TemplateApplyRequest,
         aspect_ratio=template.aspect_ratio, settings_json={},
     )
     db.add(project)
-    data = template.template_data_json or {}
     tracks = data.get("tracks") or [{"track_type": "video", "name": "Video 1"}]
     for idx, tdata in enumerate(tracks):
         track = TimelineTrack(

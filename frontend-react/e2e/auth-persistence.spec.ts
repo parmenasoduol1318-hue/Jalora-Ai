@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-test('refreshes an expired access token and keeps the session after reload', async ({
+test('refreshes an expired access token from the HttpOnly session cookie', async ({
   page, request,
 }) => {
   const response = await request.post('/api/auth/register', {
@@ -13,8 +13,8 @@ test('refreshes an expired access token and keeps the session after reload', asy
   expect(response.ok()).toBeTruthy();
   const session = await response.json() as {
     access_token: string;
-    refresh_token: string;
   };
+  await page.context().addCookies((await request.storageState()).cookies);
   let refreshRequests = 0;
   let meRequests = 0;
 
@@ -32,26 +32,21 @@ test('refreshes an expired access token and keeps the session after reload', asy
     }
     await route.continue();
   });
-  await page.route('**/api/auth/refresh', async (route) => {
-    refreshRequests += 1;
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(session),
-    });
+  page.on('request', (requestEvent) => {
+    if (requestEvent.url().endsWith('/api/auth/refresh')) refreshRequests += 1;
   });
   await page.addInitScript(() => {
     if (localStorage.getItem('jalora_token')) return;
     localStorage.setItem('jalora_token', 'expired-e2e-token');
-    localStorage.setItem('jalora_refresh_token', 'persisted-refresh-token');
   });
 
   await page.goto('/');
   await expect(page.locator('.sidebar')).toBeVisible();
-  await expect.poll(() => page.evaluate(() => localStorage.getItem('jalora_token')))
-    .toBe(session.access_token);
-  await expect.poll(() => page.evaluate(() => localStorage.getItem('jalora_refresh_token')))
-    .toBe(session.refresh_token);
+  const refreshedAccessToken = await page.evaluate(
+    () => localStorage.getItem('jalora_token'),
+  );
+  expect(refreshedAccessToken).toBeTruthy();
+  expect(refreshedAccessToken).not.toBe(session.access_token);
   expect(refreshRequests).toBe(1);
   expect(meRequests).toBeGreaterThanOrEqual(2);
 
@@ -60,7 +55,7 @@ test('refreshes an expired access token and keeps the session after reload', asy
   expect(refreshRequests).toBe(1);
 });
 
-test('restores a session when only the refresh token survived', async ({
+test('restores a session when only the HttpOnly refresh cookie survived', async ({
   page, request,
 }) => {
   const response = await request.post('/api/auth/register', {
@@ -73,28 +68,24 @@ test('restores a session when only the refresh token survived', async ({
   expect(response.ok()).toBeTruthy();
   const session = await response.json() as {
     access_token: string;
-    refresh_token: string;
   };
+  await page.context().addCookies((await request.storageState()).cookies);
   let refreshRequests = 0;
-  await page.route('**/api/auth/refresh', async (route) => {
-    refreshRequests += 1;
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify(session),
-    });
+  page.on('request', (requestEvent) => {
+    if (requestEvent.url().endsWith('/api/auth/refresh')) refreshRequests += 1;
   });
-  await page.addInitScript((refreshToken: string) => {
+  await page.addInitScript(() => {
     localStorage.removeItem('jalora_token');
-    localStorage.setItem('jalora_refresh_token', refreshToken);
-  }, session.refresh_token);
+  });
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
   await expect(page.locator('.sidebar')).toBeVisible();
   await expect(page.locator('.msg-list')).toBeVisible();
-  await expect.poll(() => page.evaluate(() => localStorage.getItem('jalora_token')))
-    .toBe(session.access_token);
+  const restoredAccessToken = await page.evaluate(
+    () => localStorage.getItem('jalora_token'),
+  );
+  expect(restoredAccessToken).toBeTruthy();
   expect(refreshRequests).toBe(1);
 });
 
@@ -111,11 +102,10 @@ test('explicit sign-out revokes the persisted refresh token', async ({
   expect(response.ok()).toBeTruthy();
   const session = await response.json() as {
     access_token: string;
-    refresh_token: string;
   };
+  await page.context().addCookies((await request.storageState()).cookies);
   await page.addInitScript((tokens) => {
     localStorage.setItem('jalora_token', tokens.access_token);
-    localStorage.setItem('jalora_refresh_token', tokens.refresh_token);
   }, session);
 
   await page.goto('/');
@@ -128,11 +118,13 @@ test('explicit sign-out revokes the persisted refresh token', async ({
   await expect(page.locator('.auth-screen')).toBeVisible();
   await expect.poll(() => page.evaluate(() => localStorage.getItem('jalora_token')))
     .toBeNull();
-  await expect.poll(() => page.evaluate(() => localStorage.getItem('jalora_refresh_token')))
-    .toBeNull();
-
-  const refresh = await request.post('/api/auth/refresh', {
-    data: { refresh_token: session.refresh_token },
-  });
-  expect(refresh.status()).toBe(401);
+  const refreshStatus = await page.evaluate(async () => (
+    await fetch('/api/auth/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+      credentials: 'same-origin',
+    })
+  ).status);
+  expect(refreshStatus).toBe(401);
 });

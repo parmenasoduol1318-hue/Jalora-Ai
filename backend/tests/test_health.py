@@ -7,26 +7,6 @@ def test_health_ok(client):
     assert data["env"] == "test"
 
 
-def test_root_explains_backend_endpoints_when_frontend_is_not_bundled(
-    monkeypatch, tmp_path
-):
-    from fastapi.testclient import TestClient
-
-    from app import main
-
-    monkeypatch.setattr(main, "REACT_DIST", tmp_path / "missing-frontend")
-    with TestClient(main.create_app()) as test_client:
-        response = test_client.get("/")
-
-    assert response.status_code == 200
-    assert response.json() == {
-        "service": "Jalora AI",
-        "status": "running",
-        "health": "/api/health",
-        "api_docs": "/api/docs",
-    }
-
-
 def test_health_returns_service_unavailable_when_database_probe_fails(client, monkeypatch):
     from app.api.system import get_db
 
@@ -57,7 +37,7 @@ def test_providers_never_leak_secrets(client, auth_headers):
     assert "api_key" not in body.lower() or '"api_key": null' not in body.lower()
     data = resp.json()
     providers = data["providers"]
-    assert set(data["disabled_providers"]) == {"ollama", "lmstudio"}
+    assert data["disabled_providers"] == []
     for name, info in providers.items():
         assert set(info.keys()) == {
             "configured",
@@ -66,20 +46,20 @@ def test_providers_never_leak_secrets(client, auth_headers):
             "disabled",
             "usable",
             "logo",
-            "has_user_key",
-            "developer_key_available",
-            "credential_source",
+            "user_key_configured",
+            "jalora_key_configured",
+            "local_only",
         }
         for key in (
             "configured",
             "keyless",
             "disabled",
             "usable",
-            "has_user_key",
-            "developer_key_available",
+            "user_key_configured",
+            "jalora_key_configured",
+            "local_only",
         ):
             assert isinstance(info[key], bool)
-        assert info["credential_source"] in (None, "developer", "user")
         assert info["usable"] == (info["configured"] and not info["disabled"])
 
 

@@ -173,7 +173,7 @@ $env:JALORA_AMADEUS_CLIENT_ID = ""
 $env:JALORA_AMADEUS_CLIENT_SECRET = ""
 $env:JALORA_GOOGLE_MAPS_API_KEY = ""
 $env:JALORA_LANGSMITH_API_KEY = ""
-$env:VITE_API_PROXY_TARGET = "http://127.0.0.1:${backendPort}"
+$env:VITE_API_PROXY_TARGET = "http://${lanIp}:${backendPort}"
 
 $backendOut = Join-Path $runRoot "backend.out.log"
 $backendErr = Join-Path $runRoot "backend.err.log"
@@ -187,7 +187,7 @@ try {
         -FilePath $pythonCommand.Source `
         -ArgumentList @(
             "-m", "uvicorn", "app.main:app",
-            "--host", "127.0.0.1", "--port", "$backendPort"
+            "--host", $lanIp, "--port", "$backendPort"
         ) `
         -WorkingDirectory $backendRoot `
         -RedirectStandardOutput $backendOut `
@@ -201,7 +201,7 @@ try {
         }
         try {
             $health = Invoke-RestMethod `
-                -Uri "http://127.0.0.1:${backendPort}/api/health" `
+                -Uri "http://${lanIp}:${backendPort}/api/health" `
                 -TimeoutSec 2
             if ($health.status -eq "ok" -and $health.env -eq "test") {
                 $backendReady = $true
@@ -263,7 +263,8 @@ try {
 
     Write-Output "Jalora LAN test stack is ready."
     Write-Output "Open on this PC or a device on the same private Wi-Fi: $frontendUrl"
-    Write-Output "Backend health: http://127.0.0.1:${backendPort}/api/health"
+    Write-Output "Companion backend origin: http://${lanIp}:${backendPort}"
+    Write-Output "Backend health: http://${lanIp}:${backendPort}/api/health"
     Write-Output "Test data: $dataRoot"
     Write-Output "To stop safely: .\scripts\stop-lan-device-test.ps1"
     Write-Output "No production credentials or external messaging providers are enabled."

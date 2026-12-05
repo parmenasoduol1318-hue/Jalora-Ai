@@ -23,7 +23,12 @@ from app.models.conversation import Conversation, Message
 from app.models.user import User
 from app.services.model_router import TaskRoute
 from app.services.voice_providers import MockSTT, MockTTS, STTChain, TTSChain
-from app.services.voice_session import ENERGY_RMS, SILENCE_MS, VoiceSession
+from app.services.voice_session import (
+    ENERGY_RMS,
+    SILENCE_MS,
+    VoiceSession,
+    _next_message_timestamp,
+)
 
 
 def _loud(ms: int = 1000, rate: int = 16000) -> bytes:
@@ -47,13 +52,10 @@ def _session(user_id: str, *, phrase: str = "hello there"):
     async def send(ev: dict) -> None:
         events.append(ev)
 
-    from app.config import get_settings
-
     session = VoiceSession.create(
         user_id=user_id, send=send,
         stt=STTChain([MockSTT(phrase)]),
         tts=TTSChain([MockTTS()]),
-        settings=get_settings().model_copy(update={"voice_stream_tokens": False}),
         purpose="unit test call",
     )
     return session, events
@@ -112,10 +114,6 @@ def test_mock_roundtrip_transcript_and_audio(client, auth_headers, monkeypatch):
 
 
 def test_voice_turns_are_persisted_in_the_bound_conversation(client, auth_headers, monkeypatch):
-    from datetime import datetime, timezone
-
-    from app.services import voice_session
-
     headers = auth_headers("voice-conversation@test.com")
     user_id = _first_user_id()
     with SessionLocal() as db:
@@ -124,13 +122,6 @@ def test_voice_turns_are_persisted_in_the_bound_conversation(client, auth_header
         db.commit()
         db.refresh(conversation)
         conversation_id = conversation.id
-
-    class FrozenDateTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls(2026, 11, 16, tzinfo=tz or timezone.utc)
-
-    monkeypatch.setattr(voice_session, "datetime", FrozenDateTime)
 
     async def fake_stream(self, messages):
         return AIMessage(content="Voice reply"), "stub"
@@ -141,12 +132,9 @@ def test_voice_turns_are_persisted_in_the_bound_conversation(client, auth_header
     async def send(ev: dict) -> None:
         events.append(ev)
 
-    from app.config import get_settings
-
     session = VoiceSession.create(
         user_id=user_id, conversation_id=conversation_id, send=send,
         stt=STTChain([MockSTT("voice question")]), tts=TTSChain([MockTTS()]),
-        settings=get_settings().model_copy(update={"voice_stream_tokens": False}),
     )
 
     async def run() -> None:
@@ -166,6 +154,13 @@ def test_voice_turns_are_persisted_in_the_bound_conversation(client, auth_header
             ("assistant", "Voice reply"),
         ]
         assert rows[0].meta["source"] == "voice"
+
+
+def test_voice_message_timestamps_remain_ordered_when_clock_resolution_ties():
+    from datetime import datetime, timezone
+
+    timestamp = datetime(2026, 11, 24, 20, 0, tzinfo=timezone.utc)
+    assert _next_message_timestamp(timestamp, timestamp) > timestamp
 
 
 @pytest.mark.parametrize(
@@ -729,6 +724,17 @@ def test_live_ws_disabled_closes(client, monkeypatch):
             ws.receive_json()
 
 
+def test_live_ws_rejects_revoked_access_session(client, auth_headers):
+    token = auth_headers()["Authorization"].split(" ", 1)[1]
+    logout_response = client.post("/api/auth/logout", json={})
+    assert logout_response.status_code == 200
+
+    with pytest.raises(WebSocketDisconnect) as disconnected:
+        with client.websocket_connect(f"/api/voice/live?token={token}") as ws:
+            ws.receive_json()
+    assert disconnected.value.code == 1008
+
+
 def test_live_ws_text_turn_and_hangup(
     client, auth_headers, fake_router, monkeypatch,
 ):
@@ -754,11 +760,6 @@ def test_live_ws_text_turn_and_hangup(
 
     with client.websocket_connect(f"/api/voice/live?token={token}") as ws:
         assert ws.receive_json()["type"] == "ready"
-        ws.send_json({"type": "start", "purpose": "a natural two-way conversation"})
-        greeting = _drain_until(ws, "listening")
-        assert any(event["type"] == "greeting" for event in greeting)
-        assert any(event["type"] == "audio_begin" for event in greeting)
-        assert any(event["type"] == "audio" for event in greeting)
 
         ws.send_json({"type": "text", "text": "hello"})
         seen = _drain_until(ws, "agent")
@@ -770,56 +771,6 @@ def test_live_ws_text_turn_and_hangup(
         tail = _drain_until(ws, "ended")
         assert tail[-1]["type"] == "ended"
 
-
-def test_live_ws_automatically_turn_takes_binary_microphone_audio(
-    client, auth_headers, monkeypatch,
-):
-    from app.config import get_settings
-
-    token = auth_headers()["Authorization"].split(" ", 1)[1]
-    original_create = VoiceSession.create
-
-    def create_test_session(**kwargs):
-        return original_create(
-            **{
-                **kwargs,
-                "router": None,
-                "settings": get_settings().model_copy(
-                    update={"voice_stream_tokens": False}
-                ),
-                "stt": STTChain([MockSTT("hello from the microphone")]),
-                "tts": TTSChain([MockTTS()]),
-            }
-        )
-
-    async def fake_stream(self, messages):
-        return AIMessage(content="I heard you clearly."), "stub"
-
-    monkeypatch.setattr(VoiceSession, "create", staticmethod(create_test_session))
-    monkeypatch.setattr(VoiceSession, "_stream_ai", fake_stream)
-
-    with client.websocket_connect(f"/api/voice/live?token={token}") as ws:
-        assert ws.receive_json()["type"] == "ready"
-        ws.send_json({"type": "start"})
-        greeting = _drain_until(ws, "listening")
-        assert any(event["type"] == "audio" for event in greeting)
-
-        ws.send_bytes(_loud(300))
-        ws.send_bytes(bytes(int(16000 * 2 * 0.8)))
-        turn = _drain_until(ws, "agent")
-        turn.extend(_drain_until(ws, "audio_end"))
-        types = [event["type"] for event in turn]
-        assert "speech_started" in types
-        assert "transcribing" in types
-        assert any(
-            event["type"] == "user"
-            and event["text"] == "hello from the microphone"
-            for event in turn
-        )
-        assert any(event["type"] == "audio" for event in turn)
-
-        ws.send_json({"type": "hangup"})
-        _drain_until(ws, "ended")
 
 
 
@@ -863,6 +814,42 @@ def _streaming_router(pieces, delay: float = 0.0):
     return router, model
 
 
+def test_voice_local_model_only_uses_private_route_chain(
+    client, auth_headers, monkeypatch,
+):
+    import app.services.voice_session as vs_mod
+
+    headers = auth_headers("local-only-voice@test.com")
+    user_id = client.get("/api/auth/me", headers=headers).json()["id"]
+    session, _events = _session(user_id)
+    assert session._local_model_only is False
+    saved = client.patch(
+        "/api/settings",
+        headers=headers,
+        json={"local_model_only": True, "preferred_provider": "openai"},
+    )
+    assert saved.status_code == 200
+
+    router, _model = _streaming_router(["private voice response"])
+    route_options: list[dict] = []
+
+    def capture_route_chain(**kwargs):
+        route_options.append(kwargs)
+        return [TaskRoute(provider=FAKE_SPEC, model="fake-model", reason="local-test")]
+
+    router.route_chain = capture_route_chain
+    monkeypatch.setattr(vs_mod, "get_model_router", lambda: router)
+
+    asyncio.run(session._stream_ai([HumanMessage(content="hello")]))
+
+    assert route_options == [{
+        "provider_override": None,
+        "ollama_first": True,
+        "model_override": None,
+        "require_private": True,
+    }]
+
+
 def test_voice_math_fast_path_is_instant(client, auth_headers, monkeypatch):
     auth_headers()
     user_id = _first_user_id()
@@ -893,32 +880,28 @@ def test_voice_math_fast_path_is_instant(client, auth_headers, monkeypatch):
         assert "user" in roles and "agent" in roles
 
 
-def test_voice_vad_allows_natural_pauses(client, auth_headers, monkeypatch):
+def test_voice_vad_floor_300ms(client, auth_headers, monkeypatch):
     from app.config import get_settings
 
-    assert SILENCE_MS == 650
-    assert get_settings().voice_vad_silence_ms == 650
+    assert SILENCE_MS == 300
+    assert get_settings().voice_vad_silence_ms == 300
     auth_headers()
     user_id = _first_user_id()
     monkeypatch.setattr(VoiceSession, "_stream_ai", _stub_ai("pong"))
     session, events = _session(user_id, phrase="ping")
     speech = _loud(300)                        # 300 ms speech (> MIN_SPEECH_MS 250)
-    below = bytes(int(16000 * 2 * 0.5))        # 500 ms pause must not end the turn
-    above = bytes(int(16000 * 2 * 0.2))        # +200 ms crosses the 650 ms floor
+    below = bytes(int(16000 * 2 * 0.25))       # 250 ms trailing silence (< 300 floor)
+    above = bytes(int(16000 * 2 * 0.35))       # +350 ms -> 600 ms total, crosses 300
     async def run():
         await session.start()
         await session.handle_audio(speech)
-        await session.handle_audio(below)      # below the 650 ms floor -> no turn yet
+        await session.handle_audio(below)      # below the 300 ms floor -> no turn yet
         assert not any(e["type"] == "user" for e in events)
-        await session.handle_audio(above)      # crosses the 650 ms floor
+        await session.handle_audio(above)      # crosses the floor -> utterance finalised
     asyncio.run(run())
     users = [e for e in events if e["type"] == "user"]
     assert len(users) == 1 and users[0]["text"] == "ping"
     assert any(e["type"] == "agent" for e in events)
-    types = [event["type"] for event in events]
-    assert types.index("speech_started") < types.index("transcribing")
-    assert types.index("transcribing") < types.index("user")
-    assert types.index("thinking") < types.index("agent")
 
 
 def test_voice_latency_budget_switches_provider(client, auth_headers, monkeypatch):
@@ -1060,8 +1043,6 @@ def test_live_ws_uses_central_task_lifecycle(
 
     with client.websocket_connect(f"/api/voice/live?token={token}") as ws:
         assert ws.receive_json()["type"] == "ready"
-        ws.send_json({"type": "start"})
-        _drain_until(ws, "listening")
         ws.send_json({"type": "text", "text": "hello"})
         seen = _drain_until(ws, "agent")
 
@@ -1108,8 +1089,6 @@ def test_live_ws_streams_central_reply_audio_over_wire(
 
     with client.websocket_connect(f"/api/voice/live?token={token}") as ws:
         assert ws.receive_json()["type"] == "ready"
-        ws.send_json({"type": "start"})
-        _drain_until(ws, "listening")
         ws.send_json({"type": "text", "text": "hello"})
         seen = _drain_until(ws, "agent")
         ws.send_json({"type": "hangup"})

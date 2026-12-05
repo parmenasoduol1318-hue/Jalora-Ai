@@ -41,14 +41,26 @@ def _data_url(path: Path, mime: str) -> str:
 
 def _vision_model():
     from app.database.session import SessionLocal
+    from app.models.user import User
     from app.services.model_router import get_model_router
     from app.services.provider_state import disabled_for_user
 
     user_id = get_tool_context().user_id
     with SessionLocal() as db:
         disabled = disabled_for_user(db, user_id)
+        user = db.get(User, user_id)
+        local_model_only = bool(
+            user is not None
+            and isinstance(user.prefs, dict)
+            and user.prefs.get("local_model_only", False)
+        )
     router = get_model_router()
-    route = router.route(message="describe the image", modality="image", disabled=disabled)
+    route = router.route(
+        message="describe the image",
+        modality="image",
+        disabled=disabled,
+        require_private=local_model_only,
+    )
     return router.get_model(route)
 
 

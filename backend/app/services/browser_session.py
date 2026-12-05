@@ -123,6 +123,12 @@ class BrowserSession:
         url = self.history[self.index] if self.index >= 0 else ""
         title = ""
         try:
+            current_url = await self.driver.url()
+            if current_url:
+                url = current_url
+        except Exception:  # noqa: BLE001 - snapshot remains best-effort
+            pass
+        try:
             title = await self.driver.title()
         except Exception:  # noqa: BLE001 - snapshot never raises
             pass

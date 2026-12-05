@@ -71,6 +71,8 @@ def update_conversation(conversation_id: str, payload: ConversationPatch,
         conv.title = changes["title"].strip()
     if "archived" in changes:
         conv.archived = bool(changes["archived"])
+    if "locale_override" in changes:
+        conv.locale_override = changes["locale_override"]
     db.commit()
     db.refresh(conv)
     return ConversationOut.model_validate(conv)
@@ -86,7 +88,13 @@ def list_messages(conversation_id: str, user: User = Depends(get_current_user),
         select(Message).where(Message.conversation_id == conversation_id)
         .order_by(Message.created_at.asc(), Message.id.asc())
     ).all()
-    return [MessageOut.model_validate(r) for r in rows]
+    messages = [MessageOut.model_validate(row) for row in rows]
+    for message in messages:
+        if message.meta.get("attachments"):
+            message.meta = {
+                key: value for key, value in message.meta.items() if key != "lc"
+            }
+    return messages
 
 
 @router.delete("/{conversation_id}", status_code=204)
