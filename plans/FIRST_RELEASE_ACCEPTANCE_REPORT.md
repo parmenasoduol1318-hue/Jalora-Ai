@@ -7,8 +7,9 @@
 
 This continuation was developed on `jalora-platform-recovery-20261206`, based
 on `origin/main` commit `3af15aa3c7da419f540e59d4ecb4e21babac677c`. The
-reviewed fixes, regressions, and this report update are being integrated as a
-normal fast-forward publication to `main`; this is not a production deploy.
+reviewed fixes, regressions, and this report update were published to `main`
+in commit `dc50d056abd6984a2f8b7d65367eedbefb1472dc`. This is not a production
+deploy.
 
 | Check | Result |
 |---|---|
