@@ -623,10 +623,27 @@ def test_message_assist_generates_draft_without_agent_tools(
         )
 
 
-def test_local_app_actions_require_registration_consent_and_confirmation(
+def test_local_app_registration_requires_explicit_consent(
+    client, auth_headers, local_windows_api
+):
+    headers = auth_headers("local-app-consent@test.com")
+    response = client.post(
+        "/api/devices/local/apps",
+        headers=headers,
+        json={
+            "name": "Trusted App",
+            "executable_path": r"C:\Apps\trusted.exe",
+            "consent_confirmed": False,
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "LOCAL_APP_CONSENT_REQUIRED"
+
+
+def test_local_app_launch_requires_explicit_confirmation(
     client, auth_headers, monkeypatch, tmp_path, local_windows_api
 ):
-    headers = auth_headers("local-app@test.com")
+    headers = auth_headers("local-app-confirm@test.com")
     executable = tmp_path / "trusted-app.exe"
     executable.write_bytes(b"test executable placeholder")
     monkeypatch.setattr(
@@ -640,11 +657,35 @@ def test_local_app_actions_require_registration_consent_and_confirmation(
         json={
             "name": "Trusted App",
             "executable_path": str(executable),
-            "consent_confirmed": False,
+            "consent_confirmed": True,
         },
     )
-    assert registration.status_code == 400
+    assert registration.status_code == 200, registration.text
+    app_id = registration.json()["id"]
+    response = client.post(
+        f"/api/devices/local/apps/{app_id}/launch",
+        headers=headers,
+        json={"confirm": False},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "APP_ACTION_CONFIRMATION_REQUIRED"
 
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Approving this test runs native Windows local-app control.",
+)
+def test_local_app_actions_require_registration_consent_and_confirmation(
+    client, auth_headers, monkeypatch, tmp_path, local_windows_api
+):
+    headers = auth_headers("local-app@test.com")
+    executable = tmp_path / "trusted-app.exe"
+    executable.write_bytes(b"test executable placeholder")
+    monkeypatch.setattr(
+        devices_api.local_device_control,
+        "validate_executable_path",
+        lambda value: str(executable) if value == str(executable) else "",
+    )
     registration = client.post(
         "/api/devices/local/apps",
         headers=headers,
@@ -789,6 +830,10 @@ def test_local_app_controls_are_user_scoped(
     assert denied.status_code == 404
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Approving this test runs native Windows local-app control.",
+)
 def test_local_inspection_and_accessible_click_require_confirmation(
     client, auth_headers, monkeypatch, tmp_path, local_windows_api
 ):
