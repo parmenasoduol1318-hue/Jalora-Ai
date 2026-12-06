@@ -2,15 +2,12 @@ from __future__ import annotations
 
 import ctypes
 import sys
-from pathlib import Path
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from langchain_core.messages import AIMessage
-from sqlalchemy import select
-
 from app.api import devices as devices_api
 from app.database.session import SessionLocal
 from app.errors import BadRequestError, ConflictError
@@ -18,6 +15,8 @@ from app.models.device import DeviceConnection, DeviceMessage
 from app.models.task import Task, TaskStep
 from app.models.user import utcnow
 from app.services import local_device_control
+from langchain_core.messages import AIMessage
+from sqlalchemy import select
 
 
 def _approve_direct_action(client, headers, response):
@@ -1360,6 +1359,10 @@ def test_recycle_bin_windows_accepts_file_explorer_title(monkeypatch, tmp_path):
     ]
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="This test exercises native Windows desktop input.",
+)
 def test_local_input_is_limited_to_foreground_owned_app(monkeypatch):
     class FakeProcess:
         pid = 1234

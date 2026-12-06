@@ -23,16 +23,16 @@ avoiding connection-pool state leaking into migration tests.
 | React production build | Passed after clean dependency install; existing Vite chunk warnings |
 | Full backend suite (`tests/ -x -q --timeout=60`) | 2,010 passed, 4 skipped, 1 `audioop` deprecation warning in 928.28 seconds. A prior run timed out in the conversation-IDOR test because it called `/api/chat`; the test now seeds a local message instead, and the complete rerun passed. |
 | GitHub Actions on base `affc3bf7e918af61ef0772ecd3b4d43739e4f052` | Failed before this recovery patch: tests stopped at 363 passed/1 failed; Ruff reported 2,430 findings; mypy reported 259 errors |
-| GitHub Actions on recovery commit `0cab95473f9b386bd333ef2f968750d22724a518` | Tests stopped at 421 passed when approving a native local-app action returned `error` on Linux. The action/inspection workflows are now Windows-only in CI, while consent, confirmation and ownership checks remain cross-platform; all 5 focused regressions pass locally on Windows. CI rerun is pending. Ruff and mypy still report 2,430 and 259 findings. |
+| GitHub Actions on recovery commit `0cab95473f9b386bd333ef2f968750d22724a518` | Run #40 stopped at 421 passed when approving a native local-app action returned `error` on Linux. Cross-platform consent/confirmation checks and Windows-only action/inspection tests were added afterward. |
+| GitHub Actions on `b541e5246d9674e869409c563e97a4b34c8dbe2e` | [Run #41](https://github.com/parmenasoduol1318-hue/Jalora-Ai/actions/runs/47654342669) failed after 434 passed/2 skipped on a second Windows-only desktop-input test; that test is now marked Windows-only and all 6 focused regressions pass locally on Windows. Repository Ruff and mypy still fail with 2,423 and 259 findings; the build-and-E2E job was skipped. The changed test file passes Ruff lint after an import-order correction; the full-file formatter reports unrelated pre-existing formatting differences. CI for the follow-up commit is pending. |
 
-Production health remains degraded: the public API responds with HTTP 503,
-reports the database healthy, and reports Redis `ConnectionError`. The same
-health response identifies the backend environment as `development`. The code
-maps `JALORA_ENV` to that setting (defaulting to `development`) and
-`JALORA_REDIS_URL` to the Redis URL; the intended Render production value is
-documented, but the live environment values were not accessible for inspection.
-The deployed API-only root currently returns HTTP 404 (`{"detail":"Not Found"}`);
-the recovery patch's status response has not yet been deployed.
+Public verification on 2026-12-06 confirms the API root returns HTTP 200 with
+the documented status JSON. `/api/health` still returns HTTP 503: the database
+is healthy, Redis reports `ConnectionError`, and the environment reports
+`development`. The root-route fix is visible publicly, but the exact deployed
+Render commit and live environment values were not accessible for inspection.
+The code maps `JALORA_ENV` to that setting (defaulting to `development`) and
+`JALORA_REDIS_URL` to the Redis URL.
 Redis remains mandatory for production coordination and request protection; it
 has not been disabled or bypassed. Authenticated Render configuration access
 was unavailable, so the service region/status and exact Redis service mapping
