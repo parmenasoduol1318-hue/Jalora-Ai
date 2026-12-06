@@ -102,13 +102,18 @@ def fresh_db():
     from sqlalchemy import text, inspect
     inspector = inspect(engine)
     # Disable FK constraints temporarily to allow clean deletion
-    with engine.begin() as conn:
-        conn.execute(text("PRAGMA foreign_keys=OFF"))
-        for table_name in inspector.get_table_names():
-            if table_name == "alembic_version":
-                continue
-            conn.execute(text(f"DELETE FROM {table_name}"))
-        conn.execute(text("PRAGMA foreign_keys=ON"))
+    with engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        conn.commit()
+        try:
+            with conn.begin():
+                for table_name in inspector.get_table_names():
+                    if table_name == "alembic_version":
+                        continue
+                    conn.execute(text(f"DELETE FROM {table_name}"))
+        finally:
+            conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+            conn.commit()
     _CONFIRM_CALLS.clear()
     yield
 

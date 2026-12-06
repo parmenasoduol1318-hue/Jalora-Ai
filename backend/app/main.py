@@ -7,27 +7,33 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
-
 from app.api import api_router
 from app.config import get_settings, validate_settings
-from app.errors import JaloraError, ForbiddenError, api_error_handler, unhandled_error_handler
+from app.errors import (
+    AuthError,
+    JaloraError,
+    api_error_handler,
+    unhandled_error_handler,
+)
 from app.services import metrics as metrics_service
+
+# Import provider extensions early — this monkey-patches build_provider_specs
+# and AUTO_PRIORITY in model_router.py (restricted) to register LMStudio,
+# Jan.ai, Cohere, Cerebras, and Perplexity as routing candidates. Must happen
+# before any ModelRouter singleton is created.
+from app.services import provider_extensions  # noqa: F401
 from app.services.rate_limiter import (
     RateLimitBackendUnavailable,
     check_rate_limit,
     get_rate_limiter,
 )
 from app.services.tracing import init_tracing
-# Import provider extensions early — this monkey-patches build_provider_specs
-# and AUTO_PRIORITY in model_router.py (restricted) to register LMStudio,
-# Jan.ai, Cohere, Cerebras, and Perplexity as routing candidates. Must happen
-# before any ModelRouter singleton is created.
-from app.services import provider_extensions  # noqa: F401
 from app.startup import startup_warnings
+from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 logging.basicConfig(
     level=os.environ.get("JALORA_LOG_LEVEL", "INFO"),
@@ -45,9 +51,9 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         from app.database.session import init_db
-        from app.tools import registry  # noqa: F401 - registers built-in tools
         from app.services import scheduler as scheduler_service
         from app.services.ollama_memory import get_monitor as get_ollama_monitor
+        from app.tools import registry
 
         warnings = validate_settings(settings)
         init_db()
@@ -91,6 +97,28 @@ def create_app() -> FastAPI:
     app.add_exception_handler(JaloraError, api_error_handler)
     app.add_exception_handler(Exception, unhandled_error_handler)
 
+    @app.exception_handler(StarletteHTTPException)
+    async def api_http_error_handler(
+        request: Request,
+        exc: StarletteHTTPException,
+    ) -> JSONResponse:
+        if request.url.path.startswith("/api/") and exc.status_code == 404:
+            message = exc.detail if isinstance(exc.detail, str) else "Request failed"
+            return JSONResponse(
+                status_code=exc.status_code,
+                headers=exc.headers,
+                content={
+                    "success": False,
+                    "message": message,
+                    "error": {"code": "NOT_FOUND", "details": message},
+                },
+            )
+        return JSONResponse(
+            status_code=exc.status_code,
+            headers=exc.headers,
+            content={"detail": exc.detail},
+        )
+
     app.include_router(api_router)
 
     # ---- global rate-limit middleware (Phase L, sec 74) ---------------------
@@ -122,10 +150,13 @@ def create_app() -> FastAPI:
             if auth_header.startswith("Bearer "):
                 try:
                     from app.auth.security import decode_access_token
+
                     payload = decode_access_token(auth_header.removeprefix("Bearer ").strip())
                     client_ip = f"{client_ip}:{payload.get('sub', '')}"
-                except Exception:
-                    pass
+                except AuthError:
+                    logger.debug(
+                        "Invalid bearer token on rate-limited request; using IP identity."
+                    )
             key = f"global:{client_ip}"
             try:
                 allowed = check_rate_limit(
@@ -190,7 +221,26 @@ def create_app() -> FastAPI:
 
     # ---- static frontend: serve from the React build (frontend-react/dist) --
     root = REACT_DIST
-    if root.exists():
+    digest_for_cache_bust = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        index_file = root / "index.html"
+        if index_file.is_file():
+            return FileResponse(
+                index_file,
+                headers=digest_for_cache_bust,
+            )
+        return JSONResponse(
+            {
+                "service": settings.app_name,
+                "status": "running",
+                "health": "/api/health",
+                "api_docs": "/api/docs",
+            }
+        )
+
+    if root.is_dir() and (root / "index.html").is_file():
         assets = root / "assets"
         if assets.exists():
             app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
@@ -198,15 +248,6 @@ def create_app() -> FastAPI:
         # The SPA shell must never be cached: assets/ files are content-hashed
         # (immutable), but index.html must be revalidated so users always get the
         # latest bundle after a rebuild (Phase J stale-build bug).
-        digest_for_cache_bust = {"Cache-Control": "no-cache, no-store, must-revalidate"}
-
-        @app.get("/", include_in_schema=False)
-        def index():
-            return FileResponse(
-                root / "index.html",
-                headers=digest_for_cache_bust,
-            )
-
         @app.get("/{path:path}", include_in_schema=False)
         def spa_fallback(path: str):
             # Never hijack API routes; serve static files if they exist.
@@ -217,8 +258,11 @@ def create_app() -> FastAPI:
             if path.startswith(api_prefixes):
                 return JSONResponse(
                     status_code=404,
-                    content={"success": False, "message": "Not found",
-                             "error": {"code": "NOT_FOUND", "details": path}},
+                    content={
+                        "success": False,
+                        "message": "Not found",
+                        "error": {"code": "NOT_FOUND", "details": path},
+                    },
                 )
             return FileResponse(
                 root / "index.html",

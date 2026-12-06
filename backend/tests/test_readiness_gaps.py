@@ -41,18 +41,38 @@ def test_missing_message_field_is_rejected(client, auth_headers):
 # --------------------------------------------------------------------------- #
 def test_conversation_messages_are_scoped_to_owner(client, auth_headers):
     """User B cannot read user A's conversation messages (IDOR)."""
-    from langchain_core.messages import AIMessage
+    from app.database.session import SessionLocal
+    from app.models.conversation import Message
 
     headers_a = auth_headers()
     headers_b = auth_headers("b-idor@test.com")
 
-    resp = client.post(
-        "/api/chat",
-        json={"message": "hello"},
+    response = client.post(
+        "/api/conversations",
+        json={"title": "private"},
         headers=headers_a,
     )
-    assert resp.status_code == 200
-    conv_id = resp.json()["conversation_id"]
+    assert response.status_code == 201
+    conv_id = response.json()["id"]
+    with SessionLocal() as db:
+        db.add(
+            Message(
+                conversation_id=conv_id,
+                role="assistant",
+                content="private message",
+            )
+        )
+        db.commit()
+
+    owner_messages = client.get(
+        f"/api/conversations/{conv_id}/messages",
+        headers=headers_a,
+    )
+    assert owner_messages.status_code == 200
+    assert any(
+        message["content"] == "private message"
+        for message in owner_messages.json()
+    )
 
     # B can list conversations but must NOT see A's, nor A's messages.
     b_list = client.get("/api/conversations", headers=headers_b).json()

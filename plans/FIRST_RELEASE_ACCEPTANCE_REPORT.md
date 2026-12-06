@@ -3,6 +3,43 @@
 **Date:** 2026-12-04
 **Release decision:** **NOT READY FOR FIRST DEPLOYMENT**
 
+## Recovery verification addendum (2026-12-06)
+
+The recovery work was isolated on a fresh worktree based on
+`affc3bf7e918af61ef0772ecd3b4d43739e4f052` (`origin/main`). It adds the
+documented API-only root status response when no frontend bundle is present,
+preserves SPA serving when a bundle exists, and returns Jalora's structured
+error envelope for unmatched API routes. The SQLite test fixture now disables
+foreign-key checks outside its delete transaction and restores them afterward,
+avoiding connection-pool state leaking into migration tests.
+
+| Check | Current recovery evidence |
+|---|---|
+| Backend health, chat, rate-limit/Redis, Real Estate, PostgreSQL and migration regression modules | 158 passed, 1 skipped |
+| Migration module, separately | 7 passed |
+| Settings/Integrations degraded-health browser regressions | 3 passed |
+| Local shared-Jalora authenticated text/reply smoke | Completed in the earlier local acceptance run; it does not verify public chat |
+| Targeted Ruff undefined-name/Python-upgrade checks for changed Python files | Passed; import-order checks still flag 4 pre-existing locations in `tests/conftest.py` |
+| React production build | Passed after clean dependency install; existing Vite chunk warnings |
+| Full backend suite (`tests/ -x -q --timeout=60`) | 2,010 passed, 4 skipped, 1 `audioop` deprecation warning in 928.28 seconds. A prior run timed out in the conversation-IDOR test because it called `/api/chat`; the test now seeds a local message instead, and the complete rerun passed. |
+| GitHub Actions on base `affc3bf7e918af61ef0772ecd3b4d43739e4f052` | Failed before this recovery patch: tests stopped at 363 passed/1 failed; Ruff reported 2,430 findings; mypy reported 259 errors |
+
+Production health remains degraded: the public API responds with HTTP 503,
+reports the database healthy, and reports Redis `ConnectionError`. The same
+health response identifies the backend environment as `development`. The code
+maps `JALORA_ENV` to that setting (defaulting to `development`) and
+`JALORA_REDIS_URL` to the Redis URL; the intended Render production value is
+documented, but the live environment values were not accessible for inspection.
+The deployed API-only root currently returns HTTP 404 (`{"detail":"Not Found"}`);
+the recovery patch's status response has not yet been deployed.
+Redis remains mandatory for production coordination and request protection; it
+has not been disabled or bypassed. Authenticated Render configuration access
+was unavailable, so the service region/status and exact Redis service mapping
+remain unverified. An unauthenticated public chat request cannot establish
+successful AI completion; no authenticated public chat or production Redis
+recovery is claimed. No credentials, production database, or Redis
+configuration were changed.
+
 ## Executive decision
 
 Jalora's local implementation and isolated acceptance evidence are substantially
