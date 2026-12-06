@@ -1483,6 +1483,10 @@ def test_local_input_is_limited_to_foreground_owned_app(monkeypatch):
         )
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Local executable validation requires Windows.",
+)
 def test_local_app_executable_registration_requires_existing_exe(tmp_path):
     executable = tmp_path / "trusted.exe"
     executable.write_bytes(b"test executable placeholder")
