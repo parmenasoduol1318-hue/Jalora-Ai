@@ -48,6 +48,15 @@ def _create_device(client, headers, scopes=None):
     )
 
 
+@pytest.fixture
+def local_windows_api(monkeypatch):
+    monkeypatch.setattr(
+        devices_api,
+        "_require_local_windows",
+        lambda _request: None,
+    )
+
+
 def test_start_menu_search_uses_installed_app_result_not_run_command_or_web():
     app_result = SimpleNamespace(
         element_info=SimpleNamespace(
@@ -615,7 +624,7 @@ def test_message_assist_generates_draft_without_agent_tools(
 
 
 def test_local_app_actions_require_registration_consent_and_confirmation(
-    client, auth_headers, monkeypatch, tmp_path
+    client, auth_headers, monkeypatch, tmp_path, local_windows_api
 ):
     headers = auth_headers("local-app@test.com")
     executable = tmp_path / "trusted-app.exe"
@@ -749,7 +758,9 @@ def test_local_app_actions_require_registration_consent_and_confirmation(
     }
 
 
-def test_local_app_controls_are_user_scoped(client, auth_headers, monkeypatch, tmp_path):
+def test_local_app_controls_are_user_scoped(
+    client, auth_headers, monkeypatch, tmp_path, local_windows_api
+):
     owner_headers = auth_headers("local-app-owner@test.com")
     other_headers = auth_headers("local-app-other@test.com")
     executable = tmp_path / "approved.exe"
@@ -779,7 +790,7 @@ def test_local_app_controls_are_user_scoped(client, auth_headers, monkeypatch, t
 
 
 def test_local_inspection_and_accessible_click_require_confirmation(
-    client, auth_headers, monkeypatch, tmp_path
+    client, auth_headers, monkeypatch, tmp_path, local_windows_api
 ):
     headers = auth_headers("local-inspection@test.com")
     executable = tmp_path / "inspectable.exe"

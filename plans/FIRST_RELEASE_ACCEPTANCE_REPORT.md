@@ -23,6 +23,7 @@ avoiding connection-pool state leaking into migration tests.
 | React production build | Passed after clean dependency install; existing Vite chunk warnings |
 | Full backend suite (`tests/ -x -q --timeout=60`) | 2,010 passed, 4 skipped, 1 `audioop` deprecation warning in 928.28 seconds. A prior run timed out in the conversation-IDOR test because it called `/api/chat`; the test now seeds a local message instead, and the complete rerun passed. |
 | GitHub Actions on base `affc3bf7e918af61ef0772ecd3b4d43739e4f052` | Failed before this recovery patch: tests stopped at 363 passed/1 failed; Ruff reported 2,430 findings; mypy reported 259 errors |
+| GitHub Actions on recovery commit `1537ad26285dc2f0469d41f2cd8b8dfc787c2c02` | Tests stopped at 421 passed when a Windows-only local-app test hit the Linux platform guard; Ruff and mypy remain at 2,430 and 259 findings. The test now mocks the Windows guard and its three focused API regressions pass locally; CI rerun is pending. |
 
 Production health remains degraded: the public API responds with HTTP 503,
 reports the database healthy, and reports Redis `ConnectionError`. The same
