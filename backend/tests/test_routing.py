@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 
 import pytest
-
 from app.agents.graph import build_graph
 from app.agents.intent import classify_intent, extract_person_search_subject
 from app.services.model_router import JaloraChatModel, ProviderSpec
@@ -176,14 +176,25 @@ def test_task_query_discovers_only_relevant_capabilities():
     assert "send_payment" not in names
 
 
-@pytest.mark.parametrize("prompt", ["open youtube", "Please open YouTube.", "launch youtube.com"])
-def test_exact_youtube_launch_uses_deterministic_browser_tool(prompt):
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+@pytest.mark.parametrize(
+    "prompt", ["open youtube", "Please open YouTube.", "launch youtube.com"]
+)
+def test_exact_youtube_launch_uses_platform_appropriate_tool(
+    prompt, platform, monkeypatch
+):
+    monkeypatch.setattr(sys, "platform", platform)
     routing = route_request(prompt)
 
     assert routing.intent == "task"
     assert "local_app_control" in routing.signals
-    assert "open_youtube" in (routing.tool_names or [])
-    assert "open_local_app" not in (routing.tool_names or [])
+    expected_tool = "open_youtube" if platform == "win32" else "open_paired_android_app"
+    assert expected_tool in (routing.tool_names or [])
+    assert {
+        "open_youtube",
+        "open_local_app",
+        "open_paired_android_app",
+    }.intersection(routing.tool_names or []) == {expected_tool}
     assert local_app_open_target(prompt) is not None
 
 
@@ -1064,8 +1075,14 @@ def test_direct_email_binds_send_not_unrequested_mailbox_operations():
     assert {"search_email", "read_email", "summarize_unread_emails"}.isdisjoint(names)
 
 
-@pytest.mark.parametrize("app_request", ["open youtube", "Please launch the Calculator app."])
-def test_local_app_open_isolated_from_unrelated_hotel_context(app_request):
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+@pytest.mark.parametrize(
+    "app_request", ["open youtube", "Please launch the Calculator app."]
+)
+def test_local_app_open_isolated_from_unrelated_hotel_context(
+    app_request, platform, monkeypatch
+):
+    monkeypatch.setattr(sys, "platform", platform)
     routing = route_request(
         app_request,
         context_text=(
@@ -1076,7 +1093,13 @@ def test_local_app_open_isolated_from_unrelated_hotel_context(app_request):
 
     assert routing.intent == "task"
     assert "local_app_control" in routing.signals
-    expected_tool = "open_youtube" if app_request == "open youtube" else "open_local_app"
+    expected_tool = (
+        "open_paired_android_app"
+        if platform != "win32"
+        else "open_youtube"
+        if app_request == "open youtube"
+        else "open_local_app"
+    )
     assert expected_tool in (routing.tool_names or [])
     if expected_tool == "open_youtube":
         assert "open_local_app" not in (routing.tool_names or [])
