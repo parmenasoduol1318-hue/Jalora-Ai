@@ -3,6 +3,82 @@
 **Date:** 2026-12-04
 **Release decision:** **NOT READY FOR FIRST DEPLOYMENT**
 
+## Production and type-check continuation (2026-12-06)
+
+This continuation was developed on `jalora-platform-recovery-20261206`, based
+on `origin/main` commit `3af15aa3c7da419f540e59d4ecb4e21babac677c`. The
+reviewed fixes, regressions, and this report update are being integrated as a
+normal fast-forward publication to `main`; this is not a production deploy.
+
+| Check | Result |
+|---|---|
+| Complete backend suite | 2,025 passed, 3 skipped, 1 `audioop` deprecation warning in 933.95 seconds |
+| Focused service/API regressions | 136 passed; after the final weighted-score adjustment, its focused service tests passed again (5 passed) |
+| Ruff undefined-name check (`backend/app backend/tests --select F821`) | Passed |
+| Ruff formatting for the new regression test | Passed |
+| Current full Ruff check | Failed with 2,401 findings. Largest groups: B008 (826), I001 (343), UP017 (235), FURB167 (198), F401 (183), UP045 (115). No blanket rule suppressions or mass autofixes were applied. |
+| Current full mypy check | Not rerun locally: `mypy` was absent and installing it timed out downloading its wheel. The latest GitHub Actions typecheck on `3af15aa3c7da419f540e59d4ecb4e21babac677c` reported 259 errors. Several concrete defects represented there were fixed and covered by tests, but no clean full typecheck is claimed. |
+
+The targeted fixes address the undefined CV tool alias and missing notification
+exception import; comparison weighting/tie calculation; missing decision and
+deployment symbols; optional-import annotations; preference-result variable
+reuse; Android brightness forwarding; the deadline warning duration; and float
+list slicing in outcome simulation. The complete backend suite passed on this
+worktree, and focused tests passed after the final comparator adjustment.
+Repository-wide Ruff and mypy gates remain unresolved; the large mixed lint
+baseline was not hidden with configuration changes.
+
+Production recovery remains blocked. A direct read-only GET to
+`https://jalora-ai.onrender.com/api/health` at `2026-12-06T20:27:33Z` returned
+HTTP 503 and JSON status `degraded`: database `ok`, Redis `error:
+ConnectionError`, storage `ok`, and `env=development`. The public Jalora browser
+showed its signed-out login form. The Render dashboard requires sign-in, and
+Computer Use could not be enabled while the chat was unattended, so no
+attended production inspection or authenticated conversation was possible.
+Redis remains mandatory; no environment variables, Redis settings, databases,
+credentials, or production services were changed. The Redis service status,
+region, internal URL mapping, deployed versions, and authenticated chat remain
+unverified. Do not treat the local test results as production acceptance.
+
+## Attended Render verification and repair runbook
+
+Production configuration was not changed during this recovery. During an
+attended session, the account owner should sign in directly to Render and
+Jalora; credentials and connection strings must not be sent in chat.
+
+1. In Render, identify the exact Jalora backend service and current deployment.
+   Record its service status, deployed commit, region, and latest startup logs.
+   Confirm it is the intended production service before making any change.
+2. Inspect the existing Key Value service without resetting it. Confirm it is
+   active and in a compatible region, then compare its internal connection
+   endpoint with the backend's `JALORA_REDIS_URL` mapping. Verify the mapping
+   privately in the dashboard; report only whether it matches, never its raw
+   value.
+3. Check backend environment configuration privately. `JALORA_ENV` must be
+   `production`; `JALORA_REDIS_URL` must refer to the active Key Value internal
+   endpoint. If either is wrong, correct only that mapping in Render, after
+   owner approval. Do not disable Redis, use a public URL as a workaround,
+   flush data, recreate the service, reset a database, or buy infrastructure.
+4. Inspect redacted backend logs for the Redis failure reason (DNS/host,
+   connection timeout/refusal, authentication, or TLS) and compare it with the
+   service status and endpoint mapping. If the mapping is already correct but
+   connectivity still fails, stop and resolve the region/network/service issue
+   with Render support rather than guessing a URL.
+5. After an approved configuration correction, restart/redeploy only the
+   backend service. Verify `GET https://jalora-ai.onrender.com/api/health`
+   returns HTTP 200, `env` is `production`, and database, Redis, and storage
+   report healthy. A 503 or Redis error is a failed gate; do not call it
+   recovered.
+6. In the public Vercel site, sign in with the owner's authorized test account.
+   Confirm Settings and Integrations load, then send a harmless authenticated
+   chat prompt and verify a real response in the UI and corresponding backend
+   logs. Do not invoke external sends, payments, calls, or other side effects
+   during this connectivity check.
+7. Record the deployed frontend/backend commits, HTTP status, health fields,
+   chat completion, and Settings/Integrations result in this report. Redact
+   provider values, user data, tokens, and connection strings. If chat fails,
+   stop with the redacted error evidence; do not claim production acceptance.
+
 ## Recovery verification addendum (2026-12-06)
 
 The recovery work was isolated on a fresh worktree based on

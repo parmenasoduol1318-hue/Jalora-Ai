@@ -19,8 +19,11 @@ import threading
 import time
 import weakref
 from dataclasses import dataclass
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from ddgs import DDGS
 
 SEARCH_CACHE_TTL_SECONDS = 60.0
 _SEARCH_CACHE_MAX_ENTRIES = 64

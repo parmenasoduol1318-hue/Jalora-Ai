@@ -7,8 +7,11 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from datetime import datetime, timezone
+
+if TYPE_CHECKING:
+    from app.models.forms import FormTemplate
 
 logger = logging.getLogger("jalora.forms")
 

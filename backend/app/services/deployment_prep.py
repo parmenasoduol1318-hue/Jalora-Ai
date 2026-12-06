@@ -12,6 +12,7 @@ from enum import Enum
 from typing import Any
 
 from app.config import get_settings
+from app.errors import ToolResult
 
 logger = logging.getLogger("jalora.deployment_prep")
 

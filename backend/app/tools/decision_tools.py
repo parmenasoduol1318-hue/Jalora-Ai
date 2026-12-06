@@ -267,8 +267,8 @@ async def simulate_outcome(
     
     risk_level = "low" if base_risk < 0.2 else "medium" if base_risk < 0.4 else "high"
     
-    expected_positive = len(positive_outcomes) * 0.7
-    expected_negative = len(negative_outcomes) * 0.3
+    expected_positive = int(len(positive_outcomes) * 0.7)
+    expected_negative = int(len(negative_outcomes) * 0.3)
     
     return ToolResult.ok(
         f"Simulated outcome (risk: {risk_level})",

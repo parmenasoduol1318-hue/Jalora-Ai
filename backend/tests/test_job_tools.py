@@ -9,9 +9,11 @@ These tests verify that:
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
+from app.api import jobs as jobs_api
 from app.tools import registry
 from app.tools.base import PermissionLevel, ToolRegistry
 from app.tools.routing import route_request, tool_names_for_intent
@@ -202,3 +204,32 @@ def test_job_tools_have_correct_imports():
     assert hasattr(job_tools, "search_jobs")
     assert hasattr(job_tools, "generate_cv_for_job")
     assert hasattr(job_tools, "send_application")
+
+
+def test_generate_cv_endpoint_calls_registered_tool_alias(monkeypatch):
+    calls = []
+
+    async def generate_cv_tool(**kwargs):
+        calls.append(kwargs)
+        return ToolResult.ok("CV generated", {"cv": "generated"})
+
+    monkeypatch.setattr(jobs_api, "generate_cv_for_job_tool", generate_cv_tool)
+    result = asyncio.run(
+        jobs_api.generate_cv(
+            SimpleNamespace(
+                job_id="job-1",
+                template_id="template-1",
+                include_cover_letter=True,
+            ),
+            SimpleNamespace(id="user-1"),
+        )
+    )
+
+    assert result == {"cv": "generated"}
+    assert calls == [
+        {
+            "job_id": "job-1",
+            "template_id": "template-1",
+            "include_cover_letter": True,
+        }
+    ]

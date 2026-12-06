@@ -1255,7 +1255,6 @@ async def request_remote_android_action(
     progress: int | None = None,
 ) -> ToolResult:
     """Queue an Android action authorized by the paired-device scopes."""
-    del progress
     arguments: dict[str, Any] = {}
     if action == "android.launcher.open":
         arguments["app_name"] = app_name

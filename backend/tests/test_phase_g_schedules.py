@@ -767,6 +767,8 @@ def test_notifications_api(client):
     mark = client.post(f"/api/notifications/{nid}/read", headers=headers)
     assert mark.status_code == 200
     assert client.get("/api/notifications/unread-count", headers=headers).json() == {"count": 0}
+    missing = client.post("/api/notifications/not-found/read", headers=headers)
+    assert missing.status_code == 404
 
     # unread_only filter after marking all
     with SessionLocal() as db:

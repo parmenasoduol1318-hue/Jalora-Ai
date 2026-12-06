@@ -154,11 +154,13 @@ async def research(
     if not question:
         return _empty_result("invalid_request", "A research question is required.")
 
-    queries = []
+    queries: list[str] = []
     # A caller may pass subquestions produced by the central planner; this
     # service deliberately does not invoke a model or expand the user prompt.
-    for candidate in subquestions or [question]:
-        cleaned = _normalize_search_query(" ".join(str(candidate).split()).strip())
+    for raw_subquestion in subquestions or [question]:
+        cleaned = _normalize_search_query(
+            " ".join(str(raw_subquestion).split()).strip()
+        )
         if cleaned and cleaned.casefold() not in {q.casefold() for q in queries}:
             queries.append(cleaned)
         if len(queries) >= MAX_SUBQUESTIONS:

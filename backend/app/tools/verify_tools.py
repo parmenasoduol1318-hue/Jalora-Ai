@@ -113,7 +113,7 @@ async def compare_sources(sources: list[dict]) -> ToolResult:
         return ToolResult.fail("No sources provided", "Please provide at least one source")
     
     assessments = []
-    total_reliability = 0
+    total_reliability = 0.0
     
     for source in sources:
         url = source.get("url", "")

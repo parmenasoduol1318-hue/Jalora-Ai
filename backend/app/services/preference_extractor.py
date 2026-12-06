@@ -137,12 +137,12 @@ async def extract_preferences(
     for fb in rows:
         if not fb.content.strip():
             continue
-        result = _extract_preference(fb.content)
-        if result:
-            scope, pref_text = result
+        extracted = _extract_preference(fb.content)
+        if extracted:
+            scope, pref_text = extracted
             scope_groups.setdefault(scope, []).append((pref_text, fb.id))
 
-    result = ExtractionResult()
+    extraction_result = ExtractionResult()
     for scope, items in scope_groups.items():
         # Count unique preference texts within this scope.
         texts = {t for t, _ in items}
@@ -159,12 +159,12 @@ async def extract_preferences(
             )
             if memory is None:
                 continue
-            result.promoted.append({
+            extraction_result.promoted.append({
                 "scope": scope,
                 "content": memory.content,
                 "source_fb_id": source_fb,
             })
-    return result
+    return extraction_result
 
 
 def build_preference_context(memories: list) -> str:

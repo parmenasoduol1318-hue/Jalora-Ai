@@ -23,9 +23,13 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import numpy as np
+
+if TYPE_CHECKING:
+    from PIL import Image
 
 from app.config import Settings, get_settings
 from app.services.creative import CreativeEngineError
@@ -736,7 +740,7 @@ class LocalImageProvider(ImageProvider):
         except Exception as e:
             logger.warning("Background removal failed: %s", e)
             return None
-_PIPELINE_CACHE: dict[str, "StableDiffusionXLPipeline"] = {}
+_PIPELINE_CACHE: dict[str, Any] = {}
 
 
 def _prompt_palette(prompt: str, rng) -> list[tuple[float, float, float]]:

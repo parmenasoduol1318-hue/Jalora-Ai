@@ -174,7 +174,7 @@ class DecisionSupportEngine:
     
     def _auto_generate_criteria(self, options: list[DecisionOption]) -> list[DecisionCriterion]:
         """Auto-generate evaluation criteria from options."""
-        all_attrs = set()
+        all_attrs: set[str] = set()
         for opt in options:
             all_attrs.update(opt.attributes.keys())
         
@@ -357,7 +357,9 @@ async def evaluate_options(
     
     # Convert context
     decision_context = DecisionContext(
-        decision_type=DecisionType(c.get("type", "operational")),
+        decision_type=DecisionType(
+            context.get("type", "operational") if context else "operational"
+        ),
         urgency=context.get("urgency", "medium") if context else "medium",
         stakeholders=context.get("stakeholders", []) if context else [],
         constraints=context.get("constraints", []) if context else [],

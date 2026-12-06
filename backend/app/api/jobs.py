@@ -237,7 +237,7 @@ async def create_cv(request: CreateCVRequest, user: User = Depends(get_current_u
 @router.post("/cv/generate", response_model=dict)
 async def generate_cv(request: GenerateCVRequest, user: User = Depends(get_current_user)):
     """Generate a CV tailored to a specific job."""
-    result = await generate_cv_for_job(
+    result = await generate_cv_for_job_tool(
         job_id=request.job_id,
         template_id=request.template_id,
         include_cover_letter=request.include_cover_letter,

@@ -68,7 +68,7 @@ class SupportAssistant:
         "low": ["low", "later", "whenever"]
     }
     
-    def categorize_ticket(self, subject: str, description: str = "") -> tuple[SupportTicketCategory, str]:
+    def categorize_ticket(self, subject: str, description: str = "") -> tuple[TicketCategory, str]:
         """Categorize a support ticket based on subject and description."""
         text = (subject + " " + description).lower()
         

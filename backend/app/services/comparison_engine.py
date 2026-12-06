@@ -91,16 +91,17 @@ class ComparisonResult:
     ranked: list[str]  # Item IDs ranked (best first)
     winner: str | None = None
     tie_groups: list[list[str]] = field(default_factory=list)
-    comparison_matrix: dict[str, dict[str, any]] = field(default_factory=dict)
+    comparison_matrix: dict[str, dict[str, Any]] = field(default_factory=dict)
     
     def get_ranked_items(self) -> list[tuple[str, float]]:
         """Get items ranked by weighted score."""
-        item_scores = {}
+        item_scores: dict[str, float] = {}
         for item_scores_row in self.scores:
-            for score in item_scores_row:
-                if score.item_id not in item_scores:
-                    item_scores[score.item_id] = 0.0
-                item_scores[score.item_id] += score.score * score.dimension
+            for score, criterion in zip(item_scores_row, self.criteria):
+                item_scores[score.item_id] = (
+                    item_scores.get(score.item_id, 0.0)
+                    + score.score * criterion.weight
+                )
         
         return sorted(item_scores.items(), key=lambda x: x[1], reverse=True)
 
@@ -146,11 +147,14 @@ class ComparisonEngine:
             all_scores.append(item_scores)
         
         # Rank items by weighted score
-        ranked = self._rank_items(items, criteria, all_scores)
+        weighted_scores = self._weighted_item_scores(items, criteria, all_scores)
+        ranked = sorted(
+            weighted_scores, key=weighted_scores.__getitem__, reverse=True
+        )
         
         # Find winner and ties
         winner = ranked[0] if ranked else None
-        tie_groups = self._find_ties(all_scores, ranked)
+        tie_groups = self._find_ties(weighted_scores, ranked)
         
         # Build comparison matrix
         comparison_matrix = self._build_comparison_matrix(items, criteria, all_scores)
@@ -168,7 +172,7 @@ class ComparisonEngine:
     def _auto_generate_criteria(self, items: list[Item]) -> list[ComparisonCriterion]:
         """Generate comparison criteria from item attributes."""
         # Find common attributes
-        all_keys = set()
+        all_keys: set[str] = set()
         for item in items:
             all_keys.update(item.attributes.keys())
         
@@ -230,9 +234,13 @@ class ComparisonEngine:
             raw_value=raw_value,
         )
     
-    def _rank_items(self, items: list[Item], criteria: list[ComparisonCriterion], 
-                   all_scores: list[list[ItemScore]]) -> list[str]:
-        """Rank items by weighted score."""
+    def _weighted_item_scores(
+        self,
+        items: list[Item],
+        criteria: list[ComparisonCriterion],
+        all_scores: list[list[ItemScore]],
+    ) -> dict[str, float]:
+        """Calculate each item's weighted total score."""
         weighted_scores = {}
         
         for item_idx, item in enumerate(items):
@@ -242,18 +250,16 @@ class ComparisonEngine:
                 total += score.score * criterion.weight
             weighted_scores[item.id] = total
         
-        return sorted(weighted_scores.keys(), key=lambda x: weighted_scores[x], reverse=True)
+        return weighted_scores
     
-    def _find_ties(self, all_scores: list[list[ItemScore]], ranked: list[str]) -> list[list[str]]:
+    def _find_ties(
+        self, weighted_scores: dict[str, float], ranked: list[str]
+    ) -> list[list[str]]:
         """Find items that are tied in ranking."""
         if len(ranked) < 2:
             return []
         
-        # Get top scores
-        scores = [
-            (item_id, sum(s.score for s in scores if s.item_id == item_id))
-            for item_id in ranked
-        ]
+        scores = [(item_id, weighted_scores[item_id]) for item_id in ranked]
         
         ties = []
         current_tie = [scores[0][0]]
@@ -276,9 +282,9 @@ class ComparisonEngine:
         items: list[Item], 
         criteria: list[ComparisonCriterion], 
         all_scores: list[list[ItemScore]]
-    ) -> dict[str, dict[str, any]]:
+    ) -> dict[str, dict[str, Any]]:
         """Build a comparison matrix showing pairwise comparisons."""
-        matrix = {}
+        matrix: dict[str, dict[str, Any]] = {}
         
         for i, item1 in enumerate(items):
             matrix[item1.id] = {}
@@ -287,8 +293,8 @@ class ComparisonEngine:
                     matrix[item1.id][item2.id] = 0  # Same item
                 else:
                     # Calculate pairwise score difference
-                    diff = 0
-                    total = 0
+                    diff = 0.0
+                    total = 0.0
                     for k, criterion in enumerate(criteria):
                         s1 = all_scores[i][k].score
                         s2 = all_scores[j][k].score
@@ -401,7 +407,7 @@ async def score_item(item: dict, criteria: list[dict]) -> ToolResult:
     result = engine.compare_items([temp_item], temp_criteria)
     
     if result.scores and result.scores[0]:
-        total_score = sum(s.score * s.dimension for s in result.scores[0])
+        total_score = result.get_ranked_items()[0][1]
         
         return ToolResult.ok(
             f"Item scored: {total_score:.2f}",

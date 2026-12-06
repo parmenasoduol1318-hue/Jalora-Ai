@@ -104,7 +104,8 @@ class DeadlineManager:
         
         # Calculate time remaining
         time_remaining = due_at - now
-        time_until_warning = due_at - timedelta(hours=self.rules.warning_threshold_hours)
+        warning_at = due_at - timedelta(hours=self.rules.warning_threshold_hours)
+        time_until_warning = warning_at - now
         
         # Determine status
         if time_remaining < timedelta(hours=-self.rules.grace_period_hours):

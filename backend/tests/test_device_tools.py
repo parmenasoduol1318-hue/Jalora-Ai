@@ -381,6 +381,35 @@ async def test_android_screenshot_is_sent_to_vision_model_and_not_returned(monke
 
 
 @pytest.mark.asyncio
+async def test_android_brightness_percentage_is_forwarded(monkeypatch):
+    calls = []
+
+    async def queue_action(device_id, action, arguments, *, required_platform):
+        calls.append((device_id, action, arguments, required_platform))
+        return device_tools.ToolResult.ok("queued", {})
+
+    monkeypatch.setattr(
+        device_tools, "_queue_protocol_device_action", queue_action
+    )
+
+    result = await device_tools.request_remote_android_action(
+        "phone-1",
+        "android.screen.set_brightness",
+        progress=37,
+    )
+
+    assert result.success
+    assert calls == [
+        (
+            "phone-1",
+            "android.screen.set_brightness",
+            {"percentage": 37},
+            "android",
+        )
+    ]
+
+
+@pytest.mark.asyncio
 async def test_read_only_android_inspection_uses_screen_action(monkeypatch):
     observed = {}
 
