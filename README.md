@@ -68,9 +68,10 @@ phone number required. The browser streams microphone PCM16 (16 kHz) up a
 WebSocket (`/api/voice/live`, JWT via `?token=`) and plays synthesised PCM16 back
 as it arrives. Language understanding, tools and TTS all run server-side.
 
-- **Local-first**: faster-whisper (STT) and Piper (TTS); the LLM route is
-  Ollama-first with automatic cross-provider fallback when a turn exceeds
-  `JALORA_VOICE_LATENCY_BUDGET_MS`.
+- **Speech engines**: faster-whisper (STT) and Piper (TTS) run locally when
+  installed. Automatic LLM routing tries configured cloud providers first and
+  falls back to reachable local models; local-model-only settings keep voice on
+  loopback-hosted providers.
 - **Tools mid-call**: a small voice tool set (search, weather, calendar,
   messaging, contacts). Approval-gated actions (e.g. sending an SMS) ask for a
   spoken yes/no before running.
@@ -176,7 +177,8 @@ Browser (frontend-react/) ── SSE / JSON ──► FastAPI (backend/app)
 
 - **Model router** (`services/model_router.py`) — OpenAI-compatible HTTP adapter
   for 7+ providers plus a native Anthropic streaming adapter; complexity-based
-  auto-routing, per-request overrides, honest healthchecks. Every provider emits
+  cloud-first auto-routing ordered by observed latency, reachable local-runtime
+  fallback, per-request overrides, and honest healthchecks. Every provider emits
   the same `token`/`usage` events, so streaming is provider-agnostic.
 - **Agent graph** (`agents/graph.py`) — LangGraph supervisor: bound tools loop,
   max-steps wrap-up, STOP handling, and **approval pause/resume** (Level 3/4

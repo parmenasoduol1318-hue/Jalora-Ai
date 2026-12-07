@@ -19,6 +19,7 @@ import ipaddress
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Iterable, Sequence
 from urllib.parse import urlsplit
@@ -50,6 +51,9 @@ from app.services.provider_health import (
     is_cooling_down,
     record_failure,
     record_success,
+)
+from app.services.provider_health import (
+    snapshot as provider_health_snapshot,
 )
 
 logger = logging.getLogger("jalora.model_router")
@@ -108,6 +112,29 @@ def _reduced_credit_completion_limit(
     available = int(match.group(1).replace(",", ""))
     adjusted = min(current - 1, available)
     return adjusted if adjusted >= 256 else None
+
+
+def _classify_provider_failure(status_code: int, body: str) -> str:
+    lowered = body.lower()
+    if status_code in {401, 403}:
+        return "authentication"
+    if any(marker in lowered for marker in (
+        "context length", "context window", "maximum context",
+        "too many tokens", "token limit exceeded",
+    )):
+        return "context_window"
+    if status_code == 404 or (
+        "model" in lowered
+        and any(marker in lowered for marker in (
+            "not found", "does not exist", "unavailable",
+        ))
+    ):
+        return "model_unavailable"
+    if status_code == 429:
+        return "rate_limit"
+    if status_code >= 500:
+        return "provider_server_error"
+    return "request_error"
 
 
 # ---------------------------------------------------------------------------
@@ -249,8 +276,9 @@ LEGACY_AUTO_PRIORITY = [
 # providers and local runtimes. provider_extensions appends its providers.
 AUTO_PRIORITY = [
     "groq", "google", "cerebras", "nvidia", "mistral", "openrouter",
-    "ollama", "openai", "anthropic", "deepseek",
+    "openai", "anthropic", "deepseek", "ollama",
 ]
+LOCAL_FALLBACK_PRIORITY = ("ollama", "lmstudio", "jan")
 PRIVATE_PRIORITY = ["ollama"]  # privacy-sensitive tasks prefer local
 STRICT_PRIVATE_PROVIDER_ORDER = ("ollama", "lmstudio", "jan")
 
@@ -291,6 +319,17 @@ def estimate_complexity(message: str) -> str:
     ):
         return "complex"
     return "simple"
+
+
+def _log_route_decision(route: TaskRoute, *, local_requested: bool = False) -> None:
+    logger.info(
+        "model route selected provider=%s model=%s reason=%s local=%s local_requested=%s",
+        route.provider.name,
+        route.model,
+        route.reason,
+        route.provider.name in LOCAL_FALLBACK_PRIORITY,
+        local_requested,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -772,13 +811,21 @@ class JaloraChatModel(BaseChatModel):
         self,
         status_code: int,
         retry_after: str | None = None,
+        body: str = "",
     ) -> ProviderRequestError:
         error = ProviderRequestError(
-            self.spec.name, status_code, retry_after, model=self.model_name
+            self.spec.name,
+            status_code,
+            retry_after,
+            model=self.model_name,
+            failure_kind=_classify_provider_failure(status_code, body),
         )
         record_failure(self.spec.name, self.model_name, error)
         error.health_recorded = True
         return error
+
+    def _record_transport_failure(self, exc: Exception) -> None:
+        record_failure(self.spec.name, self.model_name, exc)
 
     def _request_async_client(self) -> httpx.AsyncClient:
         if _is_loopback_url(self.spec.base_url):
@@ -910,6 +957,7 @@ class JaloraChatModel(BaseChatModel):
         run_manager: CallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
+        started_at = time.perf_counter()
         payload = self._payload(messages, stream=False)
         if self.spec.api_style == "ollama":
             url = f"{self.spec.base_url.rstrip('/')}/api/chat"
@@ -921,16 +969,25 @@ class JaloraChatModel(BaseChatModel):
         client = self._request_sync_client()
         for attempt, model in enumerate(attempts):
             attempt_payload = dict(payload, model=model)
-            response = client.post(
-                url, headers=self._headers, json=attempt_payload, timeout=self.timeout,
-            )
+            try:
+                response = client.post(
+                    url,
+                    headers=self._headers,
+                    json=attempt_payload,
+                    timeout=self.timeout,
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                self._record_transport_failure(exc)
+                raise
             if response.status_code >= 400:
                 body = response.text[:800]
                 if self._retryable_ollama(body) and attempt < len(attempts) - 1:
                     self._ollama_fallback_sync(model)
                     continue
                 raise self._provider_error(
-                    response.status_code, response.headers.get("Retry-After")
+                    response.status_code,
+                    response.headers.get("Retry-After"),
+                    body,
                 )
             data = response.json()
             break
@@ -944,7 +1001,11 @@ class JaloraChatModel(BaseChatModel):
             ai = _openai_message_to_ai({**choice.get("message", {}), "usage": data.get("usage", {}),
                                         "model": data.get("model", "")})
         self._emit_usage(ai)
-        record_success(self.spec.name, self.model_name)
+        record_success(
+            self.spec.name,
+            self.model_name,
+            duration_ms=(time.perf_counter() - started_at) * 1000,
+        )
         return ChatResult(generations=[ChatGeneration(message=ai)])
 
     # -- async ---------------------------------------------------------------
@@ -955,6 +1016,7 @@ class JaloraChatModel(BaseChatModel):
         run_manager: Any | None = None,
         **kwargs: Any,
     ) -> ChatResult:
+        started_at = time.perf_counter()
         payload = self._payload(messages, stream=False)
         if self.spec.api_style == "ollama":
             url = f"{self.spec.base_url.rstrip('/')}/api/chat"
@@ -966,16 +1028,25 @@ class JaloraChatModel(BaseChatModel):
         client = self._request_async_client()
         for attempt, model in enumerate(attempts):
             attempt_payload = dict(payload, model=model)
-            response = await client.post(
-                url, headers=self._headers, json=attempt_payload, timeout=self.timeout,
-            )
+            try:
+                response = await client.post(
+                    url,
+                    headers=self._headers,
+                    json=attempt_payload,
+                    timeout=self.timeout,
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                self._record_transport_failure(exc)
+                raise
             if response.status_code >= 400:
                 body = response.text[:800]
                 if self._retryable_ollama(body) and attempt < len(attempts) - 1:
                     await self._ollama_fallback(model)
                     continue
                 raise self._provider_error(
-                    response.status_code, response.headers.get("Retry-After")
+                    response.status_code,
+                    response.headers.get("Retry-After"),
+                    body,
                 )
             data = response.json()
             break
@@ -989,7 +1060,11 @@ class JaloraChatModel(BaseChatModel):
             ai = _openai_message_to_ai({**choice.get("message", {}), "usage": data.get("usage", {}),
                                         "model": data.get("model", "")})
         self._emit_usage(ai)
-        record_success(self.spec.name, self.model_name)
+        record_success(
+            self.spec.name,
+            self.model_name,
+            duration_ms=(time.perf_counter() - started_at) * 1000,
+        )
         return ChatResult(generations=[ChatGeneration(message=ai)])
 
     async def _astream(
@@ -999,16 +1074,26 @@ class JaloraChatModel(BaseChatModel):
         run_manager: Any | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[ChatGenerationChunk]:
+        started_at = time.perf_counter()
         payload = self._payload(messages, stream=True)
-        if self.spec.api_style == "anthropic":
-            async for chunk in self._astream_anthropic(payload):
-                yield chunk
-        elif self.spec.api_style == "ollama":
-            async for chunk in self._astream_ollama(payload):
-                yield chunk
-        else:
-            async for chunk in self._astream_openai(payload):
-                yield chunk
+        try:
+            if self.spec.api_style == "anthropic":
+                async for chunk in self._astream_anthropic(payload):
+                    yield chunk
+            elif self.spec.api_style == "ollama":
+                async for chunk in self._astream_ollama(payload):
+                    yield chunk
+            else:
+                async for chunk in self._astream_openai(payload):
+                    yield chunk
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            self._record_transport_failure(exc)
+            raise
+        record_success(
+            self.spec.name,
+            self.model_name,
+            duration_ms=(time.perf_counter() - started_at) * 1000,
+        )
 
     def _url(self, path: str) -> str:
         return f"{self.spec.base_url}/{path}"
@@ -1117,7 +1202,9 @@ class JaloraChatModel(BaseChatModel):
                         await self._ollama_fallback(model)
                         continue
                     raise self._provider_error(
-                        response.status_code, response.headers.get("Retry-After")
+                        response.status_code,
+                        response.headers.get("Retry-After"),
+                        body,
                     )
 
                 async for line in response.aiter_lines():
@@ -1256,6 +1343,7 @@ class JaloraChatModel(BaseChatModel):
                         raise self._provider_error(
                             response.status_code,
                             response.headers.get("Retry-After"),
+                            body,
                         )
                     async for line in response.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -1363,9 +1451,11 @@ class JaloraChatModel(BaseChatModel):
             json=payload, timeout=self.timeout,
         ) as response:
             if response.status_code >= 400:
-                await response.aread()
+                body = (await response.aread()).decode("utf-8", "replace")[:800]
                 raise self._provider_error(
-                    response.status_code, response.headers.get("Retry-After")
+                    response.status_code,
+                    response.headers.get("Retry-After"),
+                    body,
                 )
             async for line in response.aiter_lines():
                 if not line.startswith("data:"):
@@ -1499,13 +1589,105 @@ class ModelRouter:
             return False
         return _is_loopback_url(base_url)
 
+    def _is_local_fallback(self, name: str) -> bool:
+        return (
+            name in LOCAL_FALLBACK_PRIORITY
+            and self._is_loopback_local_provider(name)
+        )
+
     def _priority_names(self) -> list[str]:
         if self.settings.advanced_llm_router_enabled:
-            return list(AUTO_PRIORITY)
-        return list(dict.fromkeys(
-            [*LEGACY_AUTO_PRIORITY, *(name for name in AUTO_PRIORITY
-                                      if name not in LEGACY_AUTO_PRIORITY)]
-        ))
+            priority = list(AUTO_PRIORITY)
+        else:
+            priority = list(dict.fromkeys(
+                [*LEGACY_AUTO_PRIORITY, *(name for name in AUTO_PRIORITY
+                                          if name not in LEGACY_AUTO_PRIORITY)]
+            ))
+        local = [name for name in priority if self._is_local_fallback(name)]
+        cloud = [name for name in priority if name not in local]
+        preferred_local = self.settings.local_provider_preference
+        if preferred_local in local:
+            local.remove(preferred_local)
+            local.insert(0, preferred_local)
+        return [*cloud, *local]
+
+    @staticmethod
+    def _latency_order(names: list[str]) -> list[str]:
+        latency_by_name: dict[str, float] = {}
+        for name in names:
+            health = provider_health_snapshot(name).get(name, {})
+            latency = health.get("latency_ms")
+            if isinstance(latency, (int, float)):
+                latency_by_name[name] = float(latency)
+        if not latency_by_name:
+            return names
+        positions = {name: index for index, name in enumerate(names)}
+        return sorted(
+            names,
+            key=lambda name: (
+                latency_by_name.get(name, float("inf")),
+                positions[name],
+            ),
+        )
+
+    def _local_runtime_reachable(self, name: str) -> bool:
+        if not self._is_local_fallback(name):
+            return False
+        spec = self.specs[name]
+        try:
+            client = get_local_sync_client(timeout=2.0)
+            if name == "ollama":
+                response = client.get(
+                    f"{spec.base_url.rstrip('/')}/api/tags", timeout=2.0,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                models = payload.get("models") if isinstance(payload, dict) else None
+                if not isinstance(models, list):
+                    return False
+                selected = self._model_for(spec, None)
+                available = {
+                    item.get("name")
+                    for item in models
+                    if isinstance(item, dict) and isinstance(item.get("name"), str)
+                }
+                return selected in available or f"{selected}:latest" in available
+            if name == "lmstudio":
+                base_url = spec.base_url.rstrip("/").removesuffix("/v1")
+                response = client.get(
+                    f"{base_url}/api/v1/models", timeout=2.0,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                models = payload.get("models") if isinstance(payload, dict) else None
+                return isinstance(models, list) and any(
+                    isinstance(item, dict)
+                    and item.get("type") == "llm"
+                    and isinstance(item.get("loaded_instances"), list)
+                    and bool(item["loaded_instances"])
+                    for item in models
+                )
+            response = client.get(
+                f"{spec.base_url.rstrip('/')}/models", timeout=2.0,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            models = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(models, list):
+                return False
+            available = {
+                item.get("id")
+                for item in models
+                if isinstance(item, dict) and isinstance(item.get("id"), str)
+            }
+            return spec.default_model in available
+        except (httpx.HTTPError, ValueError, TypeError) as exc:
+            logger.info(
+                "%s local runtime is unavailable from the Jalora process (%s).",
+                name,
+                type(exc).__name__,
+            )
+            return False
 
     def configured(self) -> list[str]:
         return [n for n in self._priority_names() if self.is_usable(n)]
@@ -1545,6 +1727,48 @@ class ModelRouter:
                 return free_candidates[0]
         return spec.default_model
 
+    def _route_models(
+        self,
+        spec: ProviderSpec,
+        *,
+        complexity: str,
+        model_override: str | None,
+        free_models_only: bool,
+    ) -> list[str]:
+        if model_override:
+            return [self._model_for(
+                spec, model_override, free_models_only=free_models_only,
+            )]
+        if spec.name == "ollama":
+            return [self._model_for(
+                spec, None, free_models_only=free_models_only,
+            )]
+        primary = spec.strong_model if complexity == "complex" else spec.default_model
+        models = [primary, *spec.fallback_models]
+        if free_models_only:
+            models = [
+                model for model in models if is_free_model(spec.name, model)
+            ]
+        return list(dict.fromkeys(models))
+
+    def _available_route_model(
+        self,
+        spec: ProviderSpec,
+        *,
+        complexity: str,
+        model_override: str | None,
+        free_models_only: bool,
+    ) -> str | None:
+        for model in self._route_models(
+            spec,
+            complexity=complexity,
+            model_override=model_override,
+            free_models_only=free_models_only,
+        ):
+            if model_override or not is_cooling_down(spec.name, model):
+                return model
+        return None
+
     def route(
         self,
         *,
@@ -1563,6 +1787,12 @@ class ModelRouter:
             self.settings.free_models_only
             if free_models_only is None else free_models_only
         )
+
+        def _can_route(name: str) -> bool:
+            if not self.is_usable(name, disabled, free_models_only=free_only):
+                return False
+            return not self._is_local_fallback(name) or self._local_runtime_reachable(name)
+
         if require_private:
             if provider_override and provider_override not in STRICT_PRIVATE_PROVIDER_ORDER:
                 raise BadRequestError(
@@ -1580,99 +1810,179 @@ class ModelRouter:
             chosen_name = next((
                 name for name in private_order
                 if self._is_loopback_local_provider(name)
-                and self.is_usable(
-                    name, disabled, free_models_only=free_only,
-                )
+                and _can_route(name)
             ), None)
             if chosen_name is None:
                 raise ServiceUnavailableError(
-                    "No usable loopback-hosted local AI provider is available.",
+                    "No reachable loopback-hosted local AI provider is available.",
                     "LOCAL_MODEL_UNAVAILABLE",
                 )
             spec = self.specs[chosen_name]
             if complexity == "auto":
                 complexity = estimate_complexity(message)
-            return TaskRoute(
+            model = self._available_route_model(
                 spec,
-                self._model_for(
-                    spec, model_override, free_models_only=free_only,
-                ),
+                complexity=complexity,
+                model_override=model_override,
+                free_models_only=free_only,
+            )
+            if model is None:
+                raise ServiceUnavailableError(
+                    "No available local AI model is ready for this request.",
+                    "LOCAL_MODEL_UNAVAILABLE",
+                )
+            route = TaskRoute(
+                spec,
+                model,
                 f"local-only ({complexity}, {modality})",
             )
+            _log_route_decision(route, local_requested=True)
+            return route
 
         if provider_override:
             if provider_override not in self.specs:
                 raise BadRequestError(f"Unknown provider '{provider_override}'.", "UNKNOWN_PROVIDER")
-            # A disabled or unconfigured preference is a soft hint: silently
-            # fall through to auto-routing instead of failing the turn.
-            if self.is_usable(provider_override, disabled, free_models_only=free_only):
-                spec = self.specs[provider_override]
-                return TaskRoute(
-                    spec,
-                    self._model_for(spec, model_override, free_models_only=free_only),
-                    "user override",
-                )
-
-        if self.settings.default_provider != "auto":
-            if self.is_usable(
-                self.settings.default_provider, disabled, free_models_only=free_only
+            if self._is_local_fallback(provider_override) and not _can_route(
+                provider_override
             ):
-                spec = self.specs[self.settings.default_provider]
-                model = self._model_for(
-                    spec, model_override, free_models_only=free_only
+                raise ServiceUnavailableError(
+                    f"{provider_override} is not available for this request.",
+                    "LOCAL_MODEL_UNAVAILABLE",
                 )
-                return TaskRoute(spec, model, "configured default provider")
+            if _can_route(provider_override):
+                spec = self.specs[provider_override]
+                if complexity == "auto":
+                    complexity = estimate_complexity(message)
+                model = self._available_route_model(
+                    spec,
+                    complexity=complexity,
+                    model_override=model_override,
+                    free_models_only=free_only,
+                )
+                if model is not None:
+                    route = TaskRoute(
+                        spec,
+                        model,
+                        "user override",
+                    )
+                    _log_route_decision(
+                        route,
+                        local_requested=self._is_local_fallback(provider_override),
+                    )
+                    return route
+
+        default_provider = self.settings.default_provider
+        if (
+            default_provider != "auto"
+            and default_provider in self.specs
+            and _can_route(default_provider)
+        ):
+            spec = self.specs[default_provider]
+            if complexity == "auto":
+                complexity = estimate_complexity(message)
+            model = self._available_route_model(
+                spec,
+                complexity=complexity,
+                model_override=model_override,
+                free_models_only=free_only,
+            )
+            if model is not None:
+                route = TaskRoute(spec, model, "configured default provider")
+                _log_route_decision(
+                    route,
+                    local_requested=self._is_local_fallback(default_provider),
+                )
+                return route
 
         priority = self._priority_names()
-        pool = PRIVATE_PRIORITY if prefer_private else priority
-        chosen_name = next((
-            n for n in pool
-            if self.is_usable(n, disabled, free_models_only=free_only)
-        ), None)
-        if chosen_name is None:
-            # fall back to any configured provider outside the pool
-            chosen_name = next((
-                n for n in priority
-                if self.is_usable(n, disabled, free_models_only=free_only)
-            ), None)
-        if chosen_name is None:
-            raise ModelNotConfiguredError()
+        local_names = {name for name in priority if self._is_local_fallback(name)}
+        cloud_priority = self._latency_order([
+            name for name in priority if name not in local_names
+        ])
+        local_priority = [name for name in priority if name in local_names]
+        if prefer_private:
+            preferred_order = [
+                name for name in STRICT_PRIVATE_PROVIDER_ORDER
+                if name in local_names
+            ]
+            names = list(dict.fromkeys([*preferred_order, *cloud_priority, *local_priority]))
+        else:
+            names = [*cloud_priority, *local_priority]
 
-        spec = self.specs[chosen_name]
         if complexity == "auto":
             complexity = estimate_complexity(message)
+        chosen_name = None
+        chosen_model = None
+        for name in names:
+            if not _can_route(name):
+                continue
+            spec = self.specs[name]
+            model = self._available_route_model(
+                spec,
+                complexity=complexity,
+                model_override=model_override,
+                free_models_only=free_only,
+            )
+            if model is not None:
+                chosen_name, chosen_model = name, model
+                break
+
+        if chosen_name is None or chosen_model is None:
+            configured = any(
+                name not in disabled and self.is_configured(name)
+                for name in priority
+            )
+            if configured:
+                raise ServiceUnavailableError(
+                    "No configured AI provider is currently available.",
+                    "PROVIDER_UNAVAILABLE",
+                )
+            raise ModelNotConfiguredError()
 
         if modality == "image":
-            # vision-capable providers first; keep the chosen one when it is vision-capable
-            vision_order = ["openai", "anthropic", "google", "ollama"]
-            if chosen_name not in vision_order:
-                for name in vision_order:
-                    if self.is_usable(name, disabled, free_models_only=free_only):
-                        spec = self.specs[name]
-                        break
-
-        if free_only:
-            model = self._model_for(
-                spec, model_override, free_models_only=free_only
-            )
-        elif chosen_name == "ollama":
-            model = self._model_for(spec, model_override)
-        else:
-            model = model_override or (
-                spec.strong_model if complexity == "complex" else spec.default_model
-            )
-        if not model_override and is_cooling_down(chosen_name, model):
-            alternates = [
-                candidate for candidate in spec.fallback_models
-                if (
-                    not free_only
-                    or is_free_model(chosen_name, candidate)
+            vision_names = {"openai", "anthropic", "google", "ollama"}
+            if chosen_name not in vision_names:
+                vision_choice = next((
+                    name for name in ("openai", "anthropic", "google", "ollama")
+                    if name in self.specs and _can_route(name)
+                    and self._available_route_model(
+                        self.specs[name],
+                        complexity=complexity,
+                        model_override=model_override,
+                        free_models_only=free_only,
+                    ) is not None
+                ), None)
+                if vision_choice is None:
+                    raise ServiceUnavailableError(
+                        "No configured provider can accept image input.",
+                        "VISION_PROVIDER_UNAVAILABLE",
+                    )
+                chosen_name = vision_choice
+                chosen_model = self._available_route_model(
+                    self.specs[chosen_name],
+                    complexity=complexity,
+                    model_override=model_override,
+                    free_models_only=free_only,
                 )
-                and not is_cooling_down(chosen_name, candidate)
-            ]
-            if alternates:
-                model = alternates[0]
-        return TaskRoute(spec, model, f"auto ({complexity}, {modality})")
+
+        if chosen_model is None:
+            raise ModelNotConfiguredError()
+        if chosen_name in local_names and not prefer_private:
+            reason = (
+                f"emergency local fallback (reachable from Jalora runtime; "
+                f"{complexity}, {modality})"
+            )
+        elif prefer_private and chosen_name in PRIVATE_PRIORITY:
+            reason = f"explicit private preference ({complexity}, {modality})"
+        else:
+            reason = f"auto ({complexity}, {modality})"
+        route = TaskRoute(
+            self.specs[chosen_name],
+            chosen_model,
+            reason,
+        )
+        _log_route_decision(route, local_requested=prefer_private)
+        return route
 
     def get_model(self, route: TaskRoute) -> JaloraChatModel:
         return JaloraChatModel(spec=route.provider, model_name=route.model)
@@ -1691,29 +2001,31 @@ class ModelRouter:
         ollama_first: bool = False,
         free_models_only: bool | None = None,
     ) -> list[TaskRoute]:
-        """Ordered candidate routes for graceful cross-provider fallback.
-
-        The first entry mirrors :meth:`route`; the rest are the remaining usable
-        providers in priority order, so a caller can transparently advance to the
-        next provider when one fails. ``ollama_first`` puts the local model at the
-        head (the live-voice Ollama-first requirement): a spoken turn stays local
-        unless it fails or the caller deliberately falls back to a fast cloud
-        provider.
-        """
+        """Order cloud routes before reachable local-runtime fallbacks."""
         disabled = set(disabled or ())
         free_only = (
             self.settings.free_models_only
             if free_models_only is None else free_models_only
         )
+        priority = self._priority_names()
+        local_names = {name for name in priority if self._is_local_fallback(name)}
+        cloud_priority = self._latency_order([
+            name for name in priority if name not in local_names
+        ])
+        local_priority = [name for name in priority if name in local_names]
         order: list[str] = []
 
         def _add(name: str | None) -> None:
-            if name and name not in order and self.is_usable(
-                name, disabled, free_models_only=free_only
+            if (
+                not name
+                or name in order
+                or not self.is_usable(name, disabled, free_models_only=free_only)
             ):
-                order.append(name)
+                return
+            if name in local_names and not self._local_runtime_reachable(name):
+                return
+            order.append(name)
 
-        priority = self._priority_names()
         if require_private:
             if provider_override and provider_override not in STRICT_PRIVATE_PROVIDER_ORDER:
                 raise BadRequestError(
@@ -1733,18 +2045,29 @@ class ModelRouter:
             for name in private_order:
                 if self._is_loopback_local_provider(name):
                     _add(name)
+        elif provider_override in local_names:
+            if (
+                not self.is_usable(
+                    provider_override, disabled, free_models_only=free_only,
+                )
+                or not self._local_runtime_reachable(provider_override)
+            ):
+                raise ServiceUnavailableError(
+                    f"{provider_override} is not available for this request.",
+                    "LOCAL_MODEL_UNAVAILABLE",
+                )
+            order.append(provider_override)
         else:
             _add(provider_override)
-            if self.settings.default_provider != "auto":
-                _add(self.settings.default_provider)
-            base = list(PRIVATE_PRIORITY if prefer_private else priority)
-            pool = (
-                ["ollama"] + [n for n in base if n != "ollama"]
-                if ollama_first else base
+            default_provider = self.settings.default_provider
+            if default_provider != "auto" and default_provider not in local_names:
+                _add(default_provider)
+            pools = (
+                [*PRIVATE_PRIORITY, *cloud_priority, *local_priority]
+                if prefer_private
+                else [*cloud_priority, *local_priority]
             )
-            for name in pool:
-                _add(name)
-            for name in priority:
+            for name in pools:
                 _add(name)
 
         if complexity == "auto":
@@ -1753,27 +2076,23 @@ class ModelRouter:
         routes: list[TaskRoute] = []
         for name in order:
             spec = self.specs[name]
-            if model_override:
-                models = [self._model_for(spec, model_override)]
-            elif name == "ollama":
-                models = [self._model_for(spec, None, free_models_only=free_only)]
-            else:
-                primary = (
-                    spec.strong_model if complexity == "complex"
-                    else spec.default_model
-                )
-                models = [primary, *spec.fallback_models]
-                if free_only:
-                    models = [
-                        model for model in models
-                        if is_free_model(name, model)
-                    ]
-            for model in dict.fromkeys(models):
+            models = self._route_models(
+                spec,
+                complexity=complexity,
+                model_override=model_override,
+                free_models_only=free_only,
+            )
+            for model in models:
                 if not is_cooling_down(name, model):
-                    routes.append(TaskRoute(spec, model, f"chain:{name}"))
+                    reason = (
+                        f"chain:emergency-local:{name}"
+                        if name in local_names and not prefer_private
+                        else f"chain:{name}"
+                    )
+                    routes.append(TaskRoute(spec, model, reason))
         if require_private and not routes:
             raise ServiceUnavailableError(
-                "No usable loopback-hosted local AI provider is available.",
+                "No reachable loopback-hosted local AI provider is available.",
                 "LOCAL_MODEL_UNAVAILABLE",
             )
         return routes
@@ -1806,11 +2125,20 @@ class ModelRouter:
             model = self.get_model(route)
             if tools:
                 model = model.bind_tools(tools)
+            emitted_chunks = 0
             try:
                 async for chunk in model.astream(messages):
+                    emitted_chunks += 1
                     yield chunk
                 return
-            except Exception as exc:  # noqa: BLE001 - try the next provider
+            except Exception as exc:
+                if emitted_chunks:
+                    logger.warning(
+                        "provider %s failed after streaming partial output; "
+                        "stopping fallback to avoid blending responses",
+                        route.provider.name,
+                    )
+                    raise
                 last_error = exc
                 logger.warning(
                     "provider %s failed (%s); trying next of %d",

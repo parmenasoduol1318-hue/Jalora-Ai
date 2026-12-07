@@ -15,7 +15,8 @@ _lock = threading.RLock()
 _failures: dict[tuple[str, str], dict[str, Any]] = {}
 _successes: dict[str, dict[str, Any]] = {}
 _failure_counts: dict[tuple[str, str], int] = {}
-_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
+_latencies_ms: dict[str, float] = {}
+_RETRYABLE_STATUS_CODES = {400, 401, 403, 404, 408, 429, 500, 502, 503, 504}
 
 
 class ProviderRequestError(RuntimeError):
@@ -27,24 +28,28 @@ class ProviderRequestError(RuntimeError):
         status_code: int,
         retry_after: str | None = None,
         model: str = "",
+        failure_kind: str | None = None,
     ) -> None:
         self.provider = provider
         self.status_code = status_code
         self.retry_after = retry_after
         self.model = model
+        self.failure_kind = failure_kind
         self.health_recorded = False
         super().__init__(f"{provider} API returned HTTP {status_code}.")
 
 
 def is_retryable_provider_error(exc: Exception) -> bool:
     if isinstance(exc, ProviderRequestError):
+        if exc.status_code == 400:
+            return exc.failure_kind in {"context_window", "model_unavailable"}
         return exc.status_code in _RETRYABLE_STATUS_CODES or (
             exc.status_code == 402
             and exc.provider == "openrouter"
             and (exc.model == "openrouter/free" or exc.model.endswith(":free"))
         )
     if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code in _RETRYABLE_STATUS_CODES
+        return exc.response.status_code in _RETRYABLE_STATUS_CODES - {400}
     if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
         return True
     return isinstance(exc, ModelEmptyResponseError)
@@ -68,7 +73,15 @@ def _retry_after_seconds(value: str | None) -> float | None:
 def _failure_key(provider: str, model: str, status_code: int | None) -> tuple[str, str]:
     # Rate limits are often model-scoped. Don't block a different free model
     # on the same provider when one model's quota is exhausted.
-    return provider, model if status_code in {402, 429} else ""
+    return provider, model if status_code in {400, 402, 404, 429} else ""
+
+
+def _authentication_failure(exc: Exception) -> bool:
+    if isinstance(exc, ProviderRequestError):
+        return exc.status_code in {401, 403}
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in {401, 403}
+    return False
 
 
 def record_failure(
@@ -78,7 +91,8 @@ def record_failure(
     *,
     now: float | None = None,
 ) -> None:
-    if not is_retryable_provider_error(exc):
+    authentication_failure = _authentication_failure(exc)
+    if not is_retryable_provider_error(exc) and not authentication_failure:
         return
     status_code = (
         exc.status_code if isinstance(exc, ProviderRequestError)
@@ -95,7 +109,11 @@ def record_failure(
         failures = _failure_counts.get(key, 0) + 1
         _failure_counts[key] = failures
         if delay is None:
-            base = 60.0 if status_code in {402, 429} else 15.0
+            base = (
+                30.0 if authentication_failure
+                else 60.0 if status_code in {402, 429}
+                else 15.0
+            )
             delay = min(base * (2 ** min(failures - 1, 4)), 300.0)
         _failures[key] = {
             "status": "cooldown",
@@ -105,10 +123,22 @@ def record_failure(
         }
 
 
-def record_success(provider: str, model: str, *, now: float | None = None) -> None:
+def record_success(
+    provider: str,
+    model: str,
+    *,
+    now: float | None = None,
+    duration_ms: float | None = None,
+) -> None:
     instant = time.time() if now is None else now
     with _lock:
         _successes[provider] = {"status": "available", "last_success_at": instant}
+        if duration_ms is not None and duration_ms >= 0:
+            previous = _latencies_ms.get(provider)
+            _latencies_ms[provider] = (
+                duration_ms if previous is None
+                else (previous * 0.7) + (duration_ms * 0.3)
+            )
         _failures.pop((provider, model), None)
         _failures.pop((provider, ""), None)
         _failure_counts.pop((provider, model), None)
@@ -158,6 +188,7 @@ def snapshot(provider: str | None = None, *, now: float | None = None) -> dict[s
                 )),
                 "last_failure_at": latest.get("last_failure_at") if latest else None,
                 "last_success_at": success.get("last_success_at"),
+                "latency_ms": _latencies_ms.get(name),
             }
         return result
 
@@ -168,3 +199,4 @@ def reset() -> None:
         _failures.clear()
         _successes.clear()
         _failure_counts.clear()
+        _latencies_ms.clear()

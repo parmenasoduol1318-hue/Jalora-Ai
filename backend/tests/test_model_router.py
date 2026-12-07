@@ -14,9 +14,7 @@ from app.errors import (
     ServiceUnavailableError,
 )
 from app.services import model_router as mr
-from app.services import ollama_memory
-from app.services import provider_health
-from app.services import provider_extensions
+from app.services import ollama_memory, provider_extensions, provider_health
 from app.services.model_router import ModelRouter, estimate_complexity
 
 _PROVIDER_KEY_ENV = (
@@ -37,6 +35,8 @@ LOCAL_KEYLESS = ("lmstudio", "jan", "ollama")
 def _clean_provider_env(monkeypatch):
     """Tests must not see keys from the developer's shell or jalora/.env."""
     provider_health.reset()
+    monkeypatch.setattr(ModelRouter, "_local_runtime_reachable", lambda _self, _name: True)
+    monkeypatch.setattr(provider_extensions, "_loaded_lmstudio_models", lambda _spec: [])
     for name in _PROVIDER_KEY_ENV:
         monkeypatch.delenv(name, raising=False)
     yield
@@ -48,6 +48,7 @@ def _settings(**overrides) -> Settings:
                   for name in _PROVIDER_KEY_ENV
                   if name != "JALORA_DEFAULT_PROVIDER"}
     base["default_provider"] = "auto"
+    base["local_provider_preference"] = LOCAL_FALLBACK
     base.update(overrides)
     return Settings(_env_file=None, **base)
 
@@ -171,6 +172,57 @@ def test_auto_falls_back_to_local_when_no_keys():
     assert route.provider.name == LOCAL_FALLBACK
 
 
+def test_cloud_provider_is_tried_before_local_preference():
+    router = ModelRouter(_settings(
+        openai_api_key="sk-test",
+        local_provider_preference="ollama",
+    ))
+
+    route = router.route(message="hello")
+    chain = router.route_chain(message="hello")
+    names = [candidate.provider.name for candidate in chain]
+    first_local = next(
+        index for index, name in enumerate(names) if name in LOCAL_KEYLESS
+    )
+
+    assert route.provider.name == "openai"
+    assert chain[0].provider.name == "openai"
+    assert names[:first_local] == ["openai"]
+
+
+def test_remote_jan_endpoint_is_not_treated_as_local_fallback():
+    router = ModelRouter(_settings(
+        jan_base_url="https://jan.example.com/v1",
+    ))
+
+    route = router.route(provider_override="jan")
+
+    assert route.provider.name == "jan"
+    assert not router._is_local_fallback("jan")
+
+
+def test_observed_provider_latency_improves_cloud_selection():
+    provider_health.record_success("openai", "gpt-4o-mini", duration_ms=900)
+    provider_health.record_success("groq", "openai/gpt-oss-120b", duration_ms=120)
+    router = ModelRouter(_settings(
+        openai_api_key="sk-test",
+        groq_api_key="gsk-test",
+    ))
+
+    assert router.route(message="hello").provider.name == "groq"
+
+
+def test_unreachable_local_fallback_reports_provider_unavailable(monkeypatch):
+    monkeypatch.setattr(ModelRouter, "_local_runtime_reachable", lambda _self, _name: False)
+    router = ModelRouter(_settings())
+
+    with pytest.raises(ServiceUnavailableError) as error:
+        router.route(message="hello")
+
+    assert error.value.code == "PROVIDER_UNAVAILABLE"
+    assert router.route_chain(message="hello") == []
+
+
 # --- per-user disconnect (provider disabled) -------------------------------
 
 
@@ -283,8 +335,24 @@ def test_provider_health_cooldown_is_model_scoped_for_rate_limits():
             "openrouter", 402, model="provider/paid-model"
         )
     )
-    assert not provider_health.is_retryable_provider_error(
+    assert provider_health.is_retryable_provider_error(
         provider_health.ProviderRequestError("groq", 401, model="model-a")
+    )
+
+
+def test_context_window_failure_is_model_scoped_and_fallback_eligible():
+    router = ModelRouter(_settings(openai_api_key="sk-test"))
+    model = router.specs["openai"].default_model
+    error = router.get_model(mr.TaskRoute(
+        router.specs["openai"], model, "test",
+    ))._provider_error(400, body="maximum context length exceeded")
+
+    assert error.failure_kind == "context_window"
+    assert provider_health.is_retryable_provider_error(error)
+    provider_health.record_failure("openai", model, error)
+    assert provider_health.is_cooling_down("openai", model)
+    assert not provider_health.is_cooling_down(
+        "openai", router.specs["openai"].strong_model,
     )
 
 

@@ -36,10 +36,12 @@ from app.services.model_router import (
     AUTO_PRIORITY as _orig_auto_priority,
 )
 from app.services.model_router import (
+    LOCAL_FALLBACK_PRIORITY,
     ModelRouter,
     ProviderSpec,
     TaskRoute,
     get_async_client,
+    get_local_sync_client,
 )
 from app.services.model_router import (
     build_provider_specs as _orig_build_provider_specs,
@@ -53,7 +55,9 @@ def _loaded_lmstudio_models(spec: ProviderSpec) -> list[tuple[str, set[str]]]:
     base_url = spec.base_url.rstrip("/")
     base_url = base_url.removesuffix("/v1")
     try:
-        response = httpx.get(f"{base_url}/api/v1/models", timeout=2.0)
+        response = get_local_sync_client(timeout=2.0).get(
+            f"{base_url}/api/v1/models", timeout=2.0,
+        )
         response.raise_for_status()
         payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:
@@ -139,18 +143,16 @@ def _route_chain_with_loaded_lmstudio_model(
 
 ModelRouter.route_chain = _route_chain_with_loaded_lmstudio_model  # type: ignore[assignment]
 
-#: New providers added by this extension, in the order they are appended to
-#: the auto-routing priority list.  Keyless / local providers come first
-#: (LMStudio, Jan) so they are preferred for free budgets, followed by cloud
-#: providers that require an API key.
+#: Extension providers are registered cloud-first; local runtimes are ordered
+#: after configured cloud providers.
 _EXTENDED_PRIORITY: list[str] = [
-    "lmstudio",  # local, keyless — OpenAI-compatible at localhost:1234/v1
-    "jan",  # local/remote, keyless — user-configured OpenAI-compatible URL
     "cohere",  # cloud — https://api.cohere.ai/compatibility/v1
     "cerebras",  # cloud — https://api.cerebras.ai/v1
     "perplexity",  # cloud — https://api.perplexity.ai/v1
     "poolside",  # cloud — https://inference.poolside.ai/v1
     "nvidia",  # cloud — https://integrate.api.nvidia.com/v1
+    "lmstudio",  # local, keyless — OpenAI-compatible at localhost:1234/v1
+    "jan",  # local or user-configured remote OpenAI-compatible endpoint
 ]
 
 # ---------------------------------------------------------------------------
@@ -285,19 +287,15 @@ import app.services.model_router as _model_router_mod  # noqa: E402
 
 _model_router_mod.build_provider_specs = _patched_build_provider_specs  # type: ignore[assignment]
 
-# 2. Extend AUTO_PRIORITY so auto-routing and route_chain() consider the new
-#    providers. Keep Ollama in its configured position after the six preferred
-#    cloud providers, then append existing local and cloud extensions.
-_extended = list(_orig_auto_priority)
-_model_router_mod.AUTO_PRIORITY = _extended + [
-    "lmstudio",
-    "jan",
-    "cohere",
-    "cerebras",
-    "perplexity",
-    "poolside",
-    "nvidia",
-]
+# 2. Extend AUTO_PRIORITY while keeping cloud providers ahead of local runtimes.
+_local_names = set(LOCAL_FALLBACK_PRIORITY)
+_base_priority = list(_orig_auto_priority)
+_model_router_mod.AUTO_PRIORITY = (
+    [name for name in _base_priority if name not in _local_names]
+    + [name for name in _EXTENDED_PRIORITY if name not in _local_names]
+    + [name for name in _base_priority if name in _local_names]
+    + [name for name in _EXTENDED_PRIORITY if name in _local_names]
+)
 # Remove any accidental duplicates while preserving order.
 _seen: set[str] = set()
 _model_router_mod.AUTO_PRIORITY = [

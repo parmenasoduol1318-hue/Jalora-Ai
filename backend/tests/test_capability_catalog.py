@@ -15,6 +15,9 @@ def test_catalog_is_authenticated_and_discloses_live_provider_boundary(
     assert "do not establish live provider availability" in body["outcome_notice"]
     assert "shared registry and policy" in body["execution"]
     assert body["capabilities"]
+    assert "canonical task registry" in body["agent_dispatch"]
+    agent_names = {agent["name"] for agent in body["agents"]}
+    assert {"email", "calendar", "reminders", "documents", "browser", "jobs"} <= agent_names
 
 
 def test_each_catalog_scope_maps_to_registered_tools_and_existing_tests():

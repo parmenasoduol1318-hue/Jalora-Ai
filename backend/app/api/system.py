@@ -212,13 +212,19 @@ def tools_manifest():
 def capabilities(user: User = Depends(get_current_user)):
     """Report supported capability scope without implying provider readiness."""
     from app.services.capability_catalog import capability_catalog
+    from app.services.task_engine import registry as task_agent_registry
 
     return {
         "execution": "Registered capability tools use the shared registry and policy.",
+        "agent_dispatch": (
+            "Task agents are selected by the canonical task registry; domain tools "
+            "remain registered in the shared capability registry."
+        ),
         "outcome_notice": (
             "Registration and local tests do not establish live provider availability, "
             "delivery, booking, or verification. Check each action's task evidence."
         ),
+        "agents": task_agent_registry.manifest(),
         "capabilities": capability_catalog(),
     }
 

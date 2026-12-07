@@ -2771,6 +2771,20 @@ async def execute_chat(
                             and alt_route.provider.requires_key
                         ):
                             continue
+                        if (
+                            rtr._is_loopback_local_provider(
+                                alt_route.provider.name
+                            )
+                            and not rtr._local_runtime_reachable(
+                                alt_route.provider.name
+                            )
+                        ):
+                            logger.info(
+                                "Skipping %s fallback because it is not reachable "
+                                "from the Jalora runtime.",
+                                alt_route.provider.name,
+                            )
+                            continue
                         alt_route = apply_user_key_to_route(alt_route)
                         alt_model = rtr.get_model(alt_route)
                         alt_model = _apply_decoding_profile(alt_model, intent.intent)

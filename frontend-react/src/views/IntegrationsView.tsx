@@ -29,6 +29,16 @@ type CapabilityScopeCard = {
   }>;
 };
 
+type TaskAgentEntry = {
+  name: string;
+  action_type: string;
+  permission_label: string;
+  description: string;
+  requires_internet: boolean;
+  requires_approval: boolean;
+  tags: string[];
+};
+
 type GmailStart = { integration_id: string; provider: string; authorization_url: string };
 type ConnectResult = {
   status: string;
@@ -68,6 +78,7 @@ export function IntegrationsView({
   const [providerCards, setProviderCards] = useState<ProviderCard[]>([]);
   const [caps, setCaps] = useState<Capabilities>({});
   const [capabilityScopes, setCapabilityScopes] = useState<CapabilityScopeCard[]>([]);
+  const [taskAgents, setTaskAgents] = useState<TaskAgentEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [customIntegrations, setCustomIntegrations] = useState<CustomIntegrationOut[]>([]);
   const [browserStatus, setBrowserStatus] = useState<BrowserStatus | null>(null);
@@ -100,7 +111,7 @@ export function IntegrationsView({
       healthApi<{ capabilities: Capabilities }>(),
       api<{ providers: ProviderCard[] }>("/api/integrations/providers"),
       api<CustomIntegrationOut[]>("/api/integrations/custom"),
-      api<{ capabilities: CapabilityScopeCard[] }>("/api/capabilities"),
+      api<{ capabilities: CapabilityScopeCard[]; agents: TaskAgentEntry[] }>("/api/capabilities"),
       api<{ browser: BrowserStatus | null }>("/api/browser/status"),
     ]);
     const errors: string[] = [];
@@ -112,7 +123,10 @@ export function IntegrationsView({
     else errors.push(`Integration providers: ${failureDetail(registry.reason)}`);
     if (customs.status === "fulfilled") setCustomIntegrations(customs.value || []);
     else errors.push(`Custom integrations: ${failureDetail(customs.reason)}`);
-    if (scopeCatalog.status === "fulfilled") setCapabilityScopes(scopeCatalog.value.capabilities || []);
+    if (scopeCatalog.status === "fulfilled") {
+      setCapabilityScopes(scopeCatalog.value.capabilities || []);
+      setTaskAgents(scopeCatalog.value.agents || []);
+    }
     else errors.push(`Capability catalog: ${failureDetail(scopeCatalog.reason)}`);
     if (browser.status === "fulfilled") setBrowserStatus(browser.value.browser);
     else errors.push(`Browser status: ${failureDetail(browser.reason)}`);
@@ -814,6 +828,24 @@ export function IntegrationsView({
           <h3>{t("capabilityScopeTitle")}</h3>
           <p className="muted small">{t("capabilityScopeHint")}</p>
           <div className="notice warn">{t("capabilityOutcomeNotice")}</div>
+          <h4>{t("taskAgentsTitle")}</h4>
+          <p className="muted small">{t("taskAgentsHint")}</p>
+          <div className="provider-list">
+            {taskAgents.map((agent) => (
+              <div className="provider-row" key={agent.action_type}>
+                <div>
+                  <div className="name">{agent.name}</div>
+                  <div className="model">
+                    {agent.description} · {agent.action_type}
+                    {agent.requires_internet ? ` · ${t("internetRequired")}` : ""}
+                  </div>
+                </div>
+                <span className="tool-pill">
+                  {agent.requires_approval ? t("approvalRequired") : agent.permission_label}
+                </span>
+              </div>
+            ))}
+          </div>
           {capabilityScopes.map((card) => (
             <details className="capability-scope" key={card.id}>
               <summary>

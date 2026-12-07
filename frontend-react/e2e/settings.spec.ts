@@ -111,4 +111,44 @@ test.describe('Account settings', () => {
       authenticatedPage.getByText('Local address book (feeds SMS/calls/email).'),
     ).toBeVisible();
   });
+
+  test('shows registered task agents in Integrations', async ({ authenticatedPage }) => {
+    await authenticatedPage.route('**/api/capabilities', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          capabilities: [],
+          agents: [{
+            name: 'Calendar agent',
+            action_type: 'calendar',
+            permission_label: 'read/write',
+            description: 'Creates and updates calendar events.',
+            requires_internet: true,
+            requires_approval: true,
+            tags: ['calendar'],
+          }],
+        }),
+      }),
+    );
+    await authenticatedPage
+      .locator('.sidebar .nav-item', { hasText: /integrations/i })
+      .click();
+
+    await expect(authenticatedPage.getByText('Registered task agents')).toBeVisible();
+    await expect(authenticatedPage.getByText('Calendar agent')).toBeVisible();
+    await expect(authenticatedPage.getByText('internet required')).toBeVisible();
+  });
+
+  test('explains cloud-first automatic provider routing in Settings', async ({
+    authenticatedPage,
+  }) => {
+    await authenticatedPage
+      .locator('.sidebar .nav-item', { hasText: /settings/i })
+      .click();
+
+    await expect(
+      authenticatedPage.getByText(/Automatic routing tries configured cloud providers first/),
+    ).toBeVisible();
+  });
 });

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from app.config import Settings
 from app.services import provider_extensions
 from app.services.model_router import ModelRouter
@@ -9,10 +11,17 @@ def _router() -> ModelRouter:
     return ModelRouter(
         Settings(
             _env_file=None,
-            default_provider="lmstudio",
-            lmstudio_base_url="http://lmstudio/v1",
+            default_provider="auto",
+            lmstudio_base_url="http://127.0.0.1:1234/v1",
             lmstudio_model="stale-model",
         )
+    )
+
+
+@pytest.fixture(autouse=True)
+def _local_runtime_is_available(monkeypatch):
+    monkeypatch.setattr(
+        ModelRouter, "_local_runtime_reachable", lambda _self, _name: True,
     )
 
 
@@ -133,12 +142,17 @@ def test_lmstudio_discovery_uses_only_loaded_language_models(monkeypatch):
         requested["timeout"] = timeout
         return Response()
 
-    monkeypatch.setattr(provider_extensions.httpx, "get", fake_get)
+    class Client:
+        get = staticmethod(fake_get)
+
+    monkeypatch.setattr(
+        provider_extensions, "get_local_sync_client", lambda timeout: Client(),
+    )
 
     models = provider_extensions._loaded_lmstudio_models(_router().specs["lmstudio"])
 
     assert models == [("loaded-chat-model", {"loaded-chat-model"})]
     assert requested == {
-        "url": "http://lmstudio/api/v1/models",
+        "url": "http://127.0.0.1:1234/api/v1/models",
         "timeout": 2.0,
     }

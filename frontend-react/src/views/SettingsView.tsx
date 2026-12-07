@@ -645,6 +645,7 @@ export function SettingsView({
             <option value="ollama">Ollama</option>
           </select>
         </div>
+        <p className="muted small">{t("cloudFirstRoutingHint")}</p>
         <div className="pref-field">
           <label>{t("prefModel")}</label>
           <input

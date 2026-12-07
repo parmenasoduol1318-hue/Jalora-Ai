@@ -911,7 +911,7 @@ class VoiceSession:
         return kept
 
     async def _stream_ai(self, messages: list[BaseMessage]) -> tuple[AIMessage, str]:
-        """Stream a reply, advancing providers on failure (Ollama-first chain)."""
+        """Stream a reply, advancing through cloud and reachable local providers."""
         router = get_model_router()
         # In fast-mode (set by the latency-budget downgrade) prefer the
         # configured fast provider/model so subsequent turns stay snappy.
