@@ -53,6 +53,7 @@ from app.errors import ModelEmptyResponseError, ToolResult
 from app.events import emit
 from app.services.model_router import JaloraChatModel
 from app.services.provider_health import (
+    is_cooling_down,
     is_retryable_provider_error,
     record_failure,
     record_success,
@@ -1012,7 +1013,10 @@ def build_graph(
             provider = getattr(getattr(candidate, "bound", candidate), "spec", None)
             provider_name = getattr(provider, "name", "")
             model_name = getattr(getattr(candidate, "bound", candidate), "model_name", "")
-            if provider_name and (provider_name, model_name) in failed_models:
+            if provider_name and (
+                (provider_name, model_name) in failed_models
+                or is_cooling_down(provider_name, model_name)
+            ):
                 continue
             if candidate_index:
                 emit("status", {
@@ -1125,7 +1129,10 @@ def build_graph(
             provider = getattr(getattr(candidate, "bound", candidate), "spec", None)
             provider_name = getattr(provider, "name", "")
             model_name = getattr(getattr(candidate, "bound", candidate), "model_name", "")
-            if provider_name and (provider_name, model_name) in failed_models:
+            if provider_name and (
+                (provider_name, model_name) in failed_models
+                or is_cooling_down(provider_name, model_name)
+            ):
                 continue
             if index:
                 emit("status", {

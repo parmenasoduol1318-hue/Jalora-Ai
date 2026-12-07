@@ -20,7 +20,7 @@ Tracks the 84-section master spec against the codebase. Update per phase.
 | DB + migrations | §37 | ✅ | Repository and local database are now at Alembic head `v1p_android_screen_poller_liveness`; applied the additive `v1o` conversation-language and `v1p` Android poller-liveness migrations and verified both new columns. |
 | Memory (short-term) | §12 | ✅ | history + cosine retrieval |
 | Search/citations | §6 | ✅ | provider abstraction (duckduckgo/tavily/mock) + source extraction |
-| Browser automation + safety | §7–8 | ✅ | persistent per-user Playwright session (Chrome/Edge channel fallback), back/forward history, 14-tool suite, SSRF/private-address guard on every URL, screenshot/download artifacts served owner-only (`/api/artifacts/...`, traversal-safe) |
+| Browser automation + safety | §7–8 | ✅ | persistent per-user Playwright session (Chrome/Edge channel fallback), back/forward history, authenticated click-to-download plus URL downloads, SSRF/private-address guard on every URL, screenshot/download artifacts served owner-only (`/api/artifacts/...`, traversal-safe) |
 | Secure login credentials | §18 | ✅ | `@credential:` marker in `browser_fill` → domain-scoped, Fernet-encrypted at rest (`JALORA_CREDENTIALS_ENCRYPTION_KEY`), requested through the approval modal (one-step or dedicated credentials approval), secret never in prompts/args/logs/SSE/responses |
 | Policy engine + autonomy levels | §10, §68 | ✅ | `policy.decide()`, L0–L4, per-tool automatic/approval/denied via `PATCH /api/settings` |
 | Task model + progress UI | §27–28 | ✅ | Task/TaskStep + migration, `/api/tasks`, Tasks view (progress bar, plan checklist, cancel) |

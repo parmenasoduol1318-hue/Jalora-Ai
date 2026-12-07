@@ -282,11 +282,13 @@ free models. In Settings, **Use free models only** restricts routing to local
 providers and explicitly `:free` OpenRouter models. It never falls back to a
 paid provider; local fallback is Ollama/LM Studio/Jan. Configure only verified
 free model IDs in `JALORA_OPENROUTER_FALLBACK_MODELS`. Free quotas and model
-availability can change. Transient errors (rate limits, service errors, and
-connection/timeouts) enter a cooldown; authentication, invalid-model, and
-malformed-request errors are not retried as transient failures. In Settings,
-manually preferred providers stay pinned unless **Allow fallback when a
-preferred provider is unavailable** is enabled.
+availability can change. Credit exhaustion (HTTP 402) cools down the provider;
+rate limits (HTTP 429) remain model-scoped. When fallback is allowed, the
+router skips cooled-down candidates and tries the other eligible providers.
+Cooldowns expire so recovered providers can re-enter later routes. Malformed
+requests are not retried, except for recognized context-window or unavailable
+model errors. In Settings, manually preferred providers stay pinned unless
+**Allow fallback when a preferred provider is unavailable** is enabled.
 
 Consult each provider's model catalog for current availability; the provider
 may change model access or require enabling a model. A local Ollama URL such as

@@ -1,6 +1,6 @@
 """Browser automation tool suite (spec §16, §17, §18, §19).
 
-Replaces the single-shot browse_page with 14 stateful tools built on the
+Replaces the single-shot browse_page with 15 stateful tools built on the
 per-user persistent session manager. Every URL is validated by the SSRF guard
 (app/services/url_safety.py); credential values are injected from the
 encrypted store and never enter the LLM context or any log.
@@ -15,7 +15,13 @@ from app.config import get_settings
 from app.context import get_tool_context
 from app.database.session import SessionLocal
 from app.errors import ToolResult
-from app.services import artifacts, browser_driver, browser_session, credential_store, url_safety
+from app.services import (
+    artifacts,
+    browser_driver,
+    browser_session,
+    credential_store,
+    url_safety,
+)
 from app.services.page_text import MAX_PAGE_CHARS, html_to_text
 from app.tools.base import PermissionLevel, registry
 
@@ -23,6 +29,7 @@ logger = logging.getLogger("jalora.tools.browser")
 
 USERNAME_MARKERS = ("@credential:username", "@credential:email")
 PASSWORD_MARKERS = ("@credential:password", "@credential:pass", "@credential:secret")
+MAX_BROWSER_DOWNLOAD_BYTES = 100 * 1024 * 1024
 
 
 def _hostname(url: str) -> str:
@@ -348,19 +355,71 @@ async def browser_download(url: str) -> ToolResult:
         return err
     try:
         name, data = await session.driver.download(url)
-        extension = name.rsplit(".", 1)[-1] if "." in name else "bin"
-        path = artifacts.new_artifact_path(user_id, "download", extension,
-                                           subdir="downloads")
-        path.write_bytes(data)
-        info = artifacts.artifact_info(
-            user_id, path, kind="download",
-            mime=_content_type(path.suffix), title=f"Downloaded {name}",
-        )
+        if len(data) > MAX_BROWSER_DOWNLOAD_BYTES:
+            return ToolResult.fail(
+                "DOWNLOAD_TOO_LARGE",
+                "The requested download exceeds Jalora's 100 MiB per-file limit.",
+                message="This file is too large to download through Jalora.",
+            )
+        info = _save_download_artifact(user_id, name, data)
         status = await session.snapshot()
     except browser_driver.DriverError as exc:
         return _driver_error_result(exc, "download the file")
-    return ToolResult.ok(f"Downloaded '{name}' ({len(data)} bytes).",
+    return ToolResult.ok(f"Downloaded '{info['source_file_name']}' ({len(data)} bytes).",
                          _browser_data(status, artifact=info))
+
+
+async def browser_download_click(selector: str) -> ToolResult:
+    """Click a visible download control and save its authenticated browser download as a user artifact."""
+    user_id = get_tool_context().user_id
+    session, err = await _require_session()
+    if err:
+        return err
+    try:
+        name, data = await session.driver.download_click(selector)
+        if len(data) > MAX_BROWSER_DOWNLOAD_BYTES:
+            return ToolResult.fail(
+                "DOWNLOAD_TOO_LARGE",
+                "The requested download exceeds Jalora's 100 MiB per-file limit.",
+                message="This file is too large to download through Jalora.",
+            )
+        info = _save_download_artifact(user_id, name, data)
+        status = await session.snapshot()
+    except browser_driver.DriverError as exc:
+        return _driver_error_result(exc, "download the selected file")
+    return ToolResult.ok(
+        f"Downloaded '{info['source_file_name']}' ({len(data)} bytes).",
+        _browser_data(status, artifact=info),
+    )
+
+
+def _save_download_artifact(
+    user_id: str,
+    name: str,
+    data: bytes,
+) -> dict[str, object]:
+    source_name = str(name).replace("\\", "/").rsplit("/", 1)[-1]
+    safe_name = artifacts.safe_file_name(source_name)
+    if "." in safe_name:
+        stem, extension = safe_name.rsplit(".", 1)
+    else:
+        stem, extension = safe_name, "bin"
+    path = artifacts.new_artifact_path(
+        user_id,
+        f"download_{stem[:70]}",
+        extension,
+        subdir="downloads",
+    )
+    path.write_bytes(data)
+    info = artifacts.artifact_info(
+        user_id,
+        path,
+        kind="download",
+        mime=_content_type(path.suffix),
+        title=f"Downloaded {safe_name}",
+    )
+    info["source_file_name"] = safe_name
+    return info
 
 
 async def browser_screenshot(full_page: bool = False) -> ToolResult:
@@ -491,6 +550,7 @@ for _fn, _perm, _internet in (
     (browser_scroll, PermissionLevel.NOTIFY, True),
     (browser_upload, PermissionLevel.CONFIRM, True),
     (browser_download, PermissionLevel.CONFIRM, True),
+    (browser_download_click, PermissionLevel.CONFIRM, True),
     (browser_screenshot, PermissionLevel.AUTO, True),
     (browser_extract, PermissionLevel.AUTO, True),
 ):

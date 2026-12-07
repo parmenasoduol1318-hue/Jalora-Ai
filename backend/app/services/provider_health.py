@@ -16,7 +16,7 @@ _failures: dict[tuple[str, str], dict[str, Any]] = {}
 _successes: dict[str, dict[str, Any]] = {}
 _failure_counts: dict[tuple[str, str], int] = {}
 _latencies_ms: dict[str, float] = {}
-_RETRYABLE_STATUS_CODES = {400, 401, 403, 404, 408, 429, 500, 502, 503, 504}
+_RETRYABLE_STATUS_CODES = {400, 401, 402, 403, 404, 408, 429, 500, 502, 503, 504}
 
 
 class ProviderRequestError(RuntimeError):
@@ -43,11 +43,7 @@ def is_retryable_provider_error(exc: Exception) -> bool:
     if isinstance(exc, ProviderRequestError):
         if exc.status_code == 400:
             return exc.failure_kind in {"context_window", "model_unavailable"}
-        return exc.status_code in _RETRYABLE_STATUS_CODES or (
-            exc.status_code == 402
-            and exc.provider == "openrouter"
-            and (exc.model == "openrouter/free" or exc.model.endswith(":free"))
-        )
+        return exc.status_code in _RETRYABLE_STATUS_CODES
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code in _RETRYABLE_STATUS_CODES - {400}
     if isinstance(exc, (httpx.TimeoutException, httpx.TransportError)):
@@ -71,9 +67,10 @@ def _retry_after_seconds(value: str | None) -> float | None:
 
 
 def _failure_key(provider: str, model: str, status_code: int | None) -> tuple[str, str]:
-    # Rate limits are often model-scoped. Don't block a different free model
-    # on the same provider when one model's quota is exhausted.
-    return provider, model if status_code in {400, 402, 404, 429} else ""
+    # Account-credit exhaustion blocks the provider, while model-specific
+    # availability, context-window, and rate-limit failures can fall through
+    # to another model on that provider.
+    return provider, model if status_code in {400, 404, 429} else ""
 
 
 def _authentication_failure(exc: Exception) -> bool:

@@ -12,10 +12,13 @@ import base64
 import logging
 import re
 from dataclasses import dataclass, field
+from email.message import Message
+from pathlib import Path
 from typing import Protocol
+from urllib.parse import unquote, urlsplit
 
-from app.services.page_text import html_to_text
 from app.config import get_settings
+from app.services.page_text import html_to_text
 
 logger = logging.getLogger("jalora.browser")
 
@@ -57,6 +60,7 @@ class BrowserDriver(Protocol):
     async def scroll(self, direction: str, amount: int = 600) -> None: ...
     async def set_input_files(self, selector: str, path: str) -> None: ...
     async def download(self, url: str) -> tuple[str, bytes]: ...
+    async def download_click(self, selector: str) -> tuple[str, bytes]: ...
     async def screenshot(self, path: str, full_page: bool = False) -> None: ...
 
 
@@ -105,6 +109,7 @@ class RealPlaywrightDriver:
                     f"or run playwright install): {last_error}",
                 )
             self._context = await self._browser.new_context(
+                accept_downloads=True,
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) JaloraAI/0.1",
                 viewport={"width": 1280, "height": 900},
             )
@@ -354,11 +359,38 @@ class RealPlaywrightDriver:
                 raise DriverError(
                     "HTTP_ERROR", f"{url} returned HTTP {resp.status}"
                 )
-            return url.rsplit("/", 1)[-1] or "download.bin", await resp.body()
+            disposition = Message()
+            content_disposition = resp.headers.get("content-disposition")
+            if content_disposition:
+                disposition["content-disposition"] = content_disposition
+            name = disposition.get_filename()
+            if not name:
+                name = unquote(urlsplit(url).path.rsplit("/", 1)[-1])
+            return name or "download.bin", await resp.body()
         except DriverError:
             raise
         except Exception as exc:  # noqa: BLE001
             raise _map_error(url, exc)
+
+    async def download_click(self, selector: str) -> tuple[str, bytes]:
+        page = self._ensure_page()
+        try:
+            async with page.expect_download(timeout=self.timeout_ms) as pending:
+                await page.click(selector, timeout=self.timeout_ms)
+            download = await pending.value
+            failure = await download.failure()
+            if failure:
+                raise DriverError("DOWNLOAD_FAILED", failure)
+            path = await download.path()
+            if path is None:
+                raise DriverError(
+                    "DOWNLOAD_FAILED", "The browser did not provide a downloaded file."
+                )
+            return download.suggested_filename, Path(path).read_bytes()
+        except DriverError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise _map_error(selector, exc)
 
     async def screenshot(self, path: str, full_page: bool = False) -> None:
         try:
@@ -541,6 +573,10 @@ class FakeDriver:
     async def download(self, url: str) -> tuple[str, bytes]:
         self.downloaded.append(url)
         return url.rsplit("/", 1)[-1] or "download.bin", b"fake-download-content"
+
+    async def download_click(self, selector: str) -> tuple[str, bytes]:
+        self.clicked.append(selector)
+        return "downloaded-file.pdf", b"fake-click-download-content"
 
     async def screenshot(self, path: str, full_page: bool = False) -> None:
         self.screenshots.append(path)

@@ -109,6 +109,7 @@ def test_browser_tools_registered_and_permission_gated():
         "browser_scroll": PermissionLevel.NOTIFY,
         "browser_upload": PermissionLevel.CONFIRM,
         "browser_download": PermissionLevel.CONFIRM,
+        "browser_download_click": PermissionLevel.CONFIRM,
         "browser_screenshot": PermissionLevel.AUTO,
         "browser_extract": PermissionLevel.AUTO,
     }
@@ -121,6 +122,7 @@ def test_browser_tools_registered_and_permission_gated():
     manifest = {e["name"]: e for e in registry.manifest()}
     assert manifest["browser_fill"]["permission"] == 3
     assert manifest["browser_download"]["permission"] == 3
+    assert manifest["browser_download_click"]["permission"] == 3
     assert manifest["browser_screenshot"]["permission"] == 1
 
 
@@ -557,6 +559,28 @@ def test_upload_and_download_save_artifacts():
     assert dl_artifact["kind"] == "download"
     assert dl_artifact["url"] != artifact["url"]
     assert session.driver.downloaded == ["https://files.example.com/report.pdf"]
+
+
+def test_authenticated_download_button_saves_original_file_as_artifact():
+    from app.config import get_settings
+
+    user = "u-click-download"
+    _attach(user, PAGES)
+    out, session = _run_flow(user, [
+        ("browser_open", {"url": LOGIN_URL}),
+        ("browser_download_click", {"selector": "#download-paper"}),
+    ])
+
+    result = out[1]
+    assert result["success"] is True
+    artifact = result["data"]["artifact"]
+    assert artifact["kind"] == "download"
+    assert artifact["source_file_name"] == "downloaded-file.pdf"
+    assert artifact["title"] == "Downloaded downloaded-file.pdf"
+    saved = get_settings().upload_dir / user / "downloads" / artifact["file_name"]
+    assert saved.read_bytes() == b"fake-click-download-content"
+    assert session is not None
+    assert session.driver.clicked == ["#download-paper"]
 
 
 def test_idle_sweep_closes_stale_sessions():

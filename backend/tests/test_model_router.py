@@ -330,7 +330,7 @@ def test_provider_health_cooldown_is_model_scoped_for_rate_limits():
             "openrouter", 402, model="provider/model:free"
         )
     )
-    assert not provider_health.is_retryable_provider_error(
+    assert provider_health.is_retryable_provider_error(
         provider_health.ProviderRequestError(
             "openrouter", 402, model="provider/paid-model"
         )
@@ -338,6 +338,25 @@ def test_provider_health_cooldown_is_model_scoped_for_rate_limits():
     assert provider_health.is_retryable_provider_error(
         provider_health.ProviderRequestError("groq", 401, model="model-a")
     )
+
+
+def test_credit_exhaustion_cools_the_provider_and_routes_to_another():
+    router = ModelRouter(_settings(openai_api_key="sk-test", groq_api_key="gsk-test"))
+    error = provider_health.ProviderRequestError(
+        "openai", 402, model="gpt-4o-mini",
+    )
+
+    assert provider_health.is_retryable_provider_error(error)
+    provider_health.record_failure("openai", "gpt-4o-mini", error)
+    assert provider_health.is_cooling_down("openai", "gpt-4o")
+
+    routes = router.route_chain(
+        message="hello",
+        provider_override="openai",
+    )
+    providers = {route.provider.name for route in routes}
+    assert "openai" not in providers
+    assert "groq" in providers
 
 
 def test_context_window_failure_is_model_scoped_and_fallback_eligible():
