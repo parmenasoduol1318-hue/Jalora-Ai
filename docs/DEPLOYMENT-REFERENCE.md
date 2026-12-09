@@ -287,8 +287,12 @@ rate limits (HTTP 429) remain model-scoped. When fallback is allowed, the
 router skips cooled-down candidates and tries the other eligible providers.
 Cooldowns expire so recovered providers can re-enter later routes. Malformed
 requests are not retried, except for recognized context-window or unavailable
-model errors. In Settings, manually preferred providers stay pinned unless
-**Allow fallback when a preferred provider is unavailable** is enabled.
+model errors. During task generation, retryable provider/model failures trigger
+automatic failover through eligible candidates, even when a provider was
+preferred; completed tool results are retained and are not replayed. The
+**Allow fallback when a preferred provider is unavailable** setting controls
+initial routing when that preference is unavailable before generation begins.
+Disabled-provider, free-model-only, and local-only restrictions still apply.
 
 Consult each provider's model catalog for current availability; the provider
 may change model access or require enabling a model. A local Ollama URL such as

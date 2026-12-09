@@ -991,7 +991,7 @@ def test_fallback_candidates_preserve_provider_and_privacy_boundaries(monkeypatc
     assert local_fallbacks == ["lmstudio"]
 
 
-def test_pinned_provider_falls_back_on_credit_exhaustion(monkeypatch):
+def test_provider_falls_back_on_credit_exhaustion(monkeypatch):
     from conftest import Box, FakeModel
     from app.events import ListEmitter, set_emitter
     from app.services.provider_health import ProviderRequestError
@@ -1026,7 +1026,7 @@ def test_pinned_provider_falls_back_on_credit_exhaustion(monkeypatch):
 
     async def run():
         graph = build_graph(
-            model=primary, fallback_models=[fallback], quota_fallback_only=True,
+            model=primary, fallback_models=[fallback],
             registry=ToolRegistry(), max_steps=5, tool_timeout=2,
             max_tool_calls=5, max_retries=0, system_prompt="test",
         )
@@ -1041,8 +1041,11 @@ def test_pinned_provider_falls_back_on_credit_exhaustion(monkeypatch):
     assert result["messages"][-1].content == "fallback completed"
 
 
-def test_model_fallback_after_tool_does_not_replay_completed_tool(monkeypatch):
+def test_model_unavailability_after_tool_fails_over_without_replaying_work(
+    monkeypatch,
+):
     from conftest import Box, FakeModel
+    from app.services.provider_health import ProviderRequestError
 
     user_id, task_id, run_id = _persisted_task_run(
         "Run the successful tool and recover."
@@ -1060,7 +1063,10 @@ def test_model_fallback_after_tool_does_not_replay_completed_tool(monkeypatch):
         async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
             self.calls += 1
             if self.calls > 1:
-                raise httpx.ConnectError("preferred provider unavailable")
+                raise ProviderRequestError(
+                    "openai", 404, model="gpt-test",
+                    failure_kind="model_unavailable",
+                )
             async for chunk in super()._astream(messages, stop, run_manager, **kwargs):
                 yield chunk
 
@@ -1075,7 +1081,20 @@ def test_model_fallback_after_tool_does_not_replay_completed_tool(monkeypatch):
             "name": "successful_tool", "args": {}, "id": "once",
         }]
     )]))
-    fallback = FakeModel(script=Box([AIMessage(content="workflow completed")]))
+
+    class CompletingFallback(FakeModel):
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            assert any(
+                "completed once" in str(message.content) for message in messages
+            )
+            async for chunk in super()._astream(
+                messages, stop, run_manager, **kwargs
+            ):
+                yield chunk
+
+    fallback = CompletingFallback(
+        script=Box([AIMessage(content="workflow completed")])
+    )
     state = {
         "messages": [HumanMessage(content="perform the workflow")],
         "steps": 0, "sources": [], "artifacts": [], "pending_approval": None,

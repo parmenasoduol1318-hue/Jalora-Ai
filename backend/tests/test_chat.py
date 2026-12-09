@@ -1337,7 +1337,7 @@ def test_chat_uses_persisted_preferred_provider(client, fake_router, monkeypatch
     assert settings.status_code == 200
 
     routed_overrides: list[str | None] = []
-    fallback_policy: list[tuple[bool, str | None]] = []
+    fallback_calls: list[dict[str, object]] = []
     original_route = fake_router.route
     original_fallbacks = chat_service._fallback_models_for_turn
 
@@ -1346,9 +1346,7 @@ def test_chat_uses_persisted_preferred_provider(client, fake_router, monkeypatch
         return original_route(**kwargs)
 
     def capture_fallbacks(*args, **kwargs):
-        fallback_policy.append(
-            (kwargs["provider_locked"], kwargs["selected_model"])
-        )
+        fallback_calls.append(kwargs)
         return original_fallbacks(*args, **kwargs)
 
     fake_router.route = capture_route
@@ -1362,7 +1360,7 @@ def test_chat_uses_persisted_preferred_provider(client, fake_router, monkeypatch
     assert response.status_code == 200, response.text
     assert response.json()["reply"] == "Routed through the preference."
     assert routed_overrides == ["lmstudio"]
-    assert fallback_policy == [(True, None)]
+    assert len(fallback_calls) == 1
 
 
 def test_local_model_only_ignores_cloud_overrides_and_restricts_fallback(
@@ -1385,7 +1383,7 @@ def test_local_model_only_ignores_cloud_overrides_and_restricts_fallback(
     assert settings.json()["local_model_only"] is True
 
     routed_options: list[tuple[str | None, str | None, bool]] = []
-    fallback_options: list[tuple[bool, str | None, bool]] = []
+    fallback_options: list[bool] = []
     original_route = fake_router.route
     original_fallbacks = chat_service._fallback_models_for_turn
 
@@ -1398,11 +1396,7 @@ def test_local_model_only_ignores_cloud_overrides_and_restricts_fallback(
         return original_route(**kwargs)
 
     def capture_fallbacks(*args, **kwargs):
-        fallback_options.append((
-            kwargs["provider_locked"],
-            kwargs["selected_model"],
-            kwargs["require_private"],
-        ))
+        fallback_options.append(kwargs["require_private"])
         return original_fallbacks(*args, **kwargs)
 
     fake_router.route = capture_route
@@ -1422,7 +1416,7 @@ def test_local_model_only_ignores_cloud_overrides_and_restricts_fallback(
     assert response.status_code == 200, response.text
     assert response.json()["reply"] == "Answered without cloud routing."
     assert routed_options == [(None, None, True)]
-    assert fallback_options == [(False, None, True)]
+    assert fallback_options == [True]
 
 
 def test_local_model_only_allows_explicit_loopback_provider_and_model(

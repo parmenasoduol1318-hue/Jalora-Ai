@@ -2600,12 +2600,6 @@ async def execute_chat(
                     require_private=local_model_only,
                 )
             )
-            quota_fallback_only = bool(
-                not direct_tool_name
-                and not manual_fallback
-                and not local_model_only
-                and (provider_locked or selected_model)
-            )
             direct_app_command = (
                 local_app_command(request_message)
                 if not coding and not image_rows and not attached_documents
@@ -2702,7 +2696,6 @@ async def execute_chat(
             graph = build_graph(
                 model=model,
                 fallback_models=fallback_models,
-                quota_fallback_only=quota_fallback_only,
                 registry=registry,
                 max_steps=settings.agent_max_steps,
                 tool_timeout=settings.tool_timeout_seconds,
@@ -3297,16 +3290,9 @@ async def _continue_from_state(
                 require_private=local_model_only,
             )
         )
-        quota_fallback_only = bool(
-            not direct_tool_execution
-            and not manual_fallback
-            and not local_model_only
-            and (state.get("provider_locked") or selected_model)
-        )
         graph = build_graph(
             model=model, registry=registry,
             fallback_models=fallback_models,
-            quota_fallback_only=quota_fallback_only,
             max_steps=settings.agent_max_steps,
             tool_timeout=settings.tool_timeout_seconds,
             max_tool_calls=settings.agent_max_tool_calls,
