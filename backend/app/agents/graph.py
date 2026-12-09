@@ -54,6 +54,7 @@ from app.events import emit
 from app.services.model_router import JaloraChatModel
 from app.services.provider_health import (
     is_cooling_down,
+    is_quota_exhaustion,
     is_retryable_provider_error,
     record_failure,
     record_success,
@@ -940,6 +941,7 @@ def build_graph(
     *,
     model: JaloraChatModel,
     fallback_models: list[JaloraChatModel] | None = None,
+    quota_fallback_only: bool = False,
     registry: ToolRegistry,
     max_steps: int = 24,
     tool_timeout: float = 60.0,
@@ -1049,9 +1051,15 @@ def build_graph(
                         continue
                     last_error = exc
                     raise
-                except Exception as exc:  # noqa: BLE001 - try only configured candidates
+                except Exception as exc:
                     last_error = exc
                     if not is_retryable_provider_error(exc):
+                        raise
+                    if (
+                        quota_fallback_only
+                        and candidate_index == 0
+                        and not is_quota_exhaustion(exc)
+                    ):
                         raise
                     if not getattr(exc, "health_recorded", False):
                         record_failure(provider_name, model_name, exc)

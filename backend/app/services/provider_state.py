@@ -56,7 +56,8 @@ def overview(settings: Settings, disabled: Iterable[str] | None) -> dict[str, di
     """Secret-free per-provider status for the UI.
 
     `usable` is what routing actually honours: the provider must be configured
-    (key present, or keyless Ollama) and not explicitly disabled by the user.
+    and not explicitly disabled by the user. Keyless local providers may also
+    require an explicit connection preference.
     """
     off = set(normalize_disabled(list(disabled or ())))
     out: dict[str, dict] = {}

@@ -2951,7 +2951,7 @@ export function CreativeStudioView({ toast }: {
   return (
     <div style={{ width: "100%", minHeight: "100%", display: "flex", flexDirection: "column",
       background: "var(--bg)", color: "var(--text)" }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between",
+      <div className="creative-studio-header" style={{ display: "flex", alignItems: "center", justifyContent: "space-between",
         padding: "14px 20px", borderBottom: "1px solid var(--border)", background: "var(--bg-2)" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
           <span style={{ fontSize: 18, fontWeight: 700, color: "var(--accent)", letterSpacing: 1 }}>
@@ -2961,9 +2961,9 @@ export function CreativeStudioView({ toast }: {
             background: "rgba(8,127,255,0.15)", color: "var(--cyan)",
             border: "1px solid rgba(8,127,255,0.3)" }}>Pro Suite</span>
         </div>
-        <div style={{ display: "flex", gap: 8 }}>
+        <div className="creative-studio-tabs" aria-label="Creative Studio sections" style={{ display: "flex", gap: 8 }}>
           {TABS.map((t) => (
-            <button key={t.id} onClick={() => setActiveTab(t.id)}
+            <button key={t.id} type="button" onClick={() => setActiveTab(t.id)}
               style={{ padding: "8px 14px", borderRadius: 8, fontSize: 13, fontWeight: 600,
                 cursor: "pointer",
                 background: activeTab === t.id ? "var(--accent)" : "var(--bg-3)",

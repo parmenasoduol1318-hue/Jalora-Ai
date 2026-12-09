@@ -305,6 +305,7 @@ class SettingsPatch(BaseModel):
     free_models_only: bool | None = None
     manual_fallback: bool | None = None
     local_model_only: bool | None = None
+    ollama_enabled: bool | None = None
     disabled_providers: list[str] | None = None
 
     @field_validator("timezone")
@@ -364,6 +365,7 @@ class SettingsOut(BaseModel):
     free_models_only: bool = False
     manual_fallback: bool = False
     local_model_only: bool = False
+    ollama_enabled: bool = False
     disabled_providers: list[str] = Field(default_factory=list)
     provider_keys: list[str] = Field(default_factory=list)
 

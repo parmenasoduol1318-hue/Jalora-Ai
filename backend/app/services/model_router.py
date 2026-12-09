@@ -118,6 +118,15 @@ def _classify_provider_failure(status_code: int, body: str) -> str:
     lowered = body.lower()
     if status_code in {401, 403}:
         return "authentication"
+    if status_code == 402 or (
+        status_code == 429
+        and any(marker in lowered for marker in (
+            "quota", "credit", "billing", "payment required",
+            "insufficient funds", "free-tier limit", "free tier limit",
+            "daily limit",
+        ))
+    ):
+        return "quota_exhausted"
     if any(marker in lowered for marker in (
         "context length", "context window", "maximum context",
         "too many tokens", "token limit exceeded",
@@ -1633,6 +1642,8 @@ class ModelRouter:
     def _local_runtime_reachable(self, name: str) -> bool:
         if not self._is_local_fallback(name):
             return False
+        if name == "ollama" and not self.is_configured(name):
+            return False
         spec = self.specs[name]
         try:
             client = get_local_sync_client(timeout=2.0)
@@ -2150,6 +2161,8 @@ class ModelRouter:
 
     async def healthcheck(self, provider: str) -> dict[str, Any]:
         """Non-secret availability report for a provider."""
+        if provider == "ollama" and not self.is_configured(provider):
+            return {"available": False, "detail": "Ollama is disconnected"}
         spec = self.specs.get(provider)
         if spec is None:
             return {"available": False, "detail": "unknown provider"}

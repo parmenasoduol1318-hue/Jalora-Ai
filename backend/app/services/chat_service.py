@@ -25,7 +25,7 @@ from langchain_core.messages import (
     messages_from_dict,
 )
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 
 
 def _message_from_dict(data: dict) -> BaseMessage:
@@ -356,7 +356,13 @@ from app.agents.prompts import (
 from app.config import get_settings
 from app.context import ToolContext, set_tool_context
 from app.database.session import SessionLocal
-from app.errors import BadRequestError, JaloraError, NotFoundError, ToolResult
+from app.errors import (
+    BadRequestError,
+    ForbiddenError,
+    JaloraError,
+    NotFoundError,
+    ToolResult,
+)
 from app.events import ListEmitter, set_emitter
 from app.models.agent import ActivityLog, AgentRun, Approval
 from app.models.conversation import Conversation, Message
@@ -387,6 +393,7 @@ from app.services.provider_extensions import (
     clear_active_user_keys,
     set_active_user_key_values,
     set_active_user_keys,
+    set_active_user_providers,
 )
 from app.services.provider_state import disabled_for_user, normalize_disabled
 from app.services.visuals import apply_visual_postprocessing
@@ -1399,21 +1406,40 @@ def _find_pending_approval(db: Session, user_id: str, conversation_id: str | Non
 def _build_idea_project_context(
     db: Session, user_id: str, project: IdeaProject
 ) -> str:
+    from app.services.idea_projects import active_project_user_ids
+
+    member_ids = active_project_user_ids(db, project)
+    if user_id not in member_ids:
+        raise NotFoundError("Idea project not found.")
     task_ids = list(project.task_ids or [])
+    task_scope = (
+        or_(
+            Task.idea_project_id == project.id,
+            and_(
+                Task.idea_project_id.is_(None),
+                Task.id.in_(task_ids),
+                Task.user_id == project.owner_id,
+            ),
+        )
+    )
     tasks = (
         db.scalars(
             select(Task)
-            .where(Task.user_id == user_id, Task.id.in_(task_ids))
+            .where(task_scope, Task.user_id.in_(member_ids))
             .order_by(Task.updated_at.desc())
             .limit(10)
         ).all()
-        if task_ids
+        if member_ids
         else []
     )
     return json.dumps(
         {
             "title": project.title,
             "brief": project.brief,
+            "objective": project.objective,
+            "success_criteria": project.success_criteria or [],
+            "status": project.status,
+            "current_milestone": project.current_milestone,
             "goals": project.goals,
             "next_steps": project.next_steps,
             "milestones": project.milestones or [],
@@ -1464,18 +1490,19 @@ def _create_task_run(
     project = None
     task_trigger_data = {**(trigger_data or {}), "kind": trigger_kind}
     if idea_project_id:
-        project = db.scalar(
-            select(IdeaProject).where(
-                IdeaProject.id == idea_project_id,
-                IdeaProject.owner_id == user_id,
+        from app.services.idea_projects import EDIT_ROLES, project_access
+
+        project, role = project_access(db, user_id, idea_project_id)
+        if role not in EDIT_ROLES:
+            raise ForbiddenError(
+                "You need project edit access to start a Jalora task.",
+                "PROJECT_EDIT_REQUIRED",
             )
-        )
-        if project is None:
-            raise NotFoundError("Idea project not found.")
         task_trigger_data["idea_project_id"] = project.id
 
     task = Task(
         user_id=user_id,
+        idea_project_id=project.id if project is not None else None,
         conversation_id=conversation_id,
         goal=goal[:2000],
         status="running",
@@ -1486,9 +1513,19 @@ def _create_task_run(
     db.add(task)
     db.flush()
     if project is not None:
+        from app.services.idea_projects import add_project_event
+
         project_task_ids = list(project.task_ids or [])
         if task.id not in project_task_ids:
             project.task_ids = [*project_task_ids, task.id]
+        project.updated_at = _utcnow()
+        add_project_event(
+            db,
+            project.id,
+            "task_started",
+            actor_user_id=user_id,
+            payload={"task_id": task.id, "goal": task.goal},
+        )
     run = AgentRun(
         user_id=user_id,
         conversation_id=conversation_id,
@@ -1588,14 +1625,16 @@ async def execute_chat(
             idea_project = None
             idea_project_context = ""
             if idea_project_id:
-                idea_project = db.scalar(
-                    select(IdeaProject).where(
-                        IdeaProject.id == idea_project_id,
-                        IdeaProject.owner_id == user_id,
-                    )
+                from app.services.idea_projects import EDIT_ROLES, project_access
+
+                idea_project, project_role = project_access(
+                    db, user_id, idea_project_id
                 )
-                if idea_project is None:
-                    raise NotFoundError("Idea project not found.")
+                if project_role not in EDIT_ROLES:
+                    raise ForbiddenError(
+                        "You need project edit access to start a Jalora task.",
+                        "PROJECT_EDIT_REQUIRED",
+                    )
                 idea_project_context = _build_idea_project_context(
                     db, user_id, idea_project
                 )
@@ -1629,6 +1668,9 @@ async def execute_chat(
             )
             _ctx_token = set_active_user_keys(frozenset(_user_keys))
             set_active_user_key_values(_user_keys)
+            set_active_user_providers(
+                {"ollama"} if prefs.get("ollama_enabled") else set()
+            )
             conv = _get_or_create_conversation(
                 db, user_id, conversation_id, request_message, project=project
             )
@@ -2432,6 +2474,13 @@ async def execute_chat(
             )
             manual_fallback = bool(prefs.get("manual_fallback", False))
             if (
+                selected_provider == "ollama"
+                and not router.is_configured("ollama")
+                and not local_model_only
+            ):
+                selected_provider = None
+                selected_model = None
+            if (
                 selected_provider
                 and not manual_fallback
                 and not router.is_usable(
@@ -2444,6 +2493,9 @@ async def execute_chat(
                     "The selected AI provider is unavailable or disabled.",
                     "PROVIDER_UNAVAILABLE",
                 )
+            provider_locked = bool(
+                selected_provider and not manual_fallback
+            )
             route: TaskRoute
             if direct_tool_name:
                 route = TaskRoute(
@@ -2542,22 +2594,17 @@ async def execute_chat(
                     message=request_message,
                     modality=modality,
                     intent=intent.intent,
-                    provider_locked=bool(
-                        not local_model_only
-                        and (
-                            provider_override
-                            or (
-                                prefs.get("preferred_provider") not in (None, "auto")
-                                and not manual_fallback
-                            )
-                        )
-                    ),
-                    selected_model=selected_model,
                     disabled=disabled_providers,
                     free_models_only=free_models_only,
                     manual_fallback=manual_fallback,
                     require_private=local_model_only,
                 )
+            )
+            quota_fallback_only = bool(
+                not direct_tool_name
+                and not manual_fallback
+                and not local_model_only
+                and (provider_locked or selected_model)
             )
             direct_app_command = (
                 local_app_command(request_message)
@@ -2655,6 +2702,7 @@ async def execute_chat(
             graph = build_graph(
                 model=model,
                 fallback_models=fallback_models,
+                quota_fallback_only=quota_fallback_only,
                 registry=registry,
                 max_steps=settings.agent_max_steps,
                 tool_timeout=settings.tool_timeout_seconds,
@@ -2691,14 +2739,7 @@ async def execute_chat(
                 ))),
                 "direct_action": direct_action,
                 "provider_name": route.provider.name,
-                "provider_locked": bool(
-                    provider_override
-                    or selected_model
-                    or (
-                        prefs.get("preferred_provider") not in (None, "auto")
-                        and not manual_fallback
-                    )
-                ),
+                "provider_locked": bool(provider_locked or selected_model),
                 "model_override": selected_model,
                 "policy": {
                     "autonomy": normalize_autonomy(prefs.get("autonomy")),
@@ -3109,6 +3150,9 @@ async def _continue_from_state(
     )
     set_active_user_keys(frozenset(_resume_keys))
     set_active_user_key_values(_resume_keys)
+    set_active_user_providers(
+        {"ollama"} if _user_prefs.get("ollama_enabled") else set()
+    )
     resume_goal = next(
         (
             str(message.content)
@@ -3247,23 +3291,22 @@ async def _continue_from_state(
                 message=resume_goal,
                 modality=resume_modality,
                 intent=state.get("intent", ""),
-                provider_locked=bool(
-                    not local_model_only
-                    and (
-                        state.get("provider_locked")
-                        or _user_prefs.get("preferred_provider") not in (None, "auto")
-                    )
-                ),
-                selected_model=selected_model,
                 disabled=disabled_providers,
                 free_models_only=free_models_only,
                 manual_fallback=manual_fallback,
                 require_private=local_model_only,
             )
         )
+        quota_fallback_only = bool(
+            not direct_tool_execution
+            and not manual_fallback
+            and not local_model_only
+            and (state.get("provider_locked") or selected_model)
+        )
         graph = build_graph(
             model=model, registry=registry,
             fallback_models=fallback_models,
+            quota_fallback_only=quota_fallback_only,
             max_steps=settings.agent_max_steps,
             tool_timeout=settings.tool_timeout_seconds,
             max_tool_calls=settings.agent_max_tool_calls,
@@ -4252,16 +4295,11 @@ def _fallback_models_for_turn(
     message: str,
     modality: str,
     intent: str,
-    provider_locked: bool,
-    selected_model: str | None,
     disabled: list[str],
     free_models_only: bool = False,
     manual_fallback: bool = False,
     require_private: bool = False,
 ) -> list[JaloraChatModel]:
-    if (provider_locked or selected_model) and not manual_fallback:
-        return []
-
     fallback_routes = router.route_chain(
         message=message,
         complexity=estimate_complexity(message),
@@ -4345,6 +4383,8 @@ def _finalize_task(db, *, task_id: str, status: str, reply: str = "",
     task = db.get(Task, task_id)
     if task is None or task.status == "cancelled":
         return  # a cancel endpoint decision wins
+    previous_status = task.status
+    previous_result = task.result
     has_unknown_outcome = db.scalar(
         select(TaskStep.id)
         .where(
@@ -4375,6 +4415,18 @@ def _finalize_task(db, *, task_id: str, status: str, reply: str = "",
         task.progress = 100  # a completed task reads as 100% in the UI
     if task.status in ("completed", "partial", "failed", "stopped"):
         task.completed_at = _utcnow()
+    if task.idea_project_id and (
+        task.status != previous_status or task.result != previous_result
+    ):
+        from app.services.idea_projects import add_project_event
+
+        add_project_event(
+            db,
+            task.idea_project_id,
+            "task_updated",
+            actor_user_id=task.user_id,
+            payload={"task_id": task.id, "status": task.status},
+        )
     if (task.trigger_data or {}).get("kind") == "schedule":
         from app.services.scheduler import sync_task_occurrence
 

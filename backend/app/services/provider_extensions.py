@@ -27,7 +27,7 @@ from __future__ import annotations
 import contextvars
 import logging
 from dataclasses import replace
-from typing import Any
+from typing import Any, Iterable
 
 import httpx
 
@@ -173,6 +173,9 @@ _user_keys_ctx: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
 _user_keys_values_ctx: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar(
     "jalora_user_provider_key_values", default={}
 )
+_user_enabled_providers_ctx: contextvars.ContextVar[frozenset[str]] = (
+    contextvars.ContextVar("jalora_user_enabled_providers", default=frozenset())
+)
 
 
 def set_active_user_keys(key_names: frozenset[str]) -> None:
@@ -185,10 +188,16 @@ def set_active_user_key_values(keys: dict[str, str]) -> None:
     _user_keys_values_ctx.set(keys)
 
 
+def set_active_user_providers(providers: Iterable[str]) -> None:
+    """Set providers explicitly enabled in the current user's preferences."""
+    _user_enabled_providers_ctx.set(frozenset(providers))
+
+
 def clear_active_user_keys() -> None:
     """Reset the per-user key context (call after routing is done)."""
     _user_keys_ctx.set(frozenset())
     _user_keys_values_ctx.set({})
+    _user_enabled_providers_ctx.set(frozenset())
 
 
 def apply_user_key_to_route(route: TaskRoute) -> TaskRoute:
@@ -334,6 +343,11 @@ _orig_is_configured = ModelRouter.is_configured
 
 
 def _is_configured_patched(self, name: str) -> bool:  # noqa: ANN001
+    if name == "ollama":
+        return bool(
+            getattr(self.settings, "ollama_enabled", False)
+            or name in _user_enabled_providers_ctx.get()
+        )
     if name in ("lmstudio", "jan"):
         spec = self.specs.get(name)
         return bool(spec and spec.base_url)
@@ -407,6 +421,14 @@ def _overview_patched(settings, disabled):  # noqa: ANN001
     for name in result:
         if name in ("lmstudio", "jan", "ollama"):
             result[name]["keyless"] = True
+    ollama_enabled = bool(
+        getattr(settings, "ollama_enabled", False)
+        or "ollama" in _user_enabled_providers_ctx.get()
+    )
+    result["ollama"]["configured"] = ollama_enabled
+    result["ollama"]["usable"] = (
+        ollama_enabled and not result["ollama"]["disabled"]
+    )
     keys = _user_keys_ctx.get()
     if keys:
         for name in keys:

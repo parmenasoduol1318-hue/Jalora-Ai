@@ -61,6 +61,9 @@ class PropertyListing(Base):
     media_urls: Mapped[list] = mapped_column(JSON, default=list)
     source: Mapped[str] = mapped_column(String(64), default="owner")
     source_url: Mapped[str] = mapped_column(String(1024), default="")
+    jalora_transaction_authorized: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -827,6 +830,9 @@ class PropertySource(Base):
     listing_count: Mapped[int] = mapped_column(Integer, default=0)
     display_permissions: Mapped[list] = mapped_column(JSON, default=list)
     contact_routing: Mapped[str] = mapped_column(String(32), default="jalora")
+    jalora_transaction_authorized: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false"
+    )
     attribution_rules: Mapped[str] = mapped_column(Text, default="")
     update_policy: Mapped[str] = mapped_column(Text, default="")
     deletion_policy: Mapped[str] = mapped_column(Text, default="")

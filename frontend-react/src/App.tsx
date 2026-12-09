@@ -8,6 +8,7 @@ import type {
 } from "./lib/types";
 import { ChatView } from "./views/ChatView";
 import { DashboardView } from "./views/DashboardView";
+import { DiscoverView } from "./views/DiscoverView";
 import { TasksView } from "./views/TasksView";
 import { MemoryView } from "./views/MemoryView";
 import { DocumentsView } from "./views/DocumentsView";
@@ -34,6 +35,7 @@ type NavIconKey = keyof typeof navIcons;
 const NAV: { view: ViewName; icon: NavIconKey; key: string }[] = [
   { view: "chat", icon: "chat", key: "chatNav" },
   { view: "dashboard", icon: "dashboard", key: "dashboardTitle" },
+  { view: "discover", icon: "discover", key: "discoverNav" },
   { view: "tasks", icon: "tasks", key: "tasks" },
   { view: "schedules", icon: "schedules", key: "schedulesNav" },
   { view: "calendar", icon: "calendar", key: "calendarNav" },
@@ -69,6 +71,11 @@ export default function App() {
   const [convError, setConvError] = useState(false);
   const [navOpen, setNavOpen] = useState(false);
   const [isMobileNav, setIsMobileNav] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => localStorage.getItem("jalora_sidebar_collapsed") === "true",
+  );
+  const [globalSearchQuery, setGlobalSearchQuery] = useState("");
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const primaryNavRef = useRef<HTMLElement>(null);
   const previousNavOpen = useRef(false);
@@ -89,6 +96,17 @@ export default function App() {
   const [chatKey, setChatKey] = useState(0);
   const [initialPrompt, setInitialPrompt] = useState<string | null>(null);
   const [initialChatMode, setInitialChatMode] = useState<"chat" | "agent">("chat");
+  const [activeIdeaProjectId, setActiveIdeaProjectId] = useState<string | null>(null);
+  const [ideaProjectFocusId, setIdeaProjectFocusId] = useState<string | null>(null);
+  const [createIdeaProjectRequested, setCreateIdeaProjectRequested] = useState(false);
+  const consumeIdeaProjectFocus = useCallback(
+    () => setIdeaProjectFocusId(null),
+    [],
+  );
+  const consumeCreateIdeaProjectRequest = useCallback(
+    () => setCreateIdeaProjectRequested(false),
+    [],
+  );
   const [toastMsg, setToastMsg] = useState<{ text: string; error: boolean } | null>(null);
   const toastTimer = useRef<number | null>(null);
   const [backendDown, setBackendDown] = useState(false);
@@ -137,6 +155,14 @@ export default function App() {
     updateMobileNav();
     media.addEventListener("change", updateMobileNav);
     return () => media.removeEventListener("change", updateMobileNav);
+  }, []);
+
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 1000px)");
+    const updateContextSidebar = () => setRightSidebarOpen(!media.matches);
+    updateContextSidebar();
+    media.addEventListener("change", updateContextSidebar);
+    return () => media.removeEventListener("change", updateContextSidebar);
   }, []);
 
   useEffect(() => {
@@ -200,6 +226,28 @@ export default function App() {
   const toggleTheme = () => {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   };
+
+  const toggleSidebar = () => {
+    setSidebarCollapsed((collapsed) => {
+      localStorage.setItem("jalora_sidebar_collapsed", String(!collapsed));
+      return !collapsed;
+    });
+  };
+
+  const normalizedSearch = globalSearchQuery.trim().toLocaleLowerCase();
+  const matchingViews = normalizedSearch
+    ? NAV.filter(({ key }) => t(key).toLocaleLowerCase().includes(normalizedSearch)).slice(0, 4)
+    : [];
+  const matchingConversations = normalizedSearch
+    ? conversations.filter((conversation) =>
+      conversation.title.toLocaleLowerCase().includes(normalizedSearch),
+    ).slice(0, 4)
+    : [];
+  const matchingTasks = normalizedSearch
+    ? tasks.filter((task) => task.goal.toLocaleLowerCase().includes(normalizedSearch)).slice(0, 4)
+    : [];
+  const hasGlobalSearchResults =
+    matchingViews.length + matchingConversations.length + matchingTasks.length > 0;
 
   useEffect(() => {
     let cancelled = false;
@@ -367,6 +415,7 @@ export default function App() {
 
   const openConversation = (c: Conversation) => {
     setActive({ id: c.id, title: c.title });
+    setActiveIdeaProjectId(null);
     setChatKey((k) => k + 1); // fresh ChatView for the selected conversation
     setView("chat");
     setNavOpen(false);
@@ -375,6 +424,7 @@ export default function App() {
   const openConversationById = (id: string) => {
     const conversation = conversations.find((item) => item.id === id);
     setActive({ id, title: conversation?.title || t("newChat") });
+    setActiveIdeaProjectId(null);
     setChatKey((key) => key + 1);
     setView("chat");
     setNavOpen(false);
@@ -383,6 +433,7 @@ export default function App() {
   const focusTask = (taskId: string) => {
     setTaskFocusId(taskId);
     setTaskFocusKey((key) => key + 1);
+    setActiveIdeaProjectId(null);
     setView("tasks");
     setNavOpen(false);
   };
@@ -419,11 +470,20 @@ export default function App() {
       openConversationById(notification.link);
       return;
     }
+    if (notification.link?.startsWith("idea-project:")) {
+      setActiveIdeaProjectId(null);
+      setIdeaProjectFocusId(notification.link.slice("idea-project:".length));
+      setView("ideaProjects");
+      setNavOpen(false);
+      return;
+    }
     toast(t("notificationTargetUnavailable"), true);
   };
 
   const newChat = () => {
     setActive(null);
+    setActiveIdeaProjectId(null);
+    setInitialPrompt(null);
     setChatReset((n) => n + 1);
     setInitialChatMode("chat");
     setView("chat");
@@ -432,10 +492,34 @@ export default function App() {
 
   const startAgentTask = (prompt: string) => {
     setActive(null);
+    setActiveIdeaProjectId(null);
     setInitialPrompt(prompt);
     setInitialChatMode("agent");
     setChatKey((key) => key + 1);
     setView("chat");
+    setNavOpen(false);
+  };
+
+  const startIdeaProjectWork = (projectId: string, prompt: string) => {
+    setActive(null);
+    setActiveIdeaProjectId(projectId);
+    setInitialPrompt(prompt);
+    setInitialChatMode("agent");
+    setChatKey((key) => key + 1);
+    setView("chat");
+    setNavOpen(false);
+  };
+
+  const requestIdeaProjectCreation = () => {
+    setCreateIdeaProjectRequested(true);
+    setView("ideaProjects");
+    setNavOpen(false);
+  };
+
+  const openIdeaProject = (projectId: string) => {
+    setActiveIdeaProjectId(null);
+    setIdeaProjectFocusId(projectId);
+    setView("ideaProjects");
     setNavOpen(false);
   };
 
@@ -461,7 +545,7 @@ export default function App() {
   }
 
   return (
-    <div className={`app ${SIDEBAR_VIEWS.has(view) && rightSidebarOpen ? "with-context" : ""}`}>
+    <div className={`app ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${SIDEBAR_VIEWS.has(view) && rightSidebarOpen ? "with-context" : ""}`}>
       {backendDown && (
         <div className="backend-down-banner" role="alert">
           Backend unreachable — start the dev server (scripts\dev_run.bat) and refresh.
@@ -476,7 +560,7 @@ export default function App() {
         />
       )}
       <aside
-        className={`sidebar ${navOpen ? "open" : ""}`}
+        className={`sidebar ${navOpen ? "open" : ""} ${sidebarCollapsed ? "collapsed" : ""}`}
         aria-hidden={isMobileNav && !navOpen ? "true" : undefined}
         inert={isMobileNav && !navOpen}
       >
@@ -493,10 +577,26 @@ export default function App() {
             <div className="brand-name">Jalora AI</div>
             <div className="brand-tagline">{t("tagline")}</div>
           </div>
+          <button
+            type="button"
+            className="sidebar-collapse"
+            aria-label={sidebarCollapsed ? t("expandNavigation") : t("collapseNavigation")}
+            aria-pressed={sidebarCollapsed}
+            title={sidebarCollapsed ? t("expandNavigation") : t("collapseNavigation")}
+            onClick={toggleSidebar}
+          >
+            {sidebarCollapsed ? "›" : "‹"}
+          </button>
         </div>
 
         {/* New chat button */}
-        <button id="btn-new-chat" className="nav-item" onClick={newChat}>
+        <button
+          id="btn-new-chat"
+          className="nav-item"
+          title={t("newChat")}
+          aria-label={t("newChat")}
+          onClick={newChat}
+        >
           <span className="nav-icon" aria-hidden>＋</span>
           <span className="nav-label">{t("newChat")}</span>
         </button>
@@ -516,8 +616,15 @@ export default function App() {
               <button
                 key={v}
                 className={`nav-item ${view === v ? "active" : ""}`}
+                data-view={v}
+                title={t(i18nKey)}
+                aria-label={t(i18nKey)}
                 aria-current={view === v ? "page" : undefined}
-                onClick={() => { setView(v); setNavOpen(false); }}
+                onClick={() => {
+                  if (v !== "chat") setActiveIdeaProjectId(null);
+                  setView(v);
+                  setNavOpen(false);
+                }}
               >
                 <Icon className="nav-icon" />
                 <span className="nav-label">{t(i18nKey)}</span>
@@ -583,13 +690,126 @@ export default function App() {
               <div className="page-subheading">Your intelligent workspace</div>
             </div>
           </div>
-          <label className="search">
+          <div className={`search global-search ${globalSearchOpen && normalizedSearch ? "search-open" : ""}`}>
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <circle cx="11" cy="11" r="7" />
               <path d="M21 21l-4.35-4.35" />
             </svg>
-            <input type="search" placeholder="Search anything…" />
-          </label>
+            <input
+              type="search"
+              placeholder={t("globalSearchPlaceholder")}
+              value={globalSearchQuery}
+              role="combobox"
+              aria-label={t("globalSearchLabel")}
+              aria-expanded={globalSearchOpen && Boolean(normalizedSearch)}
+              aria-controls="global-search-results"
+              aria-autocomplete="list"
+              onFocus={() => setGlobalSearchOpen(true)}
+              onChange={(event) => {
+                setGlobalSearchQuery(event.target.value);
+                setGlobalSearchOpen(true);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  setGlobalSearchOpen(false);
+                  setGlobalSearchQuery("");
+                } else if (event.key === "Enter" && normalizedSearch) {
+                  const firstView = matchingViews[0];
+                  const firstConversation = matchingConversations[0];
+                  const firstTask = matchingTasks[0];
+                  if (firstConversation) openConversation(firstConversation);
+                  else if (firstTask) focusTask(firstTask.id);
+                  else if (firstView) {
+                    setView(firstView.view);
+                    setNavOpen(false);
+                  }
+                  setGlobalSearchOpen(false);
+                  setGlobalSearchQuery("");
+                }
+              }}
+            />
+            {globalSearchOpen && normalizedSearch && (
+              <div className="global-search-results" id="global-search-results" role="listbox">
+                {!hasGlobalSearchResults && (
+                  <p className="global-search-empty">{t("globalSearchEmpty")}</p>
+                )}
+                {matchingViews.length > 0 && (
+                  <div className="global-search-group">
+                    <span>{t("globalSearchPages")}</span>
+                    {matchingViews.map(({ view: destination, icon, key }) => {
+                      const Icon = navIcons[icon];
+                      return (
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected="false"
+                          key={destination}
+                          onClick={() => {
+                            setView(destination);
+                            setNavOpen(false);
+                            setGlobalSearchQuery("");
+                            setGlobalSearchOpen(false);
+                          }}
+                        >
+                          <Icon aria-hidden="true" />
+                          {t(key)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                {matchingConversations.length > 0 && (
+                  <div className="global-search-group">
+                    <span>{t("globalSearchConversations")}</span>
+                    {matchingConversations.map((conversation) => (
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected="false"
+                        key={conversation.id}
+                        onClick={() => {
+                          openConversation(conversation);
+                          setGlobalSearchQuery("");
+                          setGlobalSearchOpen(false);
+                        }}
+                      >
+                        {conversation.title}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {matchingTasks.length > 0 && (
+                  <div className="global-search-group">
+                    <span>{t("globalSearchTasks")}</span>
+                    {matchingTasks.map((task) => (
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected="false"
+                        key={task.id}
+                        onClick={() => {
+                          focusTask(task.id);
+                          setGlobalSearchQuery("");
+                          setGlobalSearchOpen(false);
+                        }}
+                      >
+                        {task.goal}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+          <button
+            className="top-icon top-new-chat"
+            type="button"
+            aria-label={t("newChat")}
+            title={t("newChat")}
+            onClick={newChat}
+          >
+            +
+          </button>
           <NotificationBell
             t={t}
             onToast={toast}
@@ -609,7 +829,7 @@ export default function App() {
           )}
         </header>
 
-        <div className="content">
+        <div className={`content view-${view}`}>
         {view === "chat" && (
           <ChatView
             key={`chat:${chatKey}:${chatReset}`}
@@ -618,6 +838,7 @@ export default function App() {
             user={user}
             initialMode={initialChatMode}
             initialPrompt={initialPrompt}
+            initialIdeaProjectId={activeIdeaProjectId}
             onPromptConsumed={() => {
               setInitialPrompt(null);
               setInitialChatMode("chat");
@@ -634,7 +855,16 @@ export default function App() {
           />
         )}
         {view === "dashboard" && (
-          <DashboardView t={t} ramRoute={ramRoute} />
+          <DashboardView
+            t={t}
+            ramRoute={ramRoute}
+            onCreateProject={requestIdeaProjectCreation}
+            onStartTask={startAgentTask}
+            onOpenProject={openIdeaProject}
+          />
+        )}
+        {view === "discover" && (
+          <DiscoverView t={t} onResearch={startAgentTask} />
         )}
         {view === "tasks" && (
           <TasksView
@@ -669,6 +899,11 @@ export default function App() {
             onToast={toast}
             onOpenConversation={openConversationById}
             onOpenTask={focusTask}
+            focusProjectId={ideaProjectFocusId}
+            onFocusProjectConsumed={consumeIdeaProjectFocus}
+            onStartDeveloping={startIdeaProjectWork}
+            createNewProject={createIdeaProjectRequested}
+            onNewProjectConsumed={consumeCreateIdeaProjectRequest}
           />
         )}
         {view === "integrations" && <IntegrationsView t={t} onToast={toast} />}

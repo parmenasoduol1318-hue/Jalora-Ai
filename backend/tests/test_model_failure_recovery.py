@@ -968,35 +968,77 @@ def test_fallback_candidates_preserve_provider_and_privacy_boundaries(monkeypatc
     router = Router()
     models = chat_service._fallback_models_for_turn(
         router, primary, message="research", modality="text", intent="research",
-        provider_locked=False, selected_model=None, disabled=[],
+        disabled=[],
     )
     assert router.called_with["disabled"] == []
     assert router.called_with["provider_override"] == "openai"
     assert models == ["groq", "lmstudio"]
     disabled_models = chat_service._fallback_models_for_turn(
         router, primary, message="research", modality="text", intent="research",
-        provider_locked=False, selected_model=None, disabled=["groq"],
+        disabled=["groq"],
     )
     assert router.called_with["disabled"] == ["groq"]
     assert disabled_models == ["lmstudio"]
 
-    assert chat_service._fallback_models_for_turn(
-        router, primary, message="research", modality="text", intent="research",
-        provider_locked=True, selected_model=None, disabled=[],
-    ) == []
-    assert chat_service._fallback_models_for_turn(
-        router, primary, message="research", modality="text", intent="research",
-        provider_locked=False, selected_model="pinned-model", disabled=[],
-    ) == []
     local = TaskRoute(
         ProviderSpec("ollama", "ollama", "http://localhost:11434", None, "q", "q", False),
         "q", "auto (simple, text)",
     )
     local_fallbacks = chat_service._fallback_models_for_turn(
         router, local, message="research", modality="text", intent="research",
-        provider_locked=False, selected_model=None, disabled=[],
+        disabled=[],
     )
     assert local_fallbacks == ["lmstudio"]
+
+
+def test_pinned_provider_falls_back_on_credit_exhaustion(monkeypatch):
+    from conftest import Box, FakeModel
+    from app.events import ListEmitter, set_emitter
+    from app.services.provider_health import ProviderRequestError
+
+    user_id, task_id, run_id = _persisted_task_run(
+        "answer after provider credit exhaustion"
+    )
+
+    class QuotaLimitedModel(FakeModel):
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            raise ProviderRequestError(
+                "openai", 429, model="gpt-test", failure_kind="quota_exhausted",
+            )
+            yield
+
+    async def no_audit(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.agents.graph._audit_tool", no_audit)
+    primary = QuotaLimitedModel()
+    fallback = FakeModel(script=Box([AIMessage(content="fallback completed")]))
+    emitter = ListEmitter()
+    set_emitter(emitter)
+    state = {
+        "messages": [HumanMessage(content="complete the task")],
+        "steps": 0, "sources": [], "artifacts": [], "pending_approval": None,
+        "approved_call_ids": [], "rejected_call_ids": [], "status": "running",
+        "run_id": run_id, "user_id": user_id, "task_id": task_id,
+        "plan": None, "tool_calls": 0, "policy": {"autonomy": 2, "tool_policies": {}},
+        "intent": "chat",
+    }
+
+    async def run():
+        graph = build_graph(
+            model=primary, fallback_models=[fallback], quota_fallback_only=True,
+            registry=ToolRegistry(), max_steps=5, tool_timeout=2,
+            max_tool_calls=5, max_retries=0, system_prompt="test",
+        )
+        return await graph.ainvoke(state)
+
+    try:
+        result = asyncio.run(run())
+    finally:
+        set_emitter(None)
+
+    assert result["status"] == "completed"
+    assert result["messages"][-1].content == "fallback completed"
 
 
 def test_model_fallback_after_tool_does_not_replay_completed_tool(monkeypatch):

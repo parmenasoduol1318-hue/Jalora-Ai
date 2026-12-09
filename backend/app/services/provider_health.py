@@ -66,11 +66,27 @@ def _retry_after_seconds(value: str | None) -> float | None:
         return max(0.0, min((target - datetime.now(timezone.utc)).total_seconds(), 3600.0))
 
 
-def _failure_key(provider: str, model: str, status_code: int | None) -> tuple[str, str]:
+def _failure_key(
+    provider: str, model: str, exc: Exception, status_code: int | None,
+) -> tuple[str, str]:
     # Account-credit exhaustion blocks the provider, while model-specific
     # availability, context-window, and rate-limit failures can fall through
     # to another model on that provider.
-    return provider, model if status_code in {400, 404, 429} else ""
+    quota_exhausted = (
+        isinstance(exc, ProviderRequestError)
+        and exc.failure_kind == "quota_exhausted"
+    )
+    return provider, model if status_code in {400, 404} or (
+        status_code == 429 and not quota_exhausted
+    ) else ""
+
+
+def is_quota_exhaustion(exc: Exception) -> bool:
+    if isinstance(exc, ProviderRequestError):
+        return exc.status_code == 402 or exc.failure_kind == "quota_exhausted"
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 402
+    return False
 
 
 def _authentication_failure(exc: Exception) -> bool:
@@ -96,7 +112,7 @@ def record_failure(
         else exc.response.status_code if isinstance(exc, httpx.HTTPStatusError)
         else None
     )
-    key = _failure_key(provider, model, status_code)
+    key = _failure_key(provider, model, exc, status_code)
     instant = time.time() if now is None else now
     retry_after = (
         exc.retry_after if isinstance(exc, ProviderRequestError) else None

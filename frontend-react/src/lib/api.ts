@@ -1,5 +1,6 @@
 import type {
-  DocumentT, IdeaProject, IdeaProjectDraft, MediaItem, TranscribeResult, VoiceConfig,
+  DocumentT, IdeaProject, IdeaProjectDraft, IdeaProjectEvent, IdeaProjectInvitation,
+  IdeaProjectMember, IdeaProjectTask, IdeaProjectVersion, MediaItem, TranscribeResult, VoiceConfig,
   WorkspaceActionResponse, WorkspaceUploadOut,
 } from "./types";
 
@@ -241,8 +242,17 @@ export async function healthApi<T>(): Promise<T> {
   return data as T;
 }
 
-export function listIdeaProjects(includeArchived = false): Promise<IdeaProject[]> {
-  const query = includeArchived ? "?include_archived=true" : "";
+export function listIdeaProjects(
+  includeArchived = false,
+  search = "",
+  status = "",
+): Promise<IdeaProject[]> {
+  const params = new URLSearchParams();
+  if (includeArchived) params.set("include_archived", "true");
+  if (search.trim()) params.set("search", search.trim());
+  if (status) params.set("status", status);
+  const encoded = params.toString();
+  const query = encoded ? `?${encoded}` : "";
   return api<IdeaProject[]>(`/api/idea-projects${query}`);
 }
 
@@ -258,21 +268,121 @@ export function createIdeaProject(
 export function updateIdeaProject(
   projectId: string,
   project: Partial<IdeaProjectDraft>,
+  expectedRevision: number,
 ): Promise<IdeaProject> {
   return api<IdeaProject>(`/api/idea-projects/${encodeURIComponent(projectId)}`, {
     method: "PATCH",
-    body: project,
+    body: { ...project, expected_revision: expectedRevision },
   });
 }
 
 export function setIdeaProjectArchived(
   projectId: string,
   archived: boolean,
+  expectedRevision: number,
 ): Promise<IdeaProject> {
   const action = archived ? "archive" : "reopen";
   return api<IdeaProject>(
     `/api/idea-projects/${encodeURIComponent(projectId)}/${action}`,
+    { method: "POST", body: { expected_revision: expectedRevision } },
+  );
+}
+
+export function listProjectInvitations(): Promise<IdeaProjectInvitation[]> {
+  return api<IdeaProjectInvitation[]>("/api/idea-projects/invitations");
+}
+
+export function acceptProjectInvitation(invitationId: string): Promise<IdeaProject> {
+  return api<IdeaProject>(
+    `/api/idea-projects/invitations/${encodeURIComponent(invitationId)}/accept`,
     { method: "POST" },
+  );
+}
+
+export function declineProjectInvitation(invitationId: string): Promise<{ status: string }> {
+  return api<{ status: string }>(
+    `/api/idea-projects/invitations/${encodeURIComponent(invitationId)}/decline`,
+    { method: "POST" },
+  );
+}
+
+export function listIdeaProjectMembers(projectId: string): Promise<IdeaProjectMember[]> {
+  return api<IdeaProjectMember[]>(
+    `/api/idea-projects/${encodeURIComponent(projectId)}/members`,
+  );
+}
+
+export function updateIdeaProjectMemberRole(
+  projectId: string,
+  userId: string,
+  role: Exclude<IdeaProjectMember["role"], "owner">,
+): Promise<{ user_id: string; role: string }> {
+  return api<{ user_id: string; role: string }>(
+    `/api/idea-projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(userId)}`,
+    { method: "PATCH", body: { role } },
+  );
+}
+
+export function removeIdeaProjectMember(
+  projectId: string,
+  userId: string,
+): Promise<{ status: string }> {
+  return api<{ status: string }>(
+    `/api/idea-projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(userId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function inviteIdeaProjectMember(
+  projectId: string,
+  email: string,
+  role: Exclude<IdeaProjectMember["role"], "owner">,
+): Promise<{ id: string; email: string; role: string; status: string }> {
+  return api<{ id: string; email: string; role: string; status: string }>(
+    `/api/idea-projects/${encodeURIComponent(projectId)}/invitations`,
+    {
+    method: "POST",
+    body: { email, role },
+    },
+  );
+}
+
+export function listIdeaProjectTasks(projectId: string): Promise<IdeaProjectTask[]> {
+  return api<IdeaProjectTask[]>(
+    `/api/idea-projects/${encodeURIComponent(projectId)}/tasks`,
+  );
+}
+
+export function listIdeaProjectHistory(projectId: string): Promise<IdeaProjectEvent[]> {
+  return api<IdeaProjectEvent[]>(
+    `/api/idea-projects/${encodeURIComponent(projectId)}/history`,
+  );
+}
+
+export function addIdeaProjectComment(
+  projectId: string,
+  content: string,
+): Promise<IdeaProjectEvent> {
+  return api<IdeaProjectEvent>(
+    `/api/idea-projects/${encodeURIComponent(projectId)}/comments`,
+    { method: "POST", body: { content } },
+  );
+}
+
+export function listIdeaProjectVersions(projectId: string): Promise<IdeaProjectVersion[]> {
+  return api<IdeaProjectVersion[]>(
+    `/api/idea-projects/${encodeURIComponent(projectId)}/versions`,
+  );
+}
+
+export function restoreIdeaProjectVersion(
+  projectId: string,
+  versionId: string,
+  expectedRevision: number,
+): Promise<IdeaProject> {
+  return api<IdeaProject>(
+    `/api/idea-projects/${encodeURIComponent(projectId)}/versions/${encodeURIComponent(versionId)}/restore`,
+    { method: "POST", body: { expected_revision: expectedRevision } },
   );
 }
 

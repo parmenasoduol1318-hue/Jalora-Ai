@@ -23,11 +23,74 @@ def _transition(client, headers, listing_id, status, note=""):
     )
 
 
+def test_public_property_search_returns_only_safe_source_links(
+    client, auth_headers, monkeypatch,
+):
+    headers = auth_headers("re-online-property-search@test.com")
+    from app.services import search_service
+
+    queries = []
+
+    async def fake_search(query, max_results):
+        queries.append((query, max_results))
+        return [
+            search_service.SearchResult(
+                title="Three-bedroom apartment",
+                url="https://homes.example/listing/123",
+                snippet="Three bedrooms with parking near Nairobi.",
+            ),
+            search_service.SearchResult(
+                title="Unsafe result",
+                url="http://unsafe.example/listing",
+                snippet="This result must not be linked.",
+            ),
+        ]
+
+    monkeypatch.setattr(search_service, "search", fake_search)
+    response = client.post(
+        "/api/real-estate/discover/web-search",
+        headers=headers,
+        json={"query": "three bedroom apartment near Nairobi"},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["query"] == "three bedroom apartment near Nairobi"
+    assert body["total"] == 1
+    assert body["results"][0] == {
+        "title": "Three-bedroom apartment",
+        "url": "https://homes.example/listing/123",
+        "domain": "homes.example",
+        "description": "Three bedrooms with parking near Nairobi.",
+    }
+    assert "not every online listing" in body["disclaimer"]
+    assert queries == [
+        ("property listing real estate three bedroom apartment near Nairobi", 20),
+    ]
+
+    get_response = client.get(
+        "/api/real-estate/discover/web-search",
+        headers=headers,
+        params={"query": "two bedroom apartment in Mombasa"},
+    )
+    assert get_response.status_code == 200, get_response.text
+    assert get_response.json()["total"] == 1
+    assert queries[-1] == (
+        "property listing real estate two bedroom apartment in Mombasa",
+        20,
+    )
+
+
 def _create_published_listing(client, headers, title, price):
     created = client.post(
         "/api/real-estate/listings",
         headers=headers,
-        json={"title": title, "city": "Nairobi", "price": price},
+        json={
+            "title": title,
+            "city": "Nairobi",
+            "price": price,
+            "jalora_transaction_authorized": True,
+        },
     )
     assert created.status_code == 201
     listing = created.json()["listing"]
@@ -55,6 +118,7 @@ def test_property_detail_similar_recommendations_and_full_data(client, auth_head
             "property_type": "residential",
             "price": 80000,
             "bedrooms": 2,
+            "jalora_transaction_authorized": True,
         },
     ).json()["listing"]
     similar = client.post(
@@ -67,6 +131,7 @@ def test_property_detail_similar_recommendations_and_full_data(client, auth_head
             "property_type": "residential",
             "price": 85000,
             "bedrooms": 2,
+            "jalora_transaction_authorized": True,
         },
     ).json()["listing"]
     owner_id = client.get("/api/auth/me", headers=owner).json()["id"]
@@ -103,6 +168,7 @@ def test_public_discovery_and_external_enquiry_are_permissioned(client, auth_hea
         "bedrooms": 2,
         "price": 90000,
         "address": "Private exact address",
+        "jalora_transaction_authorized": True,
     })
     assert listing.status_code == 201
     listing_id = listing.json()["listing"]["id"]
@@ -136,6 +202,7 @@ def test_public_discovery_and_external_enquiry_are_permissioned(client, auth_hea
         "country_coverage": ["KE"],
         "display_permissions": ["public"],
         "attribution_rules": "Partner-sourced fixture.",
+        "jalora_transaction_authorized": True,
     })
     assert source.status_code == 201
     source_id = source.json()["source"]["id"]
@@ -204,6 +271,7 @@ def test_public_jalora_listing_search_detail_and_enquiry(client, auth_headers):
         "longitude": 36.8219,
         "price": 120000,
         "bedrooms": 3,
+        "jalora_transaction_authorized": True,
     })
     assert created.status_code == 201
     listing_id = created.json()["listing"]["id"]
@@ -250,6 +318,133 @@ def test_public_jalora_listing_search_detail_and_enquiry(client, auth_headers):
         json={"name": "Public Visitor", "message": "Repeat"},
     )
     assert replay.status_code == 409
+
+
+def test_listing_transaction_route_requires_owner_consent_or_approved_link(client, auth_headers):
+    owner = auth_headers("transaction-route-owner@test.com")
+    prospect = auth_headers("transaction-route-prospect@test.com")
+    owner_id = client.get("/api/auth/me", headers=owner).json()["id"]
+    from app.config import get_settings
+    get_settings().real_estate_moderator_user_ids = owner_id
+    created = client.post(
+        "/api/real-estate/listings",
+        headers=owner,
+        json={"title": "External platform apartment", "city": "Nairobi"},
+    )
+    assert created.status_code == 201
+    listing_id = created.json()["listing"]["id"]
+    assert _transition(client, owner, listing_id, "pending_review").status_code == 200
+    assert _transition(
+        client, owner, listing_id, "approved", "Reviewed for route test."
+    ).status_code == 200
+
+    blocked_publish = _transition(client, owner, listing_id, "active")
+    assert blocked_publish.status_code == 400
+    assert blocked_publish.json()["error"]["code"] == "LISTING_TRANSACTION_ROUTE_REQUIRED"
+
+    invalid_url = client.patch(
+        f"/api/real-estate/listings/{listing_id}",
+        headers=owner,
+        json={"source_url": "http://unapproved.example/listing"},
+    )
+    assert invalid_url.status_code == 422
+
+    approved_url = "https://owner-approved.example/listings/apartment-1"
+    configured = client.patch(
+        f"/api/real-estate/listings/{listing_id}",
+        headers=owner,
+        json={"source_url": approved_url},
+    )
+    assert configured.status_code == 200
+    assert configured.json()["listing"]["transaction_route"] == "external"
+    assert _transition(client, owner, listing_id, "active").status_code == 200
+
+    public = client.get(f"/api/real-estate/public/listings/{listing_id}")
+    assert public.status_code == 200
+    assert public.json()["listing"]["external_transaction_url"] == approved_url
+    assert public.json()["listing"]["jalora_transaction_authorized"] is False
+
+    enquiry = client.post(
+        f"/api/real-estate/public/listings/{listing_id}/enquiries",
+        json={"name": "Prospect", "email": "prospect@example.test"},
+    )
+    assert enquiry.status_code == 403
+    assert enquiry.json()["error"]["code"] == "JALORA_TRANSACTION_NOT_AUTHORIZED"
+
+    lead = client.post(
+        "/api/real-estate/leads",
+        headers=prospect,
+        json={
+            "listing_id": listing_id,
+            "name": "Prospect",
+            "email": "prospect@example.test",
+        },
+    )
+    assert lead.status_code == 403
+    assert lead.json()["error"]["code"] == "JALORA_TRANSACTION_NOT_AUTHORIZED"
+    viewing = client.post(
+        "/api/real-estate/viewings",
+        headers=prospect,
+        json={
+            "listing_id": listing_id,
+            "scheduled_at": "2027-01-02T10:00:00Z",
+        },
+    )
+    assert viewing.status_code == 403
+    assert viewing.json()["error"]["code"] == "JALORA_TRANSACTION_NOT_AUTHORIZED"
+
+    revoked = client.patch(
+        f"/api/real-estate/listings/{listing_id}",
+        headers=owner,
+        json={"source_url": "", "jalora_transaction_authorized": False},
+    )
+    assert revoked.status_code == 400
+    assert revoked.json()["error"]["code"] == "LISTING_TRANSACTION_ROUTE_REQUIRED"
+
+
+def test_external_source_enquiry_requires_provider_opt_in(client, auth_headers):
+    owner = auth_headers("source-consent-owner@test.com")
+    source = client.post(
+        "/api/real-estate/discover/sources",
+        headers=owner,
+        json={
+            "name": "No Jalora handling",
+            "slug": "source-consent-opt-out",
+            "source_type": "partner",
+            "display_permissions": ["public"],
+            "contact_routing": "partner",
+            "jalora_transaction_authorized": False,
+        },
+    )
+    assert source.status_code == 201
+    source_id = source.json()["source"]["id"]
+    imported = client.post(
+        f"/api/real-estate/discover/sources/{source_id}/import",
+        headers=owner,
+        json={
+            "external_listing_id": "OPT-OUT-001",
+            "external_url": "https://provider.example/listings/opt-out-1",
+            "listing": {"title": "Provider-owned home", "country": "KE"},
+        },
+    )
+    assert imported.status_code == 200
+
+    result = client.get(
+        "/api/real-estate/discover/external-results",
+        headers=owner,
+        params={"source_id": source_id},
+    )
+    assert result.status_code == 200
+    row = result.json()["results"][0]
+    assert row["source"]["jalora_transaction_authorized"] is False
+    assert row["external_url"] == "https://provider.example/listings/opt-out-1"
+
+    enquiry = client.post(
+        f"/api/real-estate/discover/external-results/{row['record_id']}/enquiry",
+        json={"name": "Prospect", "email": "prospect@example.test"},
+    )
+    assert enquiry.status_code == 403
+    assert enquiry.json()["error"]["code"] == "JALORA_TRANSACTION_NOT_AUTHORIZED"
 
 
 def test_controlled_csv_property_connector_normalizes_records():
@@ -609,7 +804,11 @@ def test_listing_lifecycle_requires_review_and_retains_history(client, auth_head
     created = client.post(
         "/api/real-estate/listings",
         headers=owner,
-        json={"title": "Lifecycle listing", "city": "Nairobi"},
+        json={
+            "title": "Lifecycle listing",
+            "city": "Nairobi",
+            "jalora_transaction_authorized": True,
+        },
     )
     assert created.status_code == 201
     listing_id = created.json()["listing"]["id"]
@@ -686,6 +885,7 @@ def test_market_intelligence_uses_live_asking_records_and_calculators_match_form
             "country": "KE",
             "city": "Nairobi",
             "price": 10000000,
+            "jalora_transaction_authorized": True,
         },
     ).json()["listing"]
     owner_id = client.get("/api/auth/me", headers=owner).json()["id"]
@@ -759,6 +959,7 @@ def test_real_estate_ai_query_summarizes_only_accessible_database_records(
             "country": "KE",
             "city": "Mombasa",
             "bedrooms": 3,
+            "jalora_transaction_authorized": True,
         },
     ).json()["listing"]
     owner_id = client.get("/api/auth/me", headers=owner).json()["id"]
@@ -815,7 +1016,11 @@ def test_listing_fraud_reports_enter_moderator_review_and_resolve(
     listing = client.post(
         "/api/real-estate/listings",
         headers=owner,
-        json={"title": "Reported listing", "city": "Nairobi"},
+        json={
+            "title": "Reported listing",
+            "city": "Nairobi",
+            "jalora_transaction_authorized": True,
+        },
     ).json()["listing"]
 
     owner_id = client.get("/api/auth/me", headers=owner).json()["id"]
@@ -2125,7 +2330,12 @@ def test_property_management_leases_and_maintenance_are_tenant_scoped(
     listing = client.post(
         "/api/real-estate/listings",
         headers=owner,
-        json={"title": "Managed apartment", "city": "Nairobi", "price": 90000},
+        json={
+            "title": "Managed apartment",
+            "city": "Nairobi",
+            "price": 90000,
+            "jalora_transaction_authorized": True,
+        },
     ).json()["listing"]
     assert _transition(client, owner, listing["id"], "pending_review").status_code == 200
     assert _transition(
@@ -2362,7 +2572,11 @@ def test_listing_verification_evidence_review_audit_and_public_scope(
     listing = client.post(
         "/api/real-estate/listings",
         headers=owner,
-        json={"title": "Verification subject", "city": "Nairobi"},
+        json={
+            "title": "Verification subject",
+            "city": "Nairobi",
+            "jalora_transaction_authorized": True,
+        },
     ).json()["listing"]
 
     evidence_path = None
@@ -2699,6 +2913,7 @@ def test_map_geocode_nearby_and_listing_markers(client, auth_headers):
             "city": "Nairobi",
             "latitude": -1.286389,
             "longitude": 36.817223,
+            "jalora_transaction_authorized": True,
         },
     ).json()["listing"]
     owner_id = client.get("/api/auth/me", headers=owner).json()["id"]
@@ -3119,6 +3334,7 @@ def test_leads_viewings_and_saved_searches_are_owner_scoped(client, auth_headers
             "currency": "KES",
             "city": "Nairobi",
             "price": 15000000,
+            "jalora_transaction_authorized": True,
         },
     ).json()["listing"]
     assert _transition(client, owner, listing["id"], "pending_review").status_code == 200
@@ -3293,6 +3509,7 @@ def test_agency_public_enquiry_to_offer_and_authorized_follow_up(
             "city": "Nairobi",
             "listing_type": "sale",
             "price": 8500000,
+            "jalora_transaction_authorized": True,
         },
     )
     assert created.status_code == 201
@@ -3394,7 +3611,11 @@ def test_viewing_cannot_be_linked_to_another_users_lead(client, auth_headers, mo
     listing = client.post(
         "/api/real-estate/listings",
         headers=owner,
-        json={"title": "Standalone listing", "city": "Nairobi"},
+        json={
+            "title": "Standalone listing",
+            "city": "Nairobi",
+            "jalora_transaction_authorized": True,
+        },
     ).json()["listing"]
     assert _transition(client, owner, listing["id"], "pending_review").status_code == 200
     assert _transition(
@@ -3458,6 +3679,7 @@ def test_organization_listing_is_mutable_only_by_org_member(client, auth_headers
             "country": "KE",
             "currency": "KES",
             "city": "Mombasa",
+            "jalora_transaction_authorized": True,
         },
     )
     assert listing.status_code == 201
@@ -3497,6 +3719,14 @@ def test_organization_listing_is_mutable_only_by_org_member(client, auth_headers
         json={"title": "Manager update"},
     )
     assert member_update.status_code == 200
+
+    member_consent_update = client.patch(
+        f"/api/real-estate/listings/{listing_id}",
+        headers={**member, "X-Organization-ID": organization["id"]},
+        json={"jalora_transaction_authorized": False},
+    )
+    assert member_consent_update.status_code == 403
+    assert member_consent_update.json()["error"]["code"] == "INSUFFICIENT_ORGANIZATION_ROLE"
 
     outsider_update = client.patch(
         f"/api/real-estate/listings/{listing_id}",

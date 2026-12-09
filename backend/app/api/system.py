@@ -20,6 +20,7 @@ from app.services.direct_action import execute_direct_action
 from app.services.model_router import ModelRouter
 from app.services.policy import decide_for_user
 from app.services.provider_health import snapshot as provider_health_snapshot
+from app.services.provider_extensions import set_active_user_providers
 from app.services.provider_state import PROVIDER_NAMES, normalize_disabled, overview
 from app.tools import registry
 
@@ -140,7 +141,13 @@ def providers(user: User = Depends(get_current_user)):
     """
     settings = get_settings()
     disabled = normalize_disabled((user.prefs or {}).get("disabled_providers"))
-    provider_status = overview(settings, disabled)
+    set_active_user_providers(
+        {"ollama"} if (user.prefs or {}).get("ollama_enabled") else set()
+    )
+    try:
+        provider_status = overview(settings, disabled)
+    finally:
+        set_active_user_providers(set())
     stored_keys = (user.prefs or {}).get("provider_keys") or {}
     for name in PROVIDER_NAMES:
         info = provider_status.get(name)
@@ -198,6 +205,12 @@ async def provider_availability(model_router: ModelRouter = Depends(get_router))
 def ollama_memory_state(user: User = Depends(get_current_user)):
     """Live state of the memory-aware local model loader (free RAM, thresholds,
     loaded/installed Olama models, recent unload events)."""
+    settings = get_settings()
+    if not (
+        settings.ollama_enabled
+        or (user.prefs or {}).get("ollama_enabled")
+    ):
+        return {"enabled": False, "connected": False}
     from app.services.ollama_memory import get_monitor
     return get_monitor().snapshot()
 

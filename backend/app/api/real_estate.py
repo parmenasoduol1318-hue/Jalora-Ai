@@ -10,18 +10,26 @@ from decimal import Decimal
 from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, get_current_user_for_asset, get_db
 from app.config import get_settings
-from app.errors import BadRequestError, ConflictError, ForbiddenError, JaloraError, NotFoundError
+from app.errors import (
+    BadRequestError,
+    ConflictError,
+    ForbiddenError,
+    JaloraError,
+    NotFoundError,
+    ServiceUnavailableError,
+)
 from app.models.document import Document
 from app.models.real_estate import (
     PropertyLead,
@@ -84,6 +92,32 @@ logger = logging.getLogger("jalora.real_estate")
 MoneyAmount = Annotated[Decimal, Field(max_digits=14, decimal_places=2)]
 
 
+def _validate_https_url(value: str | None) -> str | None:
+    if value is None or not value.strip():
+        return value
+    try:
+        parsed = urlsplit(value.strip())
+        valid = (
+            parsed.scheme.lower() == "https"
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.port != 0
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("Use a valid HTTPS URL approved by the property owner or provider.")
+    return value.strip()
+
+
+def _safe_https_url(value: str | None) -> str | None:
+    try:
+        return _validate_https_url(value)
+    except ValueError:
+        return None
+
+
 class ListingCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -127,8 +161,14 @@ class ListingCreate(BaseModel):
     media_urls: list[str] = Field(default_factory=list, max_length=100)
     source: str = Field(default="owner", max_length=64)
     source_url: str = Field(default="", max_length=1024)
+    jalora_transaction_authorized: bool = False
     organization_id: str | None = Field(default=None, max_length=32)
     assigned_agent_user_id: str | None = Field(default=None, max_length=32)
+
+    @field_validator("source_url")
+    @classmethod
+    def validate_source_url(cls, value: str) -> str:
+        return _validate_https_url(value) or ""
 
 
 class ListingUpdate(BaseModel):
@@ -172,7 +212,13 @@ class ListingUpdate(BaseModel):
     amenities: list[str] | None = Field(default=None, max_length=100)
     media_urls: list[str] | None = Field(default=None, max_length=100)
     source_url: str | None = Field(default=None, max_length=1024)
+    jalora_transaction_authorized: bool | None = None
     assigned_agent_user_id: str | None = Field(default=None, max_length=32)
+
+    @field_validator("source_url")
+    @classmethod
+    def validate_source_url(cls, value: str | None) -> str | None:
+        return _validate_https_url(value)
 
 
 class ListingTransition(BaseModel):
@@ -541,6 +587,10 @@ class NaturalLanguageSearch(BaseModel):
     message: str = Field(min_length=3, max_length=2000)
 
 
+class PublicPropertySearch(BaseModel):
+    query: str = Field(min_length=3, max_length=500)
+
+
 REAL_ESTATE_ROLES = {
     "consumer",
     "tenant",
@@ -590,6 +640,7 @@ class PropertySourceCreate(BaseModel):
     sync_frequency: Literal["manual", "hourly", "daily", "weekly"] = "manual"
     display_permissions: list[str] = Field(default_factory=list, max_length=20)
     contact_routing: Literal["jalora", "advertiser", "partner"] = "jalora"
+    jalora_transaction_authorized: bool = False
     attribution_rules: str = Field(default="", max_length=5000)
     update_policy: str = Field(default="", max_length=5000)
     deletion_policy: str = Field(default="", max_length=5000)
@@ -601,6 +652,11 @@ class PropertySourceImport(BaseModel):
     external_url: str = Field(default="", max_length=1024)
     listing: dict = Field(default_factory=dict)
     availability_status: Literal["confirmed", "unconfirmed", "reserved", "sold", "rented", "withdrawn"] = "unconfirmed"
+
+    @field_validator("external_url")
+    @classmethod
+    def validate_external_url(cls, value: str) -> str:
+        return _validate_https_url(value) or ""
 
 
 class ExternalPropertyEnquiryCreate(BaseModel):
@@ -1002,7 +1058,13 @@ def public_search_listings(
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
-    stmt = select(PropertyListing).where(PropertyListing.status == "active")
+    stmt = select(PropertyListing).where(
+        PropertyListing.status == "active",
+        or_(
+            PropertyListing.jalora_transaction_authorized.is_(True),
+            PropertyListing.source_url != "",
+        ),
+    )
     if q:
         term = f"%{q.strip()}%"
         stmt = stmt.where(or_(PropertyListing.title.ilike(term), PropertyListing.description.ilike(term),
@@ -1040,7 +1102,14 @@ def public_search_listings(
 @router.get("/public/listings/{listing_id}")
 def public_get_listing(listing_id: str, db: Session = Depends(get_db)):
     row = db.get(PropertyListing, listing_id)
-    if not row or row.status != "active":
+    if (
+        not row
+        or row.status != "active"
+        or (
+            not row.jalora_transaction_authorized
+            and not row.source_url
+        )
+    ):
         raise NotFoundError("This public listing is unavailable.", "PUBLIC_LISTING_NOT_FOUND")
     return {"success": True, "listing": _listing_out(row, include_private=False)}
 
@@ -1054,6 +1123,11 @@ def public_create_listing_enquiry(
     listing = db.get(PropertyListing, listing_id)
     if not listing or listing.status != "active":
         raise NotFoundError("This public listing is unavailable.", "PUBLIC_LISTING_NOT_FOUND")
+    if not listing.jalora_transaction_authorized:
+        raise ForbiddenError(
+            "The owner has not authorized Jalora to record enquiries for this listing. Use the owner's approved external listing link.",
+            "JALORA_TRANSACTION_NOT_AUTHORIZED",
+        )
     marker = f"[public-listing:{listing_id}]"
     existing = db.scalar(
         select(PropertyLead).where(
@@ -1067,6 +1141,11 @@ def public_create_listing_enquiry(
         raise ConflictError(
             "An enquiry for this property has already been recorded.",
             "DUPLICATE_PUBLIC_ENQUIRY",
+        )
+    if not payload.email.strip() and not payload.phone.strip():
+        raise BadRequestError(
+            "Provide an email address or phone number so the listing owner can respond.",
+            "ENQUIRY_CONTACT_REQUIRED",
         )
     lead = PropertyLead(
         owner_id=listing.user_id,
@@ -1149,8 +1228,22 @@ def discover_unified_results(
             "kind": "external_source",
             "record_id": row.id,
             "external_listing_id": row.external_listing_id,
-            "external_url": row.external_url,
-            "source": {"id": source.id, "name": source.name, "attribution": source.attribution_rules},
+            "external_url": (
+                _safe_https_url(row.external_url)
+                if source.contact_routing in {"advertiser", "partner"}
+                else None
+            ),
+            "source": {
+                "id": source.id,
+                "name": source.name,
+                "attribution": source.attribution_rules,
+                "contact_routing": source.contact_routing,
+                "jalora_transaction_authorized": bool(
+                    source.owner_user_id
+                    and source.contact_routing == "jalora"
+                    and source.jalora_transaction_authorized
+                ),
+            },
             "listing": dict(row.normalized_data or {}),
             "availability_status": row.availability_status,
             "freshness_status": row.freshness_status,
@@ -1199,6 +1292,8 @@ def list_property_sources(
         "last_successful_sync_at": row.last_successful_sync_at.isoformat() if row.last_successful_sync_at else None,
         "last_failure": row.last_failure,
         "attribution_rules": row.attribution_rules,
+        "contact_routing": row.contact_routing,
+        "jalora_transaction_authorized": row.jalora_transaction_authorized,
     } for row in rows]}
 
 
@@ -1212,6 +1307,11 @@ def create_property_source(
     org_id = active_organization_id(request, user)
     if org_id:
         require_membership(db, org_id, user, roles=MUTATION_ROLES)
+        if (
+            payload.jalora_transaction_authorized
+            or payload.contact_routing in {"advertiser", "partner"}
+        ):
+            require_membership(db, org_id, user, roles=MANAGEMENT_ROLES)
     slug = payload.slug.strip().lower()
     if db.scalar(select(PropertySource).where(PropertySource.slug == slug)):
         raise ConflictError("A property source with this slug already exists.", "PROPERTY_SOURCE_SLUG_EXISTS")
@@ -1226,6 +1326,7 @@ def create_property_source(
         sync_frequency=payload.sync_frequency,
         display_permissions=payload.display_permissions,
         contact_routing=payload.contact_routing,
+        jalora_transaction_authorized=payload.jalora_transaction_authorized,
         attribution_rules=payload.attribution_rules,
         update_policy=payload.update_policy,
         deletion_policy=payload.deletion_policy,
@@ -1239,6 +1340,8 @@ def create_property_source(
         "source_type": row.source_type, "connection_method": row.connection_method,
         "country_coverage": row.country_coverage, "status": row.status,
         "listing_count": row.listing_count,
+        "contact_routing": row.contact_routing,
+        "jalora_transaction_authorized": row.jalora_transaction_authorized,
     }}
 
 
@@ -1295,8 +1398,18 @@ def create_external_property_enquiry(
     source = db.get(PropertySource, record.source_id)
     if not source or "public" not in {str(item).lower() for item in (source.display_permissions or [])}:
         raise ForbiddenError("This source does not authorize public enquiries.", "EXTERNAL_ENQUIRY_NOT_AUTHORIZED")
+    if source.contact_routing != "jalora" or not source.jalora_transaction_authorized:
+        raise ForbiddenError(
+            "The provider has not authorized Jalora to record enquiries for this listing. Use the provider's approved listing link.",
+            "JALORA_TRANSACTION_NOT_AUTHORIZED",
+        )
     if not source.owner_user_id:
         raise ConflictError("This external source has no responsible Jalora owner.", "EXTERNAL_SOURCE_OWNER_MISSING")
+    if not payload.email.strip() and not payload.phone.strip():
+        raise BadRequestError(
+            "Provide an email address or phone number so the provider can respond.",
+            "ENQUIRY_CONTACT_REQUIRED",
+        )
     marker = f"[external-record:{record_id}]"
     existing = db.scalar(
         select(PropertyLead).where(
@@ -1331,6 +1444,7 @@ def create_external_property_enquiry(
             "external_delivery_confirmed": False,
             "source_id": source.id,
             "source_name": source.name,
+            "message": "Recorded in the provider's Jalora workspace; no external message was sent.",
         },
     }
 
@@ -1374,11 +1488,22 @@ def discover_external_results(
         results.append({
             "record_id": row.id,
             "external_listing_id": row.external_listing_id,
-            "external_url": row.external_url,
+            "external_url": (
+                _safe_https_url(row.external_url)
+                if source and source.contact_routing in {"advertiser", "partner"}
+                else None
+            ),
             "source": {
                 "id": source.id if source else row.source_id,
                 "name": source.name if source else "Unknown source",
                 "attribution": source.attribution_rules if source else "",
+                "contact_routing": source.contact_routing if source else "jalora",
+                "jalora_transaction_authorized": bool(
+                    source
+                    and source.owner_user_id
+                    and source.contact_routing == "jalora"
+                    and source.jalora_transaction_authorized
+                ),
             },
             "listing": normalized,
             "availability_status": row.availability_status,
@@ -1390,6 +1515,67 @@ def discover_external_results(
         })
     total = db.scalar(stmt.with_only_columns(func.count(PropertySourceRecord.id)).order_by(None)) or 0
     return {"success": True, "results": results, "total": total, "limit": limit, "offset": offset}
+
+
+@router.post("/discover/web-search")
+async def search_public_property_pages(
+    payload: PublicPropertySearch,
+    _user: User = Depends(get_current_user),
+):
+    """Compatibility endpoint for clients that submit a JSON search request."""
+    return await _search_public_property_pages(payload.query)
+
+
+@router.get("/discover/web-search")
+async def search_public_property_pages_get(
+    query: str = Query(min_length=3, max_length=500),
+    _user: User = Depends(get_current_user),
+):
+    """Search public web pages for property listings; results remain external."""
+    return await _search_public_property_pages(query)
+
+
+async def _search_public_property_pages(query: str) -> dict:
+    query = " ".join(query.split())
+    if not query:
+        raise BadRequestError("Enter a property description to search online.", "EMPTY_QUERY")
+    from app.services import search_service
+
+    try:
+        matches = await search_service.search(
+            f"property listing real estate {query}",
+            max_results=20,
+        )
+    except search_service.SearchError as exc:
+        logger.warning("public property search failed (%s)", exc.code)
+        raise ServiceUnavailableError(
+            "Online property search is temporarily unavailable. Try again later.",
+            "PROPERTY_WEB_SEARCH_UNAVAILABLE",
+        ) from exc
+
+    results = []
+    for match in matches:
+        url = _safe_https_url(match.url if isinstance(match.url, str) else None)
+        if not url:
+            continue
+        hostname = (urlsplit(url).hostname or "").lower()
+        results.append({
+            "title": match.title.strip()[:500] or "Property search result",
+            "url": url,
+            "domain": hostname.removeprefix("www."),
+            "description": match.snippet.strip()[:4000],
+        })
+    return {
+        "success": True,
+        "query": query,
+        "results": results,
+        "total": len(results),
+        "source": "public_web_search",
+        "disclaimer": (
+            "These are a limited set of public search-index results, not every online listing or Jalora listings. "
+            "Details and availability may be outdated; verify them on the source website."
+        ),
+    }
 
 
 @router.get("/discover/sources/{source_id}/sync-runs")
@@ -1693,6 +1879,7 @@ def list_property_development_units(
 
 
 def _listing_out(row: PropertyListing, *, include_private: bool = True) -> dict:
+    approved_external_url = _safe_https_url(row.source_url)
     result = {
         "id": row.id,
         "title": row.title,
@@ -1732,10 +1919,20 @@ def _listing_out(row: PropertyListing, *, include_private: bool = True) -> dict:
         "amenities": row.amenities or [],
         "media_urls": row.media_urls or [],
         "source": row.source,
+        "jalora_transaction_authorized": row.jalora_transaction_authorized,
+        "transaction_route": (
+            "jalora"
+            if row.jalora_transaction_authorized
+            else "external"
+            if approved_external_url
+            else "unavailable"
+        ),
         "assigned_agent_user_id": row.assigned_agent_user_id,
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
+    if not row.jalora_transaction_authorized and approved_external_url:
+        result["external_transaction_url"] = approved_external_url
     if include_private:
         result.update({
             "user_id": row.user_id,
@@ -1743,7 +1940,7 @@ def _listing_out(row: PropertyListing, *, include_private: bool = True) -> dict:
             "address": row.address,
             "latitude": row.latitude,
             "longitude": row.longitude,
-            "source_url": row.source_url,
+            "source_url": approved_external_url or "",
         })
     return result
 
@@ -2109,6 +2306,8 @@ def create_listing(payload: ListingCreate, request: Request,
     organization_id = data.pop("organization_id", None) or active_organization_id(request, user)
     if organization_id:
         require_membership(db, organization_id, user, roles=MUTATION_ROLES)
+        if data.get("jalora_transaction_authorized") or data.get("source_url"):
+            require_membership(db, organization_id, user, roles=MANAGEMENT_ROLES)
     assigned_agent_id = data.get("assigned_agent_user_id")
     if organization_id and assigned_agent_id:
         if membership(db, organization_id, assigned_agent_id) is None:
@@ -2353,6 +2552,15 @@ def transition_listing(
         raise BadRequestError(
             f"Listing cannot transition from {row.status} to {next_status}.",
             "INVALID_LISTING_TRANSITION",
+        )
+    if (
+        next_status == "active"
+        and not row.jalora_transaction_authorized
+        and not row.source_url
+    ):
+        raise BadRequestError(
+            "Before publishing, either authorize Jalora to handle enquiries, viewings and offers, or provide the owner's approved HTTPS listing URL.",
+            "LISTING_TRANSACTION_ROUTE_REQUIRED",
         )
 
     is_review_decision = row.status == "pending_review" and next_status in {"approved", "rejected"}
@@ -5546,11 +5754,26 @@ def update_listing(listing_id: str, payload: ListingUpdate,
         require_membership(db, row.organization_id, user, roles=MUTATION_ROLES)
     elif row.user_id != user.id:
         raise ForbiddenError("Only the listing owner can update it.", "NOT_LISTING_OWNER")
+    updates = payload.model_dump(exclude_unset=True)
+    if row.organization_id and (
+        "jalora_transaction_authorized" in updates or "source_url" in updates
+    ):
+        require_membership(db, row.organization_id, user, roles=MANAGEMENT_ROLES)
+    if row.status == "active":
+        authorized = updates.get(
+            "jalora_transaction_authorized", row.jalora_transaction_authorized
+        )
+        approved_url = updates.get("source_url", row.source_url)
+        if not authorized and not approved_url:
+            raise BadRequestError(
+                "An active listing must keep Jalora authorization enabled or have an owner's approved HTTPS listing URL.",
+                "LISTING_TRANSACTION_ROUTE_REQUIRED",
+            )
     assigned_agent_id = payload.assigned_agent_user_id
     if row.organization_id and assigned_agent_id:
         if membership(db, row.organization_id, assigned_agent_id) is None:
             raise ForbiddenError("The assigned agent must be an organization member.", "AGENT_NOT_ORGANIZATION_MEMBER")
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    for key, value in updates.items():
         setattr(row, key, value.upper() if key in {"country", "currency"} and value else value)
     db.commit()
     db.refresh(row)
@@ -5597,7 +5820,16 @@ def create_lead(payload: LeadCreate, request: Request,
             if listing.organization_id
             else None
         )
-        public_enquiry = listing.status == "active" and listing_member is None
+        public_enquiry = (
+            listing.status == "active"
+            and listing.user_id != user.id
+            and listing_member is None
+        )
+        if public_enquiry and not listing.jalora_transaction_authorized:
+            raise ForbiddenError(
+                "The owner has not authorized Jalora to record enquiries for this listing. Use the owner's approved external listing link.",
+                "JALORA_TRANSACTION_NOT_AUTHORIZED",
+            )
         if listing.status != "active" and listing.user_id != user.id and listing_member is None:
             raise ForbiddenError("This listing is not publicly available.", "LISTING_NOT_PUBLIC")
         owner_id = listing.user_id
@@ -5912,6 +6144,21 @@ def create_viewing(payload: ViewingCreate, request: Request,
             require_membership(db, listing.organization_id, user, roles=MUTATION_ROLES)
         else:
             raise ForbiddenError("This listing is not publicly available.", "LISTING_NOT_PUBLIC")
+    listing_member = (
+        membership(db, listing.organization_id, user.id)
+        if listing.organization_id
+        else None
+    )
+    if (
+        listing.status == "active"
+        and listing.user_id != user.id
+        and listing_member is None
+        and not listing.jalora_transaction_authorized
+    ):
+        raise ForbiddenError(
+            "The owner has not authorized Jalora to record viewing requests for this listing. Use the owner's approved external listing link.",
+            "JALORA_TRANSACTION_NOT_AUTHORIZED",
+        )
     lead: PropertyLead | None = None
     if payload.lead_id:
         lead = db.get(PropertyLead, payload.lead_id)

@@ -1,29 +1,52 @@
 """Alembic migration lifecycle: upgrade, legacy adoption (stamp), round-trip."""
+
 from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
 
-from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import Float, Numeric, inspect, text
 
+from alembic import command
 from app.database.base import Base
 from app.database.session import SessionLocal, engine, init_db
 from app.models.real_estate import PropertyListing, PropertyOffer
-from app.models.user import User
+from app.models.user import User, new_id, utcnow
 
 CFG = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
-MODEL_TABLES = {"users", "conversations", "messages", "memories", "documents",
-                "idea_projects",
-                "document_chunks", "agent_runs", "approvals", "activity_logs",
-                "refresh_tokens", "feedback", "workflow_patterns", "tasks",
-                "task_steps", "task_step_attempts", "approval_revisions",
-                "schedule_occurrences", "scheduler_leases",
-                "property_deals", "property_deal_history",
-                "property_deal_documents", "property_deal_document_history",
-                "property_expenses", "property_expense_history"}
+MODEL_TABLES = {
+    "users",
+    "conversations",
+    "messages",
+    "memories",
+    "documents",
+    "idea_projects",
+    "idea_project_members",
+    "idea_project_invitations",
+    "idea_project_events",
+    "idea_project_versions",
+    "document_chunks",
+    "agent_runs",
+    "approvals",
+    "activity_logs",
+    "refresh_tokens",
+    "feedback",
+    "workflow_patterns",
+    "tasks",
+    "task_steps",
+    "task_step_attempts",
+    "approval_revisions",
+    "schedule_occurrences",
+    "scheduler_leases",
+    "property_deals",
+    "property_deal_history",
+    "property_deal_documents",
+    "property_deal_document_history",
+    "property_expenses",
+    "property_expense_history",
+}
 
 
 def _tables() -> set[str]:
@@ -44,8 +67,26 @@ def test_upgrade_on_empty_db_creates_full_schema():
     tables = _tables()
     assert MODEL_TABLES <= tables, tables
     assert "alembic_version" in tables
+    project_columns = {
+        column["name"] for column in inspect(engine).get_columns("idea_projects")
+    }
+    assert {
+        "project_type",
+        "status",
+        "objective",
+        "success_criteria",
+        "resources",
+        "current_milestone",
+        "revision",
+    } <= project_columns
+    assert "idea_project_id" in {
+        column["name"] for column in inspect(engine).get_columns("tasks")
+    }
     columns = {
-        table: {column["name"]: column["type"] for column in inspect(engine).get_columns(table)}
+        table: {
+            column["name"]: column["type"]
+            for column in inspect(engine).get_columns(table)
+        }
         for table in (
             "property_listings",
             "property_offers",
@@ -55,6 +96,7 @@ def test_upgrade_on_empty_db_creates_full_schema():
             "property_rent_records",
             "property_maintenance_requests",
             "property_development_units",
+            "property_sources",
         )
     }
     for table, column in (
@@ -70,6 +112,8 @@ def test_upgrade_on_empty_db_creates_full_schema():
         assert isinstance(columns[table][column], Numeric)
         assert columns[table][column].precision == 14
         assert columns[table][column].scale == 2
+    assert "jalora_transaction_authorized" in columns["property_listings"]
+    assert "jalora_transaction_authorized" in columns["property_sources"]
 
 
 def test_migration_graph_has_one_head():
@@ -124,11 +168,22 @@ def test_money_migration_refuses_values_that_would_round():
             owner = User(email="money-migration@test.invalid", password_hash="unused")
             db.add(owner)
             db.flush()
-            db.add(PropertyListing(
-                user_id=owner.id,
-                title="Legacy fractional-cent listing",
-                price=Decimal("1.234"),
-            ))
+            now = utcnow()
+            db.execute(
+                text(
+                    "INSERT INTO property_listings "
+                    "(id, user_id, title, price, created_at, updated_at) "
+                    "VALUES (:id, :user_id, :title, :price, :created_at, :updated_at)"
+                ),
+                {
+                    "id": new_id(),
+                    "user_id": owner.id,
+                    "title": "Legacy fractional-cent listing",
+                    "price": 1.234,
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            )
             db.commit()
 
         try:
@@ -140,7 +195,9 @@ def test_money_migration_refuses_values_that_would_round():
             raise AssertionError("fractional-cent legacy values must block migration")
 
         with engine.connect() as conn:
-            version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            version = conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar()
             price_type = {
                 column["name"]: column["type"]
                 for column in inspect(conn).get_columns("property_listings")
@@ -160,22 +217,31 @@ def test_money_migration_preserves_populated_listing_and_offer_rows():
             owner = User(email="money-success@test.invalid", password_hash="unused")
             db.add(owner)
             db.flush()
-            listing = PropertyListing(
-                user_id=owner.id,
-                title="Legacy exact-cent listing",
-                price=Decimal("1234.56"),
+            listing_id = new_id()
+            now = utcnow()
+            db.execute(
+                text(
+                    "INSERT INTO property_listings "
+                    "(id, user_id, title, price, created_at, updated_at) "
+                    "VALUES (:id, :user_id, :title, :price, :created_at, :updated_at)"
+                ),
+                {
+                    "id": listing_id,
+                    "user_id": owner.id,
+                    "title": "Legacy exact-cent listing",
+                    "price": 1234.56,
+                    "created_at": now,
+                    "updated_at": now,
+                },
             )
-            db.add(listing)
-            db.flush()
             offer = PropertyOffer(
                 owner_id=owner.id,
-                listing_id=listing.id,
+                listing_id=listing_id,
                 buyer_name="Test Buyer",
                 amount=Decimal("1200.01"),
             )
             db.add(offer)
             db.commit()
-            listing_id = listing.id
             offer_id = offer.id
 
         command.upgrade(CFG, "head")

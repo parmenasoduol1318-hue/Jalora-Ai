@@ -20,6 +20,9 @@ class Task(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     user_id: Mapped[str] = mapped_column(String(32), ForeignKey("users.id"), index=True)
+    idea_project_id: Mapped[str | None] = mapped_column(
+        String(32), ForeignKey("idea_projects.id"), nullable=True, index=True
+    )
     conversation_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
     goal: Mapped[str] = mapped_column(Text, default="")

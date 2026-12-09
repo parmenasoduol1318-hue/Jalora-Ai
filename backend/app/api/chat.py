@@ -71,6 +71,8 @@ async def chat(
         status_code = {
             "MODEL_NOT_CONFIGURED": 503,
             "NOT_FOUND": 404,
+            "FORBIDDEN": 403,
+            "PROJECT_EDIT_REQUIRED": 403,
             "DOCUMENT_NOT_READY": 400,
         }.get(outcome.error.get("code", ""), 502)
         raise JaloraError(status_code, outcome.error["code"], outcome.error["details"])

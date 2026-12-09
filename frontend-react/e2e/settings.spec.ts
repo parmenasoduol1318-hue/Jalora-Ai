@@ -151,4 +151,43 @@ test.describe('Account settings', () => {
       authenticatedPage.getByText(/Automatic routing tries configured cloud providers first/),
     ).toBeVisible();
   });
+
+  test('keeps Ollama disconnected until the user explicitly connects it', async ({
+    authenticatedPage,
+  }) => {
+    await authenticatedPage.locator('.sidebar .nav-item[data-view="settings"]').click();
+    const ollamaRow = authenticatedPage
+    .locator('.provider-row')
+    .filter({ hasText: 'ollama' });
+    await expect(ollamaRow.getByRole('button', { name: 'Connect' })).toBeVisible();
+
+    const connected = authenticatedPage.waitForResponse((response) =>
+    response.url().endsWith('/api/settings')
+    && response.request().method() === 'PATCH',
+    );
+    await ollamaRow.getByRole('button', { name: 'Connect' }).click();
+    expect((await connected).ok()).toBe(true);
+    await expect(ollamaRow.getByRole('button', { name: 'Disconnect' })).toBeVisible();
+
+    const disconnected = authenticatedPage.waitForResponse((response) =>
+    response.url().endsWith('/api/settings')
+    && response.request().method() === 'PATCH',
+    );
+    await ollamaRow.getByRole('button', { name: 'Disconnect' }).click();
+    expect((await disconnected).ok()).toBe(true);
+    await expect(ollamaRow.getByRole('button', { name: 'Connect' })).toBeVisible();
+  });
+
+  test('settings section navigation jumps to the real configuration controls', async ({
+    authenticatedPage,
+  }) => {
+    await authenticatedPage.locator('.sidebar .nav-item[data-view="settings"]').click();
+    const settingsNav = authenticatedPage.getByRole('navigation', {
+      name: /settings sections/i,
+    });
+    await expect(settingsNav.getByRole('link')).toHaveCount(9);
+    await settingsNav.getByRole('link', { name: 'Appearance' }).click();
+    await expect(authenticatedPage.locator('#settings-appearance')).toBeInViewport();
+    await expect(authenticatedPage).toHaveURL(/#settings-appearance$/);
+  });
 });

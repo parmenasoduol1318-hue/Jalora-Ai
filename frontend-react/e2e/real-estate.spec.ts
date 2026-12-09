@@ -171,7 +171,14 @@ test('agency staff records a property lead, viewing, offer, and follow-up', asyn
   await crm.getByRole('button', { name: 'Add Lead' }).click();
   await expect(crm.getByText(leadName, { exact: true })).toBeVisible();
   await crm.getByLabel(`Stage for ${leadName}`).selectOption('qualified');
+  const stageUpdateResponse = authenticatedPage.waitForResponse((response) =>
+    response.url().includes('/api/real-estate/leads/')
+    && response.request().method() === 'PATCH',
+  );
   await crm.getByRole('button', { name: 'Save stage' }).click();
+  const savedStageResponse = await stageUpdateResponse;
+  expect(savedStageResponse.status()).toBe(200);
+  expect((await savedStageResponse.json()).lead.stage).toBe('qualified');
   await expect(crm.getByLabel(`Stage for ${leadName}`)).toHaveValue('qualified');
   const updatedLead = await request.get('/api/real-estate/leads', {
     headers: { Authorization: `Bearer ${agentToken}` },
@@ -703,6 +710,7 @@ test('public seeker submits an enquiry and requests a viewing from a published l
       city: 'Nairobi',
       listing_type: 'rent',
       price: 50000,
+      jalora_transaction_authorized: true,
     },
   });
   expect(listingResponse.status()).toBe(201);
@@ -714,6 +722,34 @@ test('public seeker submits an enquiry and requests a viewing from a published l
   ] as const) {
     const transition = await request.post(
       `/api/real-estate/listings/${listingId}/transition`,
+      { headers: ownerHeaders, data: { status, note } },
+    );
+    expect(transition.status()).toBe(200);
+  }
+
+  const externalTitle = `E2E Owner Platform Property ${stamp}`;
+  const approvedPlatformUrl = 'https://owner-approved.example/listings/e2e-property';
+  const externalListingResponse = await request.post('/api/real-estate/listings', {
+    headers: ownerHeaders,
+    data: {
+      title: externalTitle,
+      organization_id: organization.id,
+      city: 'Nairobi',
+      listing_type: 'rent',
+      price: 60000,
+      source_url: approvedPlatformUrl,
+      jalora_transaction_authorized: false,
+    },
+  });
+  expect(externalListingResponse.status()).toBe(201);
+  const externalListingId = (await externalListingResponse.json()).listing.id as string;
+  for (const [status, note] of [
+    ['pending_review', 'Submitting the external-route acceptance listing.'],
+    ['approved', 'Reviewed the external-route acceptance listing.'],
+    ['active', 'Publishing the external-route acceptance listing.'],
+  ] as const) {
+    const transition = await request.post(
+      `/api/real-estate/listings/${externalListingId}/transition`,
       { headers: ownerHeaders, data: { status, note } },
     );
     expect(transition.status()).toBe(200);
@@ -763,6 +799,23 @@ test('public seeker submits an enquiry and requests a viewing from a published l
   });
   expect(registration.status()).toBe(201);
   const seekerToken = (await registration.json()).access_token as string;
+  const seekerHeaders = { Authorization: `Bearer ${seekerToken}` };
+  const seekerListings = await request.get('/api/real-estate/listings', {
+    headers: seekerHeaders,
+    params: { q: `E2E Public Seeker Property ${stamp}` },
+  });
+  expect(seekerListings.status()).toBe(200);
+  expect((await seekerListings.json()).listings.some(
+    (listing: { id: string }) => listing.id === listingId,
+  )).toBe(true);
+  const externalListings = await request.get('/api/real-estate/listings', {
+    headers: seekerHeaders,
+    params: { q: externalTitle },
+  });
+  expect(externalListings.status()).toBe(200);
+  expect((await externalListings.json()).listings.some(
+    (listing: { id: string }) => listing.id === externalListingId,
+  )).toBe(true);
 
   await authenticatedPage.goto('about:blank');
   await authenticatedPage.addInitScript(
@@ -786,6 +839,9 @@ test('public seeker submits an enquiry and requests a viewing from a published l
     `E2E Public Seeker Property ${stamp}`,
   );
   await discover.getByRole('button', { name: 'Search', exact: true }).click();
+  await expect(discover.getByText('Loading listings...')).toBeHidden({
+    timeout: 30_000,
+  });
   const property = discover.locator('.re-property-card').filter({
     hasText: `E2E Public Seeker Property ${stamp}`,
   });
@@ -811,7 +867,31 @@ test('public seeker submits an enquiry and requests a viewing from a published l
   ).toISOString().slice(0, 16);
   await details.getByLabel('Requested viewing time').fill(localViewingAt);
   await details.getByRole('button', { name: 'Request viewing' }).click();
-  await expect(authenticatedPage.getByText('Viewing request sent')).toBeVisible();
+  await expect(authenticatedPage.getByText(
+    'Viewing request recorded; owner notification is not confirmed.',
+  )).toBeVisible();
+
+  await details.getByRole('button', { name: 'Close property details' }).click();
+  await discover.getByLabel('Search property name or description').fill(externalTitle);
+  await discover.getByRole('button', { name: 'Search', exact: true }).click();
+  await expect(discover.getByText('Loading listings...')).toBeHidden({
+    timeout: 30_000,
+  });
+  const externalProperty = discover.locator('.re-property-card').filter({
+    hasText: externalTitle,
+  });
+  await expect(externalProperty).toBeVisible();
+  await externalProperty.getByRole('button', { name: 'View details' }).click();
+  const externalDetails = authenticatedPage.getByRole('dialog', { name: externalTitle });
+  await expect(externalDetails.getByRole('link', {
+    name: 'Open owner-approved platform',
+  })).toHaveAttribute('href', approvedPlatformUrl);
+  await expect(externalDetails.getByRole('heading', {
+    name: 'Continue with the owner-approved platform',
+  })).toBeVisible();
+  await expect(externalDetails.getByRole('heading', {
+    name: 'Enquire through Jalora',
+  })).toHaveCount(0);
 
   const ownerLeads = await request.get('/api/real-estate/leads', {
     headers: ownerHeaders,

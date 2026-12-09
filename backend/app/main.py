@@ -62,7 +62,7 @@ def create_app() -> FastAPI:
         # Memory-aware Ollama monitor: refreshes the model/RAM snapshot and
         # unloads heavy local models when free RAM is running low (skipped in
         # tests where local Ollama is normally absent).
-        if settings.env.lower() != "test":
+        if settings.env.lower() != "test" and settings.ollama_enabled:
             get_ollama_monitor().start()
         init_tracing(settings)
         startup_warnings.clear()

@@ -1,7 +1,13 @@
 from app.models.user import User
 from app.models.refresh_token import PasswordResetToken, RefreshToken
 from app.models.conversation import Conversation, Message
-from app.models.idea_project import IdeaProject
+from app.models.idea_project import (
+    IdeaProject,
+    IdeaProjectEvent,
+    IdeaProjectInvitation,
+    IdeaProjectMember,
+    IdeaProjectVersion,
+)
 from app.models.memory import Memory
 from app.models.document import Document, DocumentChunk
 from app.models.agent import AgentRun, Approval, ActivityLog
@@ -101,6 +107,10 @@ __all__ = [
     "Conversation",
     "Message",
     "IdeaProject",
+    "IdeaProjectEvent",
+    "IdeaProjectInvitation",
+    "IdeaProjectMember",
+    "IdeaProjectVersion",
     "Memory",
     "Document",
     "DocumentChunk",

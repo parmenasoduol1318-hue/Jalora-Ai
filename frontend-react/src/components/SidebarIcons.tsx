@@ -34,6 +34,7 @@ export const navIcons: {
   chat: NavIcon;
   recents: NavIcon;
   dashboard: NavIcon;
+  discover: NavIcon;
   tasks: NavIcon;
   schedules: NavIcon;
   calendar: NavIcon;
@@ -56,6 +57,8 @@ export const navIcons: {
   recents: Icon(<><path d="M12 8v4l3 3M5.5 12a9 9 0 1 1 18 0 9 9 0 0 1-18 0z" /></>),
 
   dashboard: Icon(<><rect x="3" y="3" width="8" height="8" rx="1" /><rect x="13" y="3" width="8" height="5" rx="1" /><rect x="13" y="10" width="8" height="11" rx="1" /><rect x="3" y="13" width="8" height="8" rx="1" /><rect x="3" y="8" width="6" height="6" /><rect x="15" y="15" width="6" height="6" /></>),
+
+  discover: Icon(<><circle cx="10.8" cy="10.8" r="7.2" /><path d="m16.2 16.2 4.3 4.3M8 10.8h5.6M10.8 8v5.6" /></>),
 
   tasks: Icon(<><rect x="3" y="4" width="18" height="17" rx="2" /><path d="M8 2v4M16 2v4M7 12l-1 1-3 3" /></>),
 

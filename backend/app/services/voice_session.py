@@ -59,6 +59,7 @@ from app.services.tool_preflight import validate_tool_arguments
 from app.services.voice_providers import (
     STTChain,
     TTSChain,
+    VoiceProviderError,
     build_stt,
     build_tts,
     float32_to_pcm16,
@@ -179,6 +180,7 @@ class VoiceSession:
         pending_approval: dict[str, Any] | None = None,
         llm_provider: str | None = None,
         local_model_only: bool = False,
+        ollama_enabled: bool = False,
         autonomy: int = 2,
         tool_policies: dict[str, str] | None = None,
         kind: str = "inapp",
@@ -200,6 +202,7 @@ class VoiceSession:
         self._settings = settings
         self._llm_provider = llm_provider
         self._local_model_only = local_model_only
+        self._ollama_enabled = ollama_enabled
 
         self._messages: list[BaseMessage] = [
             SystemMessage(content=self._system_prompt())
@@ -296,6 +299,7 @@ class VoiceSession:
             router=router, pending_approval=pending_approval,
             llm_provider=llm_provider, autonomy=autonomy,
             local_model_only=bool(preferences.get("local_model_only", False)),
+            ollama_enabled=bool(preferences.get("ollama_enabled", False)),
             tool_policies=tool_policies, kind=kind,
         )
 
@@ -422,7 +426,7 @@ class VoiceSession:
         elif kind == "text":         # typed fallback / testing
             text = (msg.get("text") or "").strip()
             if text:
-                await self._respond_to_user(text)
+                await self._respond_with_turn_status(text)
         elif kind == "confirm":
             await self.decide_pending_approval(
                 bool(msg.get("yes")),
@@ -462,12 +466,34 @@ class VoiceSession:
         if len(audio) < 2 * MIN_SPEECH_MS * self._sample_rate // 1000:
             return
         async with self._processing:
-            text, provider = await self._stt.transcribe(audio, self._sample_rate)
-            text = (text or "").strip()
-            if not text:
-                await self._emit({"type": "stt_empty", "provider": provider})
-                return
+            await self._emit({"type": "turn_status", "status": "processing"})
+            try:
+                try:
+                    text, provider = await self._stt.transcribe(
+                        audio, self._sample_rate,
+                    )
+                except VoiceProviderError as exc:
+                    logger.warning("speech recognition failed: %s", exc.code)
+                    await self._emit({
+                        "type": "stt_error",
+                        "code": exc.code,
+                        "detail": "Speech recognition is unavailable. Try again or use browser speech input.",
+                    })
+                    return
+                text = (text or "").strip()
+                if not text:
+                    await self._emit({"type": "stt_empty", "provider": provider})
+                    return
+                await self._respond_to_user(text)
+            finally:
+                await self._emit({"type": "turn_status", "status": "listening"})
+
+    async def _respond_with_turn_status(self, text: str) -> None:
+        await self._emit({"type": "turn_status", "status": "processing"})
+        try:
             await self._respond_to_user(text)
+        finally:
+            await self._emit({"type": "turn_status", "status": "listening"})
 
     async def _respond_to_user(self, text: str) -> None:
         if self._router is not None:
@@ -924,12 +950,20 @@ class VoiceSession:
         if local_model_only:
             provider_override = None
             model_override = None
-        chain = router.route_chain(
-            provider_override=provider_override,
-            ollama_first=True,
-            model_override=model_override,
-            require_private=local_model_only,
+        from app.services.provider_extensions import set_active_user_providers
+
+        set_active_user_providers(
+            {"ollama"} if self._ollama_enabled else set()
         )
+        try:
+            chain = router.route_chain(
+                provider_override=provider_override,
+                ollama_first=True,
+                model_override=model_override,
+                require_private=local_model_only,
+            )
+        finally:
+            set_active_user_providers(set())
         chain = await self._within_memory_budget(chain)
         names = voice_tool_names()
         tools = [s.tool for s in registry.all() if s.name in names]
@@ -990,12 +1024,20 @@ class VoiceSession:
         if local_model_only:
             provider_override = None
             model_override = None
-        chain = router.route_chain(
-            provider_override=provider_override,
-            ollama_first=True,
-            model_override=model_override,
-            require_private=local_model_only,
+        from app.services.provider_extensions import set_active_user_providers
+
+        set_active_user_providers(
+            {"ollama"} if self._ollama_enabled else set()
         )
+        try:
+            chain = router.route_chain(
+                provider_override=provider_override,
+                ollama_first=True,
+                model_override=model_override,
+                require_private=local_model_only,
+            )
+        finally:
+            set_active_user_providers(set())
         chain = await self._within_memory_budget(chain)
         names = voice_tool_names()
         tools = [s.tool for s in registry.all() if s.name in names]

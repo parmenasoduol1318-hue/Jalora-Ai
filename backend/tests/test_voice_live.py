@@ -22,7 +22,13 @@ from app.models.call import Call
 from app.models.conversation import Conversation, Message
 from app.models.user import User
 from app.services.model_router import TaskRoute
-from app.services.voice_providers import MockSTT, MockTTS, STTChain, TTSChain
+from app.services.voice_providers import (
+    MockSTT,
+    MockTTS,
+    STTChain,
+    TTSChain,
+    VoiceProviderError,
+)
 from app.services.voice_session import (
     ENERGY_RMS,
     SILENCE_MS,
@@ -111,6 +117,33 @@ def test_mock_roundtrip_transcript_and_audio(client, auth_headers, monkeypatch):
         assert "in-app" in (call.summary or "")
         assert any(t["role"] == "user" for t in (call.transcript or []))
         assert any(t["role"] == "agent" for t in (call.transcript or []))
+
+
+def test_stt_provider_error_is_reported_without_ending_the_call(client, auth_headers):
+    auth_headers()
+    user_id = _first_user_id()
+    session, events = _session(user_id)
+
+    class FailingSTT(MockSTT):
+        async def transcribe(self, pcm16: bytes, sample_rate: int) -> str:
+            raise VoiceProviderError("STT_FAILED", "provider failed")
+
+    session._stt = STTChain([FailingSTT()])
+
+    async def run() -> None:
+        await session.start()
+        await session.handle_audio(_loud(1000))
+        await session.handle_audio(bytes(2 * 16000))
+        await session.close("hangup")
+
+    asyncio.run(run())
+
+    assert any(event["type"] == "stt_error" for event in events)
+    statuses = [
+        event["status"] for event in events if event["type"] == "turn_status"
+    ]
+    assert statuses == ["processing", "listening"]
+    assert events[-1]["type"] == "ended"
 
 
 def test_voice_turns_are_persisted_in_the_bound_conversation(client, auth_headers, monkeypatch):
@@ -975,9 +1008,12 @@ def test_voice_streams_tokens_into_audio(client, auth_headers, monkeypatch):
     tokens = [i for i, t in enumerate(types) if t == "token"]
     assert tokens, types
     assert bi < tokens[-1]                  # speech begins before the last token lands
-    assert events[-1]["type"] == "agent"
-    assert events[-1].get("streamed") is True
-    assert events[-1]["text"] == "hello world!"
+    assert events[-1]["type"] == "turn_status"
+    assert events[-1]["status"] == "listening"
+    agent_events = [event for event in events if event["type"] == "agent"]
+    assert agent_events
+    assert agent_events[-1].get("streamed") is True
+    assert agent_events[-1]["text"] == "hello world!"
 
 
 

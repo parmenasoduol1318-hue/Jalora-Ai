@@ -201,6 +201,27 @@ export function SettingsView({
     if (ok) await load();
   };
 
+  const toggleOllama = async (enabled: boolean) => {
+    const saved = await patchSettings(
+      {
+        ollama_enabled: enabled,
+        disabled_providers: enabled
+          ? (settings?.disabled_providers ?? []).filter((name) => name !== "ollama")
+          : Array.from(new Set([...(settings?.disabled_providers ?? []), "ollama"])),
+        ...(!enabled && settings?.preferred_provider === "ollama"
+          ? { preferred_provider: "auto" as const, model_name: null }
+          : {}),
+      },
+      enabled ? t("providerReconnected") : t("providerDisconnected"),
+    );
+    if (saved) await load();
+  };
+
+  const ollamaConnected = Boolean(
+    !providers.ollama?.disabled
+      && (settings?.ollama_enabled || providers.ollama?.configured),
+  );
+
   /* Save a per-user API key via the encrypted store. */
   const connectProviderKey = async (provider: string) => {
     const key = apiKeyInput.trim();
@@ -343,8 +364,21 @@ export function SettingsView({
       <div className="view-header">
         <h2>{t("settingsTitle")}</h2>
       </div>
-      <div className="panel">
-        <h3>{t("providers")}</h3>
+      <div className="settings-layout">
+        <nav className="settings-nav" aria-label={t("settingsSections")}>
+          <a href="#settings-providers">{t("providers")}</a>
+          <a href="#settings-autonomy">{t("autonomy")}</a>
+          <a href="#settings-tools">{t("toolsTitle")}</a>
+          <a href="#settings-voice">{t("voiceTitle")}</a>
+          <a href="#settings-language">{t("language")}</a>
+          <a href="#settings-preferences">{t("preferencesTitle")}</a>
+          <a href="#settings-appearance">{t("appearanceTitle")}</a>
+          <a href="#settings-notifications">{t("notificationsSettings")}</a>
+          <a href="#settings-privacy">{t("privacyTitle")}</a>
+        </nav>
+        <div className="settings-main">
+        <div className="panel settings-panel">
+        <h3 id="settings-providers">{t("providers")}</h3>
         <div className="provider-list">
           {Object.entries(providers).map(([name, info]) => (
             <div key={name} className="provider-row">
@@ -361,7 +395,7 @@ export function SettingsView({
                 const localOnly = info.local_only || name === "ollama" || name === "lmstudio";
                 return (
                   <span className={`badge ${usable ? "ok" : info.disabled ? "warn" : ""}`}>
-                    {localOnly && !info.disabled
+                    {localOnly && usable
                       ? t("localOnly")
                       : usable
                       ? t("configured")
@@ -376,6 +410,17 @@ export function SettingsView({
               {info.keyless && KEYLESS_PROVIDERS.has(name) && name === "jan" ? (
                 <button className="btn small" onClick={() => openDashboard(name)}>
                   {t("openDashboard")}
+                </button>
+              ) : null}
+
+              {name === "ollama" ? (
+                <button
+                  className={`btn small ${ollamaConnected ? "danger" : "primary"}`}
+                  onClick={() => void toggleOllama(!ollamaConnected)}
+                >
+                  {ollamaConnected
+                    ? t("disconnectProvider")
+                    : t("connectProvider")}
                 </button>
               ) : null}
 
@@ -474,7 +519,7 @@ export function SettingsView({
           </div>
         </div>
 
-        <h3>{t("autonomy")}</h3>
+        <h3 id="settings-autonomy">{t("autonomy")}</h3>
         <div className="field">
           <select
             id="autonomy-select"
@@ -513,7 +558,7 @@ export function SettingsView({
             ))}
         </div>
 
-        <h3>{t("toolsTitle")}</h3>
+        <h3 id="settings-tools">{t("toolsTitle")}</h3>
         <div className="tool-list">
           {settings?.tools.map((tool) => (
             <span
@@ -526,7 +571,7 @@ export function SettingsView({
           ))}
         </div>
 
-        <h3>{t("voiceTitle")}</h3>
+        <h3 id="settings-voice">{t("voiceTitle")}</h3>
         <div className="provider-list">
           <div className="provider-row">
             <div>
@@ -572,7 +617,7 @@ export function SettingsView({
           </div>
         </div>
 
-        <h3>{t("language")}</h3>
+        <h3 id="settings-language">{t("language")}</h3>
         <div className="row gap">
           <button
             className={`btn small ${locale === "en" ? "primary" : ""}`}
@@ -589,7 +634,7 @@ export function SettingsView({
         </div>
 
         {/* Phase K (§27, §72): preference fields */}
-        <h3>{t("preferencesTitle")}</h3>
+        <h3 id="settings-preferences">{t("preferencesTitle")}</h3>
         <div className="pref-field">
           <label>{t("prefLength")}</label>
           <select
@@ -642,7 +687,7 @@ export function SettingsView({
             <option value="cohere">Cohere</option>
             <option value="cerebras">Cerebras</option>
             <option value="perplexity">Perplexity</option>
-            <option value="ollama">Ollama</option>
+            <option value="ollama" disabled={!ollamaConnected}>Ollama</option>
           </select>
         </div>
         <p className="muted small">{t("cloudFirstRoutingHint")}</p>
@@ -700,7 +745,7 @@ export function SettingsView({
           )}
         </div>
       {/* Appearance — theme toggle (spec §settings-audit) */}
-        <h3>{t("appearanceTitle")}</h3>
+        <h3 id="settings-appearance">{t("appearanceTitle")}</h3>
         <div className="provider-list">
           <div className="provider-row">
             <div>
@@ -760,7 +805,7 @@ export function SettingsView({
         </div>
 
         {/* Notifications — spec §settings-audit */}
-        <h3>{t("notificationsSettings")}</h3>
+        <h3 id="settings-notifications">{t("notificationsSettings")}</h3>
         <div className="pref-field">
           <label>{t("notifDesktop")}</label>
           <select
@@ -803,7 +848,7 @@ export function SettingsView({
         </div>
 
         {/* Privacy — spec §settings-audit */}
-        <h3>{t("privacyTitle")}</h3>
+        <h3 id="settings-privacy">{t("privacyTitle")}</h3>
         <div className="provider-list">
           <div className="provider-row">
             <div>
@@ -894,6 +939,8 @@ export function SettingsView({
               {t("privacyDelete")}
             </button>
           </div>
+        </div>
+      </div>
         </div>
       </div>
 

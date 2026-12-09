@@ -148,6 +148,19 @@ def test_local_runtimes_are_reported_local_only_and_reject_api_keys(client):
         assert response.json()["error"]["code"] == "KEYLESS_PROVIDER"
 
 
+def test_disconnected_ollama_memory_endpoint_does_not_probe(client, monkeypatch):
+    headers = _auth_headers(client, "ollama-memory@test.com")
+
+    def fail_if_called():
+        raise AssertionError("disconnected Ollama memory monitor was accessed")
+
+    monkeypatch.setattr("app.services.ollama_memory.get_monitor", fail_if_called)
+    response = client.get("/api/ollama/memory", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json() == {"enabled": False, "connected": False}
+
+
 def test_disconnect_reconnect_round_trip(client):
     headers = _auth_headers(client)
     resp = client.patch("/api/settings", headers=headers, json={
@@ -163,7 +176,29 @@ def test_disconnect_reconnect_round_trip(client):
     assert providers["providers"]["openai"]["usable"] is False
     assert providers["providers"]["groq"]["disabled"] is True
     assert providers["providers"]["ollama"]["disabled"] is False
-    assert providers["providers"]["ollama"]["usable"] is True  # keyless
+    assert providers["providers"]["ollama"]["configured"] is False
+    assert providers["providers"]["ollama"]["usable"] is False
+
+    connected = client.patch("/api/settings", headers=headers, json={
+        "ollama_enabled": True,
+        "preferred_provider": "ollama",
+        "model_name": "qwen2.5:7b",
+    })
+    assert connected.status_code == 200
+    assert connected.json()["ollama_enabled"] is True
+    assert connected.json()["preferred_provider"] == "ollama"
+    enabled_status = client.get("/api/providers", headers=headers).json()["providers"]["ollama"]
+    assert enabled_status["configured"] is True
+    assert enabled_status["usable"] is True
+
+    disconnected = client.patch(
+        "/api/settings", headers=headers, json={"ollama_enabled": False},
+    )
+    assert disconnected.status_code == 200
+    assert disconnected.json()["preferred_provider"] == "auto"
+    assert disconnected.json()["model_name"] is None
+    assert "ollama" in disconnected.json()["disabled_providers"]
+    assert client.get("/api/providers", headers=headers).json()["providers"]["ollama"]["usable"] is False
 
     resp2 = client.patch("/api/settings", headers=headers, json={
         "disabled_providers": [],

@@ -9,6 +9,16 @@ JALORA-LOCAL-OK.` through the existing authenticated Jalora UI at
 chat round-trip only; it does not certify external delivery or other workflows.
 **Current delivery-cycle note:** Browser research now carries extracted page evidence into canonical TaskStep history; prompts direct multi-page comparison and honest reporting of missing or conflicting data. Controlled multi-page Chromium/API acceptance and browser regressions pass. The supplied-rate loan flow was also retried through the localhost chat UI and reached `completed`; the generated 36-month DOCX was downloaded and structurally verified. A full live-model natural-language research journey remains unverified.
 
+**Visual continuation (2026-12-07):** Dashboard project/task/activity
+summaries use existing authenticated data and quick prompts enter the
+established agent/chat flow; project creation opens the existing persistent
+Idea Projects form. Added a general Discover destination that submits a
+source/citation-conscious research request through the existing task/chat
+pipeline. The product views and server workflows are not replaced with sample
+records. The Discover screen does not imply live research results before a
+real task has run. See `PHASE_3_APPLICATION_UI_UX.md` for the
+surface-by-surface visual implementation and remaining acceptance.
+
 | Workstream | Status | Evidence / blocker |
 |---|---|---|
 | Browser lifecycle | FULLY IMPLEMENTED AND VERIFIED | Open/navigate/back/forward/close/status/inspect/scroll API and 63-test suite |
@@ -63,3 +73,44 @@ chat round-trip only; it does not certify external delivery or other workflows.
   79 passed and 1 flaky; the math-copy test passed on retry.
 - React frontend production build passed.
 - Voice transport collection/environment blocker was resolved locally in the current environment; live provider calls still require approved phone accounts and legal permissions.
+
+## Persistent Idea Projects continuation - 2026-12-07
+
+**Status:** Implemented and locally verified as a scoped project workspace; this
+does not certify general-purpose human-level autonomy or external account/device
+automation.
+
+- Added project objectives, type/status, success criteria, resources, current
+  milestone and optimistic revision numbers. Project edits use an atomic
+  revision compare-and-swap; conflicts return a structured HTTP 409.
+- Added append-only project activity, comments, content versions and
+  revision-checked restore. Version snapshots exclude private conversation IDs
+  and task links.
+- Added registered-user invitations with expiry, accept/decline, owner/admin
+  team controls, editor/reviewer/viewer roles, and membership revocation.
+- Tagged project tasks relationally. Members can list project-owned tasks and
+  Jalora context reads only linked project tasks from active members; it does
+  not import collaborators' unrelated tasks or their private chat history.
+- The project UI supports search/status/archive filters, objective and
+  milestone editing, team roles, invitations, discussion, task history,
+  versions and restore. "Start developing" enters the existing chat flow with
+  `idea_project_id`; the resulting task is associated with that project.
+- Briefs/objectives are user-entered; the Start action passes them to the
+  existing model flow. Automatic natural-language field extraction and
+  external-provider account login are not claimed.
+
+Validation on the local worktree:
+
+| Check | Result |
+|---|---|
+| Idea Project API/collaboration regressions | 9 passed |
+| Idea Project plus Alembic migration regressions | 16 passed |
+| Chat service regression module | 70 passed |
+| Chromium Idea Projects/dashboard journey | 4 passed, including project-linked chat request, eight scenes, scroll progress, mobile width and reduced motion |
+| React production build | Passed with existing Vite chunk/dynamic-import warnings |
+| Ruff selected `F821`, `I001`, and `F401` checks for the changed project files | Passed |
+
+No live external provider, third-party account, public production site,
+Windows/Android human-like control, or video-frame asset was exercised. The
+work remains local and undeployed; Phase 2's broad autonomy and external
+acceptance gates remain open.

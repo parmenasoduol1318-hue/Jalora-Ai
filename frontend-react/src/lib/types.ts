@@ -18,6 +18,12 @@ export interface IdeaProject {
   id: string;
   title: string;
   brief: string;
+  project_type: string;
+  status: "idea" | "planning" | "in_progress" | "blocked" | "completed" | "on_hold";
+  objective: string;
+  success_criteria: string[];
+  resources: string[];
+  current_milestone: string;
   goals: string;
   next_steps: string;
   notes: string;
@@ -25,14 +31,64 @@ export interface IdeaProject {
   task_ids: string[];
   conversation_ids: string[];
   archived: boolean;
+  revision: number;
+  role: "owner" | "admin" | "editor" | "reviewer" | "viewer";
   created_at: string;
   updated_at: string;
 }
 
 export type IdeaProjectDraft = Omit<
   IdeaProject,
-  "id" | "archived" | "created_at" | "updated_at"
+  "id" | "archived" | "revision" | "role" | "created_at" | "updated_at"
 >;
+
+export interface IdeaProjectMember {
+  user_id: string;
+  name: string;
+  role: "owner" | "admin" | "editor" | "reviewer" | "viewer";
+  is_owner: boolean;
+}
+
+export interface IdeaProjectInvitation {
+  id: string;
+  project_id: string;
+  project_title: string;
+  invited_by: string;
+  role: "admin" | "editor" | "reviewer" | "viewer";
+  status: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface IdeaProjectEvent {
+  id: string;
+  kind: string;
+  actor: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface IdeaProjectVersion {
+  id: string;
+  revision: number;
+  label: string;
+  snapshot: Partial<IdeaProjectDraft>;
+  actor: string;
+  created_at: string;
+}
+
+export interface IdeaProjectTask {
+  id: string;
+  goal: string;
+  status: string;
+  progress: number;
+  result: string;
+  owner: string;
+  is_mine: boolean;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
 
 export interface SourceRef {
   url: string;
@@ -258,6 +314,7 @@ export interface AppSettings {
   free_models_only?: boolean;
   manual_fallback?: boolean;
   local_model_only?: boolean;
+  ollama_enabled?: boolean;
   // AI providers the user has disconnected for their account.
   disabled_providers?: string[];
   // Names of providers for which the user has stored a per-user API key.
@@ -339,7 +396,7 @@ export interface ChatResponse {
 }
 
 export type ViewName =
-  | "chat" | "dashboard" | "recents" | "tasks" | "memory" | "documents" | "settings"
+  | "chat" | "dashboard" | "discover" | "recents" | "tasks" | "memory" | "documents" | "settings"
   | "integrations" | "devices" | "email" | "schedules" | "workspace" | "ideaProjects" | "calendar" | "history" | "creative" | "people" | "realEstate" | "organizations" | "billing";
 
 export interface ProfessionalProfile {
@@ -695,6 +752,7 @@ export interface PreferencePatch {
   model_name?: string | null;
   free_models_only?: boolean;
   manual_fallback?: boolean;
+  ollama_enabled?: boolean;
   disabled_providers?: string[];
 }
 
@@ -713,6 +771,7 @@ export interface SettingsOut {
   model_name?: string | null;
   free_models_only?: boolean;
   manual_fallback?: boolean;
+  ollama_enabled?: boolean;
   disabled_providers?: string[];
   provider_keys?: string[];
 }

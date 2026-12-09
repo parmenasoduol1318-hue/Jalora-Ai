@@ -15,6 +15,7 @@ import {
   type ClipRecorder, type SpeechRecognitionLike,
 } from "../lib/voice";
 import { AssistantAvatar } from "../components/AssistantAvatar";
+import { LiveCallView } from "./LiveCallView";
 
 /* MathJax v3 (loaded via CDN in index.html). Typed locally to avoid an npm
  * @types/mathjax dependency; safe no-op when the script hasn't loaded yet. */
@@ -184,6 +185,7 @@ interface Props {
   user?: User | null;
   initialMode?: "chat" | "agent";
   initialPrompt?: string | null;
+  initialIdeaProjectId?: string | null;
   onPromptConsumed?: () => void;
   onConversation: (id: string) => void;
   onToast: (m: string, e?: boolean) => void;
@@ -358,7 +360,7 @@ function EmailBatchApprovalCard({
 }
 
 export function ChatView({
-  t, active, user, initialMode = "chat", initialPrompt, onPromptConsumed, onConversation, onToast, onAuthError, onReloadConversations,
+  t, active, user, initialMode = "chat", initialPrompt, initialIdeaProjectId, onPromptConsumed, onConversation, onToast, onAuthError, onReloadConversations,
   onRamRoute, onOpenRun,
 }: Props) {
   const [messages, setMessages] = useState<UiMessage[]>([]);
@@ -444,6 +446,9 @@ export function ChatView({
   const [voicePartial, setVoicePartial] = useState("");
   const [transcribing, setTranscribing] = useState(false);
   const [speaking, setSpeaking] = useState(false);
+  const [liveCallOpen, setLiveCallOpen] = useState(false);
+  const [liveCallActive, setLiveCallActive] = useState(false);
+  const [liveCallConnecting, setLiveCallConnecting] = useState(false);
   const voiceRef = useRef<VoiceSettings>(voice);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const recorderRef = useRef<ClipRecorder | null>(null);
@@ -912,6 +917,7 @@ export function ChatView({
         body: JSON.stringify({
           message: finalText,
           conversation_id: active?.id ?? convIdRef.current ?? null,
+          idea_project_id: initialIdeaProjectId ?? null,
           stream: true,
           media_ids,
           document_ids,
@@ -1967,6 +1973,15 @@ export function ChatView({
       </div>
 
       <div className="composer-wrap">
+        {liveCallOpen && (
+          <LiveCallView
+            t={t}
+            onToast={onToast}
+            conversationId={active?.id ?? convIdRef.current}
+            onActiveChange={setLiveCallActive}
+            onConnectingChange={setLiveCallConnecting}
+          />
+        )}
         {browserStatus?.session_open && (
           <div className="browser-strip">
             <span className="browser-dot" />
@@ -2128,6 +2143,25 @@ export function ChatView({
             disabled={transcribing}
           >
             {transcribing ? "…" : "🎤"}
+          </button>
+          <button
+            id="btn-live-call"
+            className={`icon-btn${liveCallOpen ? " mic-on" : ""}`}
+            title={liveCallConnecting
+              ? "Connecting live voice call"
+              : liveCallActive
+                ? "Live voice call in progress"
+                : liveCallOpen ? "Hide live voice call" : "Start live voice call"}
+            aria-label={liveCallConnecting
+              ? "Connecting live voice call"
+              : liveCallActive
+                ? "Live voice call in progress"
+                : liveCallOpen ? "Hide live voice call" : "Start live voice call"}
+            aria-pressed={liveCallOpen}
+            disabled={liveCallConnecting || (liveCallOpen && liveCallActive)}
+            onClick={() => setLiveCallOpen((open) => !open)}
+          >
+            🎙
           </button>
           {voice.enabled && (
             <button

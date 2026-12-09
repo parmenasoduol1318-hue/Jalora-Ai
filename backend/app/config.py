@@ -93,6 +93,7 @@ class Settings(BaseSettings):
     poolside_model: str = "laguna-s-2.1"
 
     ollama_base_url: str = "http://localhost:11434"
+    ollama_enabled: bool = False
     ollama_model: str = "qwen2.5:7b"
     ollama_coding_model: str = "qwen2.5-coder:7b"
 
@@ -611,7 +612,7 @@ class Settings(BaseSettings):
             "cohere": (self.cohere_api_key is not None, self.cohere_model),
             "cerebras": (self.cerebras_api_key is not None, self.cerebras_model),
             "perplexity": (self.perplexity_api_key is not None, self.perplexity_model),
-            "ollama": (True, self.ollama_model),  # local, keyless (may be offline)
+            "ollama": (self.ollama_enabled, self.ollama_model),
         }
         return {
             name: {"configured": configured, "model": model}

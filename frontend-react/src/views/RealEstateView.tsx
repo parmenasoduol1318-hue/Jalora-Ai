@@ -46,9 +46,21 @@ interface Listing {
   availability_date?: string | null;
   amenities: string[];
   media_urls?: string[];
+  source_url?: string;
+  external_transaction_url?: string;
+  jalora_transaction_authorized?: boolean;
+  transaction_route?: "jalora" | "external" | "unavailable";
   verification_status: string;
+  updated_at?: string | null;
   verification_checks?: VerificationCheck[];
   verification_disclaimer?: string;
+}
+
+interface PublicPropertySearchResult {
+  title: string;
+  url: string;
+  domain: string;
+  description: string;
 }
 
 interface VerificationCheck {
@@ -553,6 +565,8 @@ export function RealEstateView({ t, onToast }: Props) {
   const [areaSqm, setAreaSqm] = useState("");
   const [landAreaSqm, setLandAreaSqm] = useState("");
   const [furnishingStatus, setFurnishingStatus] = useState("");
+  const [jaloraTransactionAuthorized, setJaloraTransactionAuthorized] = useState(false);
+  const [ownerApprovedSourceUrl, setOwnerApprovedSourceUrl] = useState("");
   const [creating, setCreating] = useState(false);
   const [transitioningId, setTransitioningId] = useState<string | null>(null);
   const [savingPropertyId, setSavingPropertyId] = useState<string | null>(null);
@@ -641,6 +655,12 @@ export function RealEstateView({ t, onToast }: Props) {
   const [discoverCountries, setDiscoverCountries] = useState<Array<Record<string, unknown>>>([]);
   const [developments, setDevelopments] = useState<Array<Record<string, unknown>>>([]);
   const [externalResults, setExternalResults] = useState<Array<Record<string, unknown>>>([]);
+  const [propertySearchSource, setPropertySearchSource] = useState<"jalora" | "online">("jalora");
+  const [onlinePropertyResults, setOnlinePropertyResults] = useState<PublicPropertySearchResult[]>([]);
+  const [onlinePropertyQuery, setOnlinePropertyQuery] = useState("");
+  const [onlinePropertyDisclaimer, setOnlinePropertyDisclaimer] = useState("");
+  const [onlinePropertyError, setOnlinePropertyError] = useState("");
+  const [onlinePropertyLoading, setOnlinePropertyLoading] = useState(false);
   const [developmentName, setDevelopmentName] = useState("");
   const [developmentCity, setDevelopmentCity] = useState("");
   const [developmentCountry, setDevelopmentCountry] = useState("KE");
@@ -1018,15 +1038,26 @@ export function RealEstateView({ t, onToast }: Props) {
       const result = await api<RealEstateWorkspaces>("/api/real-estate/account/workspaces", {
         method: "PUT",
         body: {
-          roles: workspaces.roles,
+          roles: workspaces.roles.includes(role)
+            ? workspaces.roles
+            : [...workspaces.roles, role],
           preferred_role: role,
           onboarding_complete: true,
         },
       });
       setWorkspaces(result);
-      setSection(role === "consumer" ? "discover" : role === "tenant" ? "tenant-portal" : "overview");
+      const nextSection = role === "consumer"
+        ? "discover"
+        : role === "tenant"
+          ? "tenant-portal"
+          : role === "developer"
+            ? "developments"
+            : "overview";
+      setSection(nextSection);
+      localStorage.setItem("jalora_real_estate_section", nextSection);
+      setListingOffset(0);
       onToast(`Workspace changed to ${WORKSPACE_LABELS[role] || role.replace(/_/g, " ")}`);
-      await load();
+      await load(0, nextSection);
     } catch (error) {
       onToast(error instanceof Error ? error.message : String(error), true);
     }
@@ -1142,8 +1173,59 @@ export function RealEstateView({ t, onToast }: Props) {
         },
       });
       setDetailLeadId(result.lead.id);
-      onToast("Enquiry submitted to the listing owner");
+      onToast("Enquiry recorded in the listing owner's Jalora workspace; delivery is not confirmed.");
       await load();
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : String(error), true);
+    }
+  };
+
+  const saveListingTransactionRoute = async (
+    event: React.FormEvent<HTMLFormElement>,
+    listing: Listing,
+  ) => {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    const jaloraAuthorized = formData.get("jalora_transaction_authorized") === "on";
+    const sourceUrl = String(formData.get("source_url") || "").trim();
+    try {
+      await api(`/api/real-estate/listings/${listing.id}`, {
+        method: "PATCH",
+        body: {
+          jalora_transaction_authorized: jaloraAuthorized,
+          source_url: sourceUrl,
+        },
+      });
+      onToast("Transaction routing saved");
+      await load();
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : String(error), true);
+    }
+  };
+
+  const submitExternalPropertyEnquiry = async (
+    event: React.FormEvent<HTMLFormElement>,
+    recordId: string,
+  ) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const formData = new FormData(form);
+    if (!String(formData.get("email") || "").trim() && !String(formData.get("phone") || "").trim()) {
+      onToast("Provide an email address or phone number so the provider can respond.", true);
+      return;
+    }
+    try {
+      await api(`/api/real-estate/discover/external-results/${recordId}/enquiry`, {
+        method: "POST",
+        body: {
+          name: String(formData.get("name") || "").trim(),
+          email: String(formData.get("email") || "").trim(),
+          phone: String(formData.get("phone") || "").trim(),
+          message: String(formData.get("message") || "").trim(),
+        },
+      });
+      onToast("Enquiry recorded in the provider's Jalora workspace; delivery is not confirmed.");
+      form.reset();
     } catch (error) {
       onToast(error instanceof Error ? error.message : String(error), true);
     }
@@ -1165,7 +1247,7 @@ export function RealEstateView({ t, onToast }: Props) {
         },
       });
       setDetailViewingAt("");
-      onToast("Viewing request sent");
+      onToast("Viewing request recorded; owner notification is not confirmed.");
       await load();
     } catch (error) {
       onToast(error instanceof Error ? error.message : String(error), true);
@@ -1384,6 +1466,31 @@ export function RealEstateView({ t, onToast }: Props) {
             </button>
           )}
           {showTransitions && capabilities?.capabilities.can_manage_listings && (
+            <form
+              key={`${listing.id}-${listing.updated_at || listing.status}`}
+              onSubmit={(event) => void saveListingTransactionRoute(event, listing)}
+              style={{ display: "grid", gap: 6, marginTop: 10, padding: 10, border: "1px solid var(--border)", borderRadius: 8 }}
+            >
+              <label style={{ display: "flex", gap: 8, alignItems: "start", fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  name="jalora_transaction_authorized"
+                  defaultChecked={listing.jalora_transaction_authorized === true}
+                />
+                <span>I authorize Jalora to record enquiries and viewing requests for this listing. Offers are recorded by the listing owner or agency; Jalora does not process property payments.</span>
+              </label>
+              <input
+                type="url"
+                name="source_url"
+                aria-label={`Owner-approved external listing URL for ${listing.title}`}
+                placeholder="Owner-approved HTTPS listing URL (if not using Jalora)"
+                defaultValue={listing.source_url || ""}
+                pattern="https://.+"
+              />
+              <button className="btn" type="submit">Save transaction route</button>
+            </form>
+          )}
+          {showTransitions && capabilities?.capabilities.can_manage_listings && (
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
               {listing.status === "draft" && (
                 <button className="btn" disabled={transitioningId === listing.id} onClick={() => void transitionListing(listing.id, "pending_review")}>Submit for review</button>
@@ -1474,6 +1581,8 @@ export function RealEstateView({ t, onToast }: Props) {
           area_sqm: areaSqm ? Number(areaSqm) : null,
           land_area_sqm: landAreaSqm ? Number(landAreaSqm) : null,
           furnishing_status: furnishingStatus || "",
+          jalora_transaction_authorized: jaloraTransactionAuthorized,
+          source_url: ownerApprovedSourceUrl.trim(),
         },
       });
       setTitle("");
@@ -1482,6 +1591,8 @@ export function RealEstateView({ t, onToast }: Props) {
       setAreaSqm("");
       setLandAreaSqm("");
       setFurnishingStatus("");
+      setJaloraTransactionAuthorized(false);
+      setOwnerApprovedSourceUrl("");
       onToast("Listing created");
       await load();
     } catch (error) {
@@ -2433,10 +2544,61 @@ export function RealEstateView({ t, onToast }: Props) {
     }
   };
 
+  const searchPublicProperties = async (rawQuery: string) => {
+    const query = rawQuery.trim();
+    if (query.length < 3) {
+      setOnlinePropertyError("Enter at least 3 characters describing the property.");
+      setOnlinePropertyResults([]);
+      return;
+    }
+    setOnlinePropertyLoading(true);
+    setOnlinePropertyQuery(query);
+    setOnlinePropertyError("");
+    setOnlinePropertyResults([]);
+    try {
+      const params = new URLSearchParams({ query });
+      const result = await api<{
+        results: PublicPropertySearchResult[];
+        disclaimer: string;
+      }>(`/api/real-estate/discover/web-search?${params}`);
+      setOnlinePropertyResults(result.results || []);
+      setOnlinePropertyDisclaimer(result.disclaimer || "");
+      onToast(`Found ${result.results.length} public web result(s). Verify details with each source.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setOnlinePropertyError(message);
+      onToast(message, true);
+    } finally {
+      setOnlinePropertyLoading(false);
+    }
+  };
+
+  const submitPropertySearch = () => {
+    if (propertySearchSource === "online") {
+      const query = naturalLanguageSearch.trim() || [
+        searchText.trim(),
+        city.trim(),
+        listingType && `${listingType} property`,
+        propertyType && `${propertyType} property`,
+        bedrooms && `${bedrooms} bedrooms`,
+        minPrice && `minimum price ${minPrice}`,
+        maxPrice && `maximum price ${maxPrice}`,
+      ].filter(Boolean).join(" ");
+      void searchPublicProperties(query);
+      return;
+    }
+    setListingOffset(0);
+    void load(0);
+  };
+
   const interpretNaturalLanguageSearch = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!naturalLanguageSearch.trim()) {
       onToast("Enter a property search.", true);
+      return;
+    }
+    if (propertySearchSource === "online") {
+      await searchPublicProperties(naturalLanguageSearch);
       return;
     }
     try {
@@ -2718,8 +2880,10 @@ export function RealEstateView({ t, onToast }: Props) {
               value={workspaces.preferred_role}
               onChange={(event) => void switchRealEstateWorkspace(event.target.value)}
             >
-              {workspaces.roles.map((role) => (
-                <option key={role} value={role}>{WORKSPACE_LABELS[role] || role.replace(/_/g, " ")}</option>
+              {Object.entries(WORKSPACE_LABELS).map(([role, label]) => (
+                <option key={role} value={role}>
+                  {workspaces.roles.includes(role) ? label : `Add workspace: ${label}`}
+                </option>
               ))}
             </select>
           </label>
@@ -2772,7 +2936,7 @@ export function RealEstateView({ t, onToast }: Props) {
           <div>
             <h3 style={{ margin: 0 }}>Choose your Real Estate space</h3>
             <p style={{ color: "var(--text-dim)", margin: "5px 0 0", fontSize: 13 }}>
-              Open the area that matches what you need to do. You can switch spaces at any time.
+              Consumer, landlord, property-owner, property-manager and professional workspaces are available. Choose one below or use the Workspace selector to add and switch spaces at any time.
             </p>
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 10 }}>
@@ -2868,14 +3032,55 @@ export function RealEstateView({ t, onToast }: Props) {
 
       {section === "discover" && (
         <section aria-label="Discover properties" style={{ display: "grid", gap: 12 }}>
-          <aside aria-label="Property listing sources" style={{ border: "1px solid var(--border)", borderRadius: 10, padding: 12 }}>
-            <strong>Jalora property listings</strong>
-            <p style={{ color: "var(--text-dim)", fontSize: 13, margin: "5px 0 0" }}>
-              Search results come from active listings submitted to this Jalora marketplace. This deployment is not connected to external property portals or MLS feeds, and listings are not independently verified unless their verification status says so. Confirm availability, ownership, price, and legal details directly before making a decision.
-            </p>
-            <div style={{ color: "var(--text-dim)", fontSize: 12, marginTop: 8 }}>
-              Africa-ready country configuration: {discoverCountries.length} countries loaded · Authorized source connectors: {discoverSources.length}
+          <fieldset style={{ border: "1px solid var(--border)", borderRadius: 10, padding: 12 }}>
+            <legend>Where should Jalora search?</legend>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 16 }}>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                <input
+                  type="radio"
+                  name="property-search-source"
+                  value="jalora"
+                  checked={propertySearchSource === "jalora"}
+                  onChange={() => {
+                    setPropertySearchSource("jalora");
+                    setOnlinePropertyResults([]);
+                    setOnlinePropertyError("");
+                  }}
+                />
+                Jalora marketplace
+              </label>
+              <label style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                <input
+                  type="radio"
+                  name="property-search-source"
+                  value="online"
+                  checked={propertySearchSource === "online"}
+                  onChange={() => {
+                    setPropertySearchSource("online");
+                    setOnlinePropertyResults([]);
+                    setOnlinePropertyError("");
+                  }}
+                />
+                Search properties across the public web
+              </label>
             </div>
+          </fieldset>
+          <aside aria-label="Property listing sources" style={{ border: "1px solid var(--border)", borderRadius: 10, padding: 12 }}>
+            <strong>
+              {propertySearchSource === "jalora"
+                ? "Jalora property listings"
+                : "Public web property search"}
+            </strong>
+            <p style={{ color: "var(--text-dim)", fontSize: 13, margin: "5px 0 0" }}>
+              {propertySearchSource === "jalora"
+                ? "Search active listings submitted to Jalora and authorized property-source feeds. Listings are not independently verified unless their verification status says so. Confirm availability, ownership, price, and legal details directly."
+                : "Search public web pages for property listings matching your description. Results link to their original websites; they are not Jalora listings, are not endorsements, and may be outdated. Confirm all details with the source."}
+            </p>
+            {propertySearchSource === "jalora" && (
+              <div style={{ color: "var(--text-dim)", fontSize: 12, marginTop: 8 }}>
+                Africa-ready country configuration: {discoverCountries.length} countries loaded · Authorized source connectors: {discoverSources.length}
+              </div>
+            )}
           </aside>
           <form onSubmit={interpretNaturalLanguageSearch} style={{ display: "flex", gap: 8 }}>
             <input
@@ -2886,7 +3091,9 @@ export function RealEstateView({ t, onToast }: Props) {
               style={{ flex: 1 }}
               maxLength={2000}
             />
-            <button className="btn primary" type="submit">Search naturally</button>
+            <button className="btn primary" type="submit" disabled={onlinePropertyLoading}>
+              {propertySearchSource === "online" ? "Search online" : "Search naturally"}
+            </button>
           </form>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <input aria-label="Search property name or description" placeholder="Title, description or location" value={searchText} onChange={(event) => setSearchText(event.target.value)} />
@@ -2963,62 +3170,138 @@ export function RealEstateView({ t, onToast }: Props) {
               <option value="price_asc">Price: low to high</option>
               <option value="price_desc">Price: high to low</option>
             </select>
-            <button className="btn" onClick={() => { setListingOffset(0); void load(0); }}>Search</button>
-            {capabilities?.capabilities.can_manage_listings && (
+            <button
+              className="btn"
+              type="button"
+              onClick={submitPropertySearch}
+              disabled={onlinePropertyLoading}
+            >
+              {onlinePropertyLoading
+                ? "Searching..."
+                : propertySearchSource === "online" ? "Search online" : "Search Jalora"}
+            </button>
+            {propertySearchSource === "jalora" && capabilities?.capabilities.can_manage_listings && (
               <button className="btn" onClick={() => void saveSearch()}>Save Search</button>
             )}
           </div>
-          {renderListings(listings, "No listings match the current filters.", false, true, true)}
-          {externalResults.length > 0 && (
-            <div aria-label="Authorized external property results" style={{ display: "grid", gap: 8 }}>
-              <h3 style={{ margin: "4px 0" }}>Authorized source results</h3>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 10 }}>
-                {externalResults.map((result) => {
-                  const listing = (result.listing || {}) as Record<string, unknown>;
-                  const source = (result.source || {}) as Record<string, unknown>;
-                  return (
-                    <article key={String(result.record_id)} style={{ border: "1px solid var(--border)", borderRadius: 12, padding: 14 }}>
-                      <strong>{String(listing.title || "Source listing")}</strong>
-                      <div style={{ color: "var(--text-dim)", fontSize: 12, marginTop: 5 }}>
-                        {[listing.city, listing.country].filter(Boolean).join(", ") || "Location not provided"}
-                      </div>
-                      <div style={{ fontSize: 13, marginTop: 8 }}>
-                        {listing.currency ? `${String(listing.currency)} ` : ""}{listing.price == null ? "Price not provided" : Number(listing.price).toLocaleString()}
-                      </div>
-                      <div style={{ fontSize: 12, marginTop: 8 }}>Source: {String(source.name || "Unknown source")}</div>
-                      <div style={{ fontSize: 12, marginTop: 4 }}>
-                        Availability: {String(result.availability_status)} · {String(result.freshness_status)}
-                      </div>
-                      {typeof result.external_url === "string" && result.external_url && (
-                        <a className="btn" href={result.external_url} target="_blank" rel="noreferrer" style={{ marginTop: 10, display: "inline-block" }}>
-                          Open source listing
-                        </a>
-                      )}
-                    </article>
-                  );
-                })}
+          {propertySearchSource === "jalora" ? (
+            <>
+              {renderListings(listings, "No listings match the current filters.", false, true, true)}
+              {externalResults.length > 0 && (
+                <div aria-label="Authorized external property results" style={{ display: "grid", gap: 8 }}>
+                  <h3 style={{ margin: "4px 0" }}>Authorized source results</h3>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 10 }}>
+                    {externalResults.map((result) => {
+                      const listing = (result.listing || {}) as Record<string, unknown>;
+                      const source = (result.source || {}) as Record<string, unknown>;
+                      const jaloraRoute = source.jalora_transaction_authorized === true
+                        && source.contact_routing === "jalora";
+                      return (
+                        <article key={String(result.record_id)} style={{ border: "1px solid var(--border)", borderRadius: 12, padding: 14 }}>
+                          <strong>{String(listing.title || "Source listing")}</strong>
+                          <div style={{ color: "var(--text-dim)", fontSize: 12, marginTop: 5 }}>
+                            {[listing.city, listing.country].filter(Boolean).join(", ") || "Location not provided"}
+                          </div>
+                          <div style={{ fontSize: 13, marginTop: 8 }}>
+                            {listing.currency ? `${String(listing.currency)} ` : ""}{listing.price == null ? "Price not provided" : Number(listing.price).toLocaleString()}
+                          </div>
+                          <div style={{ fontSize: 12, marginTop: 8 }}>Source: {String(source.name || "Unknown source")}</div>
+                          <div style={{ fontSize: 12, marginTop: 4 }}>
+                            Availability: {String(result.availability_status)} · {String(result.freshness_status)}
+                          </div>
+                          {jaloraRoute ? (
+                            <form
+                              onSubmit={(event) => void submitExternalPropertyEnquiry(event, String(result.record_id))}
+                              style={{ display: "grid", gap: 6, marginTop: 10 }}
+                            >
+                              <strong style={{ fontSize: 13 }}>Enquire through Jalora</strong>
+                              <input name="name" aria-label="Your name" placeholder="Your name" required maxLength={255} />
+                              <input name="email" aria-label="Email" placeholder="Email" type="email" maxLength={255} />
+                              <input name="phone" aria-label="Phone" placeholder="Phone" maxLength={64} />
+                              <textarea name="message" aria-label="Message" placeholder="Message to the provider" maxLength={5000} rows={2} />
+                              <button className="btn primary" type="submit">Send enquiry</button>
+                              <span style={{ color: "var(--text-dim)", fontSize: 11 }}>
+                                Saved to the provider's Jalora workspace; external delivery is not confirmed.
+                              </span>
+                            </form>
+                          ) : typeof result.external_url === "string" && result.external_url ? (
+                            <a className="btn" href={result.external_url} target="_blank" rel="noopener noreferrer" style={{ marginTop: 10, display: "inline-block" }}>
+                              Open provider-approved listing
+                            </a>
+                          ) : (
+                            <p style={{ color: "var(--text-dim)", fontSize: 12 }}>
+                              The provider has not supplied an approved external contact link.
+                            </p>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <span aria-live="polite">
+                  {listingTotal} matching properties · {listings.length
+                    ? `Showing ${listingOffset + 1}–${Math.min(listingOffset + listings.length, listingTotal)}`
+                    : "No properties on this page"}
+                </span>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button className="btn" disabled={listingOffset === 0 || loading} onClick={() => {
+                    const nextOffset = Math.max(0, listingOffset - 20);
+                    setListingOffset(nextOffset);
+                    void load(nextOffset);
+                  }}>Previous</button>
+                  <button className="btn" disabled={listingOffset + listings.length >= listingTotal || loading} onClick={() => {
+                    const nextOffset = listingOffset + 20;
+                    setListingOffset(nextOffset);
+                    void load(nextOffset);
+                  }}>Next</button>
+                </div>
               </div>
-            </div>
+            </>
+          ) : (
+            <section aria-label="Public web property search results" style={{ display: "grid", gap: 10 }}>
+              <h3 style={{ margin: 0 }}>Online property results</h3>
+              {onlinePropertyLoading && <p role="status">Searching public property pages...</p>}
+              {onlinePropertyError && <p role="alert">{onlinePropertyError}</p>}
+              {!onlinePropertyLoading && !onlinePropertyError && onlinePropertyResults.length === 0 && (
+                <p style={{ color: "var(--text-dim)" }}>
+                  Describe a property above and choose Search online to see matching public pages.
+                </p>
+              )}
+              {onlinePropertyResults.length > 0 && (
+                <>
+                  <p aria-live="polite" style={{ color: "var(--text-dim)", margin: 0 }}>
+                    {onlinePropertyResults.length} public web result(s) for “{onlinePropertyQuery}”
+                  </p>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 10 }}>
+                    {onlinePropertyResults.map((result) => (
+                      <article key={result.url} style={{ border: "1px solid var(--border)", borderRadius: 12, padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+                        <h4 style={{ margin: 0 }}>{result.title}</h4>
+                        <span style={{ color: "var(--text-dim)", fontSize: 12 }}>{result.domain}</span>
+                        <p style={{ fontSize: 13, margin: 0, flex: 1 }}>
+                          {result.description || "Open the source page for listing details."}
+                        </p>
+                        <a
+                          className="btn primary"
+                          href={result.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          View property on {result.domain}
+                        </a>
+                      </article>
+                    ))}
+                  </div>
+                  {onlinePropertyDisclaimer && (
+                    <p style={{ color: "var(--text-dim)", fontSize: 12, margin: 0 }}>
+                      {onlinePropertyDisclaimer}
+                    </p>
+                  )}
+                </>
+              )}
+            </section>
           )}
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span aria-live="polite">
-              {listingTotal} matching properties · {listings.length
-                ? `Showing ${listingOffset + 1}–${Math.min(listingOffset + listings.length, listingTotal)}`
-                : "No properties on this page"}
-            </span>
-            <div style={{ display: "flex", gap: 8 }}>
-              <button className="btn" disabled={listingOffset === 0 || loading} onClick={() => {
-                const nextOffset = Math.max(0, listingOffset - 20);
-                setListingOffset(nextOffset);
-                void load(nextOffset);
-              }}>Previous</button>
-              <button className="btn" disabled={listingOffset + listings.length >= listingTotal || loading} onClick={() => {
-                const nextOffset = listingOffset + 20;
-                setListingOffset(nextOffset);
-                void load(nextOffset);
-              }}>Next</button>
-            </div>
-          </div>
         </section>
       )}
 
@@ -3125,6 +3408,26 @@ export function RealEstateView({ t, onToast }: Props) {
                 <option value="partly_furnished">Partly furnished</option>
                 <option value="unfurnished">Unfurnished</option>
               </select>
+              <label style={{ gridColumn: "1 / -1", display: "flex", gap: 8, alignItems: "start", fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={jaloraTransactionAuthorized}
+                  onChange={(event) => setJaloraTransactionAuthorized(event.target.checked)}
+                />
+                <span>I authorize Jalora to record enquiries and viewing requests for this listing. Offers are recorded by the listing owner or agency; Jalora does not process property payments.</span>
+              </label>
+              <input
+                type="url"
+                aria-label="Owner-approved external listing URL"
+                placeholder="Owner-approved HTTPS listing URL (if not using Jalora)"
+                value={ownerApprovedSourceUrl}
+                onChange={(event) => setOwnerApprovedSourceUrl(event.target.value)}
+                pattern="https://.+"
+                style={{ gridColumn: "1 / -1" }}
+              />
+              <span style={{ gridColumn: "1 / -1", color: "var(--text-dim)", fontSize: 12 }}>
+                To publish, enable Jalora handling or provide the external platform link you approve. A draft can be saved without either.
+              </span>
               <button className="btn primary" type="submit" disabled={creating}>Create draft</button>
             </form>
           )}
@@ -4853,23 +5156,47 @@ export function RealEstateView({ t, onToast }: Props) {
             )}
 
             {selectedProperty.status === "active" && (
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 16, marginTop: 16 }}>
-                <form onSubmit={sendPropertyEnquiry} style={{ display: "grid", gap: 8 }}>
-                  <h3 style={{ margin: 0 }}>Enquire about this property</h3>
-                  <input aria-label="Your name" placeholder="Your name" value={detailName} onChange={(event) => setDetailName(event.target.value)} />
-                  <input aria-label="Email" placeholder="Email" type="email" value={detailEmail} onChange={(event) => setDetailEmail(event.target.value)} />
-                  <input aria-label="Phone" placeholder="Phone" value={detailPhone} onChange={(event) => setDetailPhone(event.target.value)} />
-                  <button className="btn primary" type="submit">Submit enquiry</button>
-                  {detailLeadId && <span role="status" style={{ color: "var(--text-dim)" }}>Enquiry recorded. You can now request a viewing.</span>}
-                </form>
+              selectedProperty.jalora_transaction_authorized === true ? (
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 16, marginTop: 16 }}>
+                  <form onSubmit={sendPropertyEnquiry} style={{ display: "grid", gap: 8 }}>
+                    <h3 style={{ margin: 0 }}>Enquire through Jalora</h3>
+                    <input aria-label="Your name" placeholder="Your name" value={detailName} onChange={(event) => setDetailName(event.target.value)} />
+                    <input aria-label="Email" placeholder="Email" type="email" value={detailEmail} onChange={(event) => setDetailEmail(event.target.value)} />
+                    <input aria-label="Phone" placeholder="Phone" value={detailPhone} onChange={(event) => setDetailPhone(event.target.value)} />
+                    <button className="btn primary" type="submit">Submit enquiry</button>
+                    {detailLeadId && <span role="status" style={{ color: "var(--text-dim)" }}>Enquiry recorded in the owner's Jalora workspace; delivery is not confirmed.</span>}
+                  </form>
 
-                <form onSubmit={requestPropertyViewing} style={{ display: "grid", gap: 8 }}>
-                  <h3 style={{ margin: 0 }}>Request a viewing</h3>
-                  <input type="datetime-local" aria-label="Requested viewing time" value={detailViewingAt} onChange={(event) => setDetailViewingAt(event.target.value)} />
-                  <button className="btn primary" type="submit" disabled={!detailLeadId}>Request viewing</button>
-                  {!detailLeadId && <span style={{ color: "var(--text-dim)", fontSize: 12 }}>Submit an enquiry first so the owner can respond.</span>}
-                </form>
-              </div>
+                  <form onSubmit={requestPropertyViewing} style={{ display: "grid", gap: 8 }}>
+                    <h3 style={{ margin: 0 }}>Request a viewing</h3>
+                    <input type="datetime-local" aria-label="Requested viewing time" value={detailViewingAt} onChange={(event) => setDetailViewingAt(event.target.value)} />
+                    <button className="btn primary" type="submit" disabled={!detailLeadId}>Request viewing</button>
+                    {!detailLeadId && <span style={{ color: "var(--text-dim)", fontSize: 12 }}>Submit an enquiry first so the owner can respond.</span>}
+                  </form>
+                  <p style={{ gridColumn: "1 / -1", color: "var(--text-dim)", fontSize: 12, margin: 0 }}>
+                    Jalora records enquiries and viewing requests for this listing. Offers are recorded by the listing owner or agency; Jalora does not process property payments or confirm a completed sale or rental.
+                  </p>
+                </div>
+              ) : selectedProperty.external_transaction_url ? (
+                <section style={{ marginTop: 16, borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+                  <h3>Continue with the owner-approved platform</h3>
+                  <p style={{ color: "var(--text-dim)" }}>
+                    The owner has not authorized Jalora to handle this transaction. Continue on the owner's approved platform.
+                  </p>
+                  <a
+                    className="btn primary"
+                    href={selectedProperty.external_transaction_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Open owner-approved platform
+                  </a>
+                </section>
+              ) : (
+                <p style={{ marginTop: 16, color: "var(--text-dim)" }}>
+                  The owner has not authorized Jalora to handle this transaction and has not provided an approved external platform link.
+                </p>
+              )
             )}
           </article>
         </div>

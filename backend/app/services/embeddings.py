@@ -67,7 +67,12 @@ async def embed_texts(texts: list[str]) -> tuple[list[list[float]], str]:
                 raise
             logger.warning("openai embeddings failed (%s); trying fallback", exc)
 
-    if provider in ("auto", "ollama"):
+    if provider == "ollama" and not settings.ollama_enabled:
+        raise RuntimeError(
+            "Ollama embeddings are disabled. Enable Ollama before selecting it."
+        )
+
+    if provider == "ollama" or (provider == "auto" and settings.ollama_enabled):
         try:
             return await _ollama_embed(texts, settings.ollama_base_url), "ollama"
         except Exception as exc:  # noqa: BLE001

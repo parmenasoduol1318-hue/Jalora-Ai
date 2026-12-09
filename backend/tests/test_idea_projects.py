@@ -51,9 +51,12 @@ def test_idea_project_crud_archive_and_relogin_persistence(client):
     assert archived.status_code == 200
     assert archived.json()["archived"] is True
     assert client.get("/api/idea-projects", headers=headers).json() == []
-    assert client.get(
-        "/api/idea-projects?include_archived=true", headers=headers
-    ).json()[0]["id"] == project_id
+    assert (
+        client.get("/api/idea-projects?include_archived=true", headers=headers).json()[
+            0
+        ]["id"]
+        == project_id
+    )
 
     reopened = client.post(f"/api/idea-projects/{project_id}/reopen", headers=headers)
     assert reopened.status_code == 200
@@ -104,14 +107,20 @@ def test_idea_projects_are_owner_scoped_and_links_must_be_owned(client):
     assert created.json()["conversation_ids"] == [conversation_id]
 
     assert client.get("/api/idea-projects", headers=other_headers).json() == []
-    assert client.get(
-        f"/api/idea-projects/{project_id}", headers=other_headers
-    ).status_code == 404
-    assert client.patch(
-        f"/api/idea-projects/{project_id}",
-        headers=other_headers,
-        json={"title": "Stolen"},
-    ).status_code == 404
+    assert (
+        client.get(
+            f"/api/idea-projects/{project_id}", headers=other_headers
+        ).status_code
+        == 404
+    )
+    assert (
+        client.patch(
+            f"/api/idea-projects/{project_id}",
+            headers=other_headers,
+            json={"title": "Stolen"},
+        ).status_code
+        == 404
+    )
 
     other_conversation = client.post(
         "/api/conversations", headers=other_headers, json={"title": "Private chat"}
@@ -122,11 +131,14 @@ def test_idea_projects_are_owner_scoped_and_links_must_be_owned(client):
         json={"conversation_ids": [other_conversation["id"]]},
     )
     assert rejected.status_code == 400
-    assert client.post(
-        "/api/idea-projects",
-        headers=owner_headers,
-        json={"title": "Invalid link", "task_ids": [task_id, "not-owned"]},
-    ).status_code == 400
+    assert (
+        client.post(
+            "/api/idea-projects",
+            headers=owner_headers,
+            json={"title": "Invalid link", "task_ids": [task_id, "not-owned"]},
+        ).status_code
+        == 400
+    )
 
 
 def test_conversation_can_only_belong_to_one_idea_project(client):
@@ -249,7 +261,213 @@ def test_project_chat_context_includes_only_its_owned_recent_task_history(client
 
 def test_idea_project_requires_nonblank_title_and_authentication(client):
     headers = _register(client, "idea-validation@test.com")
-    assert client.post(
-        "/api/idea-projects", headers=headers, json={"title": "   "}
-    ).status_code == 400
+    assert (
+        client.post(
+            "/api/idea-projects", headers=headers, json={"title": "   "}
+        ).status_code
+        == 400
+    )
     assert client.get("/api/idea-projects").status_code == 401
+
+
+def test_project_invitation_acceptance_and_shared_task_scope(client):
+    owner_headers = _register(client, "idea-team-owner@test.com")
+    member_headers = _register(client, "idea-team-member@test.com")
+    owner_id = client.get("/api/auth/me", headers=owner_headers).json()["id"]
+    member_id = client.get("/api/auth/me", headers=member_headers).json()["id"]
+    conversation = client.post(
+        "/api/conversations",
+        headers=owner_headers,
+        json={"title": "Owner private chat"},
+    ).json()
+
+    with SessionLocal() as db:
+        linked_task = Task(
+            user_id=owner_id, goal="Shared project task", status="completed"
+        )
+        unrelated_task = Task(
+            user_id=owner_id, goal="Unlinked private task", status="completed"
+        )
+        db.add_all([linked_task, unrelated_task])
+        db.commit()
+        linked_task_id = linked_task.id
+        unrelated_task_id = unrelated_task.id
+
+    created = client.post(
+        "/api/idea-projects",
+        headers=owner_headers,
+        json={
+            "title": "Collaborative project",
+            "task_ids": [linked_task_id],
+            "conversation_ids": [conversation["id"]],
+        },
+    )
+    assert created.status_code == 201, created.text
+    project_id = created.json()["id"]
+
+    invite = client.post(
+        f"/api/idea-projects/{project_id}/invitations",
+        headers=owner_headers,
+        json={"email": "idea-team-member@test.com", "role": "editor"},
+    )
+    assert invite.status_code == 201, invite.text
+    inbox = client.get("/api/idea-projects/invitations", headers=member_headers)
+    assert inbox.status_code == 200
+    assert inbox.json()[0]["project_id"] == project_id
+    accepted = client.post(
+        f"/api/idea-projects/invitations/{invite.json()['id']}/accept",
+        headers=member_headers,
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["role"] == "editor"
+
+    shared = client.get(f"/api/idea-projects/{project_id}", headers=member_headers)
+    assert shared.status_code == 200
+    assert shared.json()["task_ids"] == [linked_task_id]
+    assert unrelated_task_id not in shared.json()["task_ids"]
+    assert shared.json()["conversation_ids"] == []
+    assert (
+        client.get("/api/idea-projects", headers=member_headers).json()[0]["id"]
+        == project_id
+    )
+    project_tasks = client.get(
+        f"/api/idea-projects/{project_id}/tasks", headers=member_headers
+    )
+    assert [task["goal"] for task in project_tasks.json()] == ["Shared project task"]
+    assert (
+        client.patch(
+            f"/api/idea-projects/{project_id}",
+            headers=member_headers,
+            json={"title": "Shared project title", "expected_revision": 1},
+        ).status_code
+        == 200
+    )
+
+    member_conversation = client.post(
+        "/api/conversations", headers=member_headers, json={"title": "Project work"}
+    ).json()
+    from app.services.chat_service import _create_task_run
+
+    with SessionLocal() as db:
+        member_task, _run = _create_task_run(
+            db,
+            user_id=member_id,
+            conversation_id=member_conversation["id"],
+            goal="Implement a shared project step",
+            model="test",
+            idea_project_id=project_id,
+        )
+        assert member_task.idea_project_id == project_id
+
+    with SessionLocal() as db:
+        project = db.get(IdeaProject, project_id)
+        assert project is not None
+        private_task = Task(
+            user_id=member_id,
+            goal="Member's unrelated private work",
+            status="completed",
+        )
+        shared_member_task = Task(
+            user_id=member_id,
+            idea_project_id=project_id,
+            goal="Shared collaborator contribution",
+            status="completed",
+        )
+        db.add_all([private_task, shared_member_task])
+        db.flush()
+        project.task_ids = [*(project.task_ids or []), private_task.id]
+        from app.services.chat_service import _build_idea_project_context
+
+        context = _build_idea_project_context(db, member_id, project)
+
+    assert "Shared collaborator contribution" in context
+    assert "Member's unrelated private work" not in context
+    removed = client.delete(
+        f"/api/idea-projects/{project_id}/members/{member_id}",
+        headers=owner_headers,
+    )
+    assert removed.status_code == 200
+    assert (
+        client.get(
+            f"/api/idea-projects/{project_id}", headers=member_headers
+        ).status_code
+        == 404
+    )
+
+
+def test_project_roles_comments_history_and_version_restore(client):
+    owner_headers = _register(client, "idea-version-owner@test.com")
+    viewer_headers = _register(client, "idea-version-viewer@test.com")
+    created = client.post(
+        "/api/idea-projects",
+        headers=owner_headers,
+        json={
+            "title": "Original title",
+            "objective": "Build a robust library",
+            "success_criteria": ["Pass test suite"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    project_id = created.json()["id"]
+    initial_revision = created.json()["revision"]
+
+    changed = client.patch(
+        f"/api/idea-projects/{project_id}",
+        headers=owner_headers,
+        json={
+            "title": "Updated title",
+            "expected_revision": initial_revision,
+        },
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["revision"] == initial_revision + 1
+    stale = client.patch(
+        f"/api/idea-projects/{project_id}",
+        headers=owner_headers,
+        json={"title": "Stale edit", "expected_revision": initial_revision},
+    )
+    assert stale.status_code == 409
+    assert stale.json()["error"]["code"] == "PROJECT_REVISION_CONFLICT"
+
+    viewer_invite = client.post(
+        f"/api/idea-projects/{project_id}/invitations",
+        headers=owner_headers,
+        json={"email": "idea-version-viewer@test.com", "role": "reviewer"},
+    )
+    assert viewer_invite.status_code == 201
+    joined = client.post(
+        f"/api/idea-projects/invitations/{viewer_invite.json()['id']}/accept",
+        headers=viewer_headers,
+    )
+    assert joined.status_code == 200
+    forbidden = client.patch(
+        f"/api/idea-projects/{project_id}",
+        headers=viewer_headers,
+        json={"title": "Unauthorized"},
+    )
+    assert forbidden.status_code == 403
+
+    comment = client.post(
+        f"/api/idea-projects/{project_id}/comments",
+        headers=viewer_headers,
+        json={"content": "The original objective is clear."},
+    )
+    assert comment.status_code == 201, comment.text
+    history = client.get(
+        f"/api/idea-projects/{project_id}/history", headers=viewer_headers
+    )
+    assert any(event["kind"] == "comment" for event in history.json())
+    versions = client.get(
+        f"/api/idea-projects/{project_id}/versions", headers=owner_headers
+    )
+    original = next(
+        row for row in versions.json() if row["revision"] == initial_revision
+    )
+    restored = client.post(
+        f"/api/idea-projects/{project_id}/versions/{original['id']}/restore",
+        headers=owner_headers,
+        json={"expected_revision": changed.json()["revision"]},
+    )
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["title"] == "Original title"
+    assert restored.json()["revision"] == changed.json()["revision"] + 1

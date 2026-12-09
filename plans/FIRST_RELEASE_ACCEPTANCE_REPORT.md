@@ -3,6 +3,103 @@
 **Date:** 2026-12-04
 **Release decision:** **NOT READY FOR FIRST DEPLOYMENT**
 
+## Application visual redesign continuation (2026-12-07)
+
+The supplied ten visual-reference PNGs were copied unchanged to
+`reports/design-references/`; they are not embedded as production UI assets.
+This local implementation adds the shared navy/emerald design foundation,
+collapsible desktop navigation, operational global search over loaded pages,
+conversations and active tasks, responsive top bar, factual Dashboard
+command-center panels, and a Discover research handoff into the existing chat
+task pipeline. It preserves current providers, APIs, authorization, project
+collaboration, Real Estate business flows, and specialized workspaces. It does
+not add fake activity, properties, research results, provider connections or
+task completion.
+
+The implementation is intentionally incremental: Chat, Real Estate, Projects,
+Coding, Creative Studio, Tasks, Organizations, Calendar, Settings/Integrations
+and the remaining views still require their distinct layout redesign and
+tab-by-tab desktop/tablet/mobile, keyboard, loading/error/empty, data and
+authorization acceptance. Existing Real Estate and Idea Project focused
+regressions have not been replaced by design-only checks.
+
+| Visual evidence | Result |
+|---|---|
+| React TypeScript + production build | Passed after the final Dashboard, responsive Context sidebar and Creative Studio tab changes; existing Vite chunk-size and mixed import warnings remain |
+| Idea Projects/Dashboard/Discover/Navigation/Settings/Real Estate Chromium | Final focused run: 27 passed across the four selected E2E files, including all 19 destinations at mobile width |
+| Dashboard/Discover and destination screenshots | 38 full-page PNG captures (19 desktop and 19 mobile) generated locally under `reports/screenshots/`; generated screenshots are excluded from the GitHub release |
+| Supplied references | 10 source PNG copies saved under `reports/design-references/` |
+| Complete application redesign | Not yet complete; per-surface visual/functional acceptance remains open as detailed in Phase 3 |
+
+The final browser run also verifies the Dashboard renders its interactive shell
+without waiting for all seven independent data APIs, and that data sections
+resolve independently with explicit loading/error states. Creative Studio's
+tab strip remains touch-scrollable without causing page-level overflow at
+390px. Resizing a desktop session to mobile now closes the Context sidebar so
+it does not cover the workspace.
+
+The code and regression tests in this continuation are being published to
+GitHub `main`; no deployment, production configuration change or public-site
+acceptance was performed.
+
+## Local project workspace and scrollytelling continuation (2026-12-07)
+
+Project workspace/collaboration and the Dashboard's eight-scene scroll journey
+are included in the 2026-12-08 publication to GitHub `main`. No deployment or
+production services/configuration changes were made. This does not change the
+release decision.
+
+| Check | Result |
+|---|---|
+| Idea Project/collaboration API tests | 9 passed |
+| Idea Project plus Alembic migration regression | 16 passed |
+| Chat service regressions | 70 passed |
+| Chromium Idea Projects and Dashboard journey | 4 passed; covers invitations/task scope/version UI state, project-linked chat request payload, eight scenes, scroll progress, mobile width and reduced motion |
+| React production build | Passed; existing Vite chunk-size and mixed dynamic/static import warnings remain |
+| Selected Ruff `F821`, `I001`, `F401` checks for the changed project implementation | Passed; no repository-wide Ruff or mypy pass is claimed |
+| Editor diagnostics for the principal changed Python/TypeScript files | No errors reported |
+
+The new project migration is additive. Project edits use revision checks;
+member access is server-authorized; shared task/context endpoints expose only
+tasks linked to that project and active members, not unrelated task history or
+private conversation contents. The Dashboard CTA opens the real project
+creation form. The scrollytelling scenes are CSS/HTML product guidance, not
+generated video assets or proof of task completion.
+
+No public authenticated chat, real third-party sign-in, external delivery,
+device-control flow, production health, deployment or video-provider request
+was verified in this continuation. Phase 2 external/autonomy gates and Phase 3
+real media/performance/accessibility gates remain open.
+
+## Real Estate provider consent and transaction routing (2026-12-08)
+
+Listings and property sources now default to no Jalora transaction
+authorization. A listing must be explicitly opted in by its owner/admin for
+Jalora to record enquiries and viewing requests, or have an owner-approved
+HTTPS listing URL before it can be published. Organization members with
+listing-edit access cannot grant or revoke that routing consent. For imported
+source records, Jalora enquiry capture is permitted only when the source owner
+explicitly configures Jalora routing and authorization; otherwise, the
+provider-approved external link is exposed only for advertiser/partner routing.
+Stored and newly supplied links are HTTPS-validated. These workflows record
+leads/viewing requests; they do not send external notifications, process
+payments, or confirm a completed purchase/rental.
+
+| Check | Result |
+|---|---|
+| Real Estate API regressions | 42 passed |
+| Alembic migration lifecycle | 7 passed; migration head `v1az_property_transaction_authorization` |
+| Chromium public seeker / owner-approved external route | 1 passed |
+| Frontend TypeScript and production build | Passed; existing mixed-import and large-chunk warnings remain |
+| `git diff --check` | Passed |
+| Live third-party listing feed or provider lead delivery | Not connected or verified; no provider endpoint, feed permission or credentials are configured |
+
+These changes are included in the 2026-12-08 publication to GitHub `main`. No
+external platform was scraped or represented as connected, and no deployment
+or production configuration change was made. The release remains not ready until
+an authorized provider feed and any required external delivery/payment
+integrations are configured and separately accepted.
+
 ## Production and type-check continuation (2026-12-06)
 
 This continuation was developed on `jalora-platform-recovery-20261206`, based

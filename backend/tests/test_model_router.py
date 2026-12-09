@@ -49,6 +49,7 @@ def _settings(**overrides) -> Settings:
                   if name != "JALORA_DEFAULT_PROVIDER"}
     base["default_provider"] = "auto"
     base["local_provider_preference"] = LOCAL_FALLBACK
+    base["ollama_enabled"] = True
     base.update(overrides)
     return Settings(_env_file=None, **base)
 
@@ -60,6 +61,48 @@ def test_unknown_provider_override_rejected():
     router = ModelRouter(_settings())
     with pytest.raises(BadRequestError):
         router.route(provider_override="nope")
+
+
+def test_ollama_is_disconnected_by_default_and_not_probed(monkeypatch):
+    probes = []
+
+    def record_probe(_router, name):
+        probes.append(name)
+        return True
+
+    monkeypatch.setattr(ModelRouter, "_local_runtime_reachable", record_probe)
+    router = ModelRouter(Settings(_env_file=None))
+
+    assert router.is_configured("ollama") is False
+    assert all(route.provider.name != "ollama" for route in router.route_chain())
+    assert "ollama" not in probes
+
+
+def test_user_must_explicitly_connect_ollama_before_it_can_route():
+    router = ModelRouter(_settings(ollama_enabled=False))
+    provider_extensions.set_active_user_providers({"ollama"})
+    try:
+        routes = router.route_chain()
+    finally:
+        provider_extensions.set_active_user_providers(set())
+
+    assert any(route.provider.name == "ollama" for route in routes)
+
+
+def test_personal_provider_key_makes_cloud_provider_routable():
+    router = ModelRouter(_settings())
+    provider_extensions.set_active_user_keys(frozenset({"openai"}))
+    provider_extensions.set_active_user_key_values(
+        {"openai": "test-personal-key"},
+    )
+    try:
+        route = router.route(provider_override="openai")
+        route = provider_extensions.apply_user_key_to_route(route)
+    finally:
+        provider_extensions.clear_active_user_keys()
+
+    assert route.provider.name == "openai"
+    assert route.provider.api_key == "test-personal-key"
 
 
 def test_unconfigured_provider_override_falls_back():
@@ -357,6 +400,17 @@ def test_credit_exhaustion_cools_the_provider_and_routes_to_another():
     providers = {route.provider.name for route in routes}
     assert "openai" not in providers
     assert "groq" in providers
+
+
+def test_429_credit_exhaustion_cools_all_models_for_provider():
+    router = ModelRouter(_settings(openai_api_key="sk-test", groq_api_key="gsk-test"))
+    error = router.get_model(mr.TaskRoute(
+        router.specs["openai"], "gpt-4o-mini", "test",
+    ))._provider_error(429, body='{"error":{"code":"insufficient_quota"}}')
+
+    assert error.failure_kind == "quota_exhausted"
+    assert provider_health.is_cooling_down("openai", "gpt-4o")
+    assert provider_health.is_cooling_down("openai", "gpt-4o-mini")
 
 
 def test_context_window_failure_is_model_scoped_and_fallback_eligible():

@@ -9,12 +9,20 @@ interface Turn {
 /* Phase 1: start and drive a live in-app voice call with the assistant. */
 export function LiveCallView({
   onToast,
+  conversationId,
+  onActiveChange,
+  onConnectingChange,
 }: {
   t?: (k: string) => string;
   onToast: (m: string, e?: boolean) => void;
+  conversationId?: string | null;
+  onActiveChange?: (active: boolean) => void;
+  onConnectingChange?: (connecting: boolean) => void;
 }) {
   const callRef = useRef<LiveVoiceCall | null>(null);
   const [active, setActive] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [browserInput, setBrowserInput] = useState(false);
   const [status, setStatus] = useState("");
   const [levels, setLevels] = useState(0);
   const [turns, setTurns] = useState<Turn[]>([]);
@@ -34,15 +42,43 @@ export function LiveCallView({
         if (typeof event.call_id === "string") setLastCallId(event.call_id);
         setStatus("Connected - listening");
         break;
+      case "speech_input_mode":
+        setBrowserInput(event.provider === "browser");
+        setStatus(event.provider === "browser"
+          ? "Connected - browser speech recognition"
+          : "Connected - server speech recognition");
+        break;
+      case "speech_input_error":
+        setStatus(String(event.detail ?? "Speech input needs attention."));
+        onToast(String(event.detail ?? "Speech input needs attention."), true);
+        break;
+      case "turn_status":
+        setStatus(event.status === "processing"
+          ? "Jalora is thinking..."
+          : "Finishing response audio...");
+        break;
       case "user":
         pushTurn("user", String(event.text));
         break;
       case "agent":
         pushTurn("agent", String(event.text));
+        setStatus("Jalora is responding...");
         break;
       case "greeting":
         pushTurn("agent", String(event.text));
-        setStatus("listening...");
+        setStatus("Jalora is greeting you...");
+        break;
+      case "browser_speech_start":
+        setStatus("Jalora is speaking...");
+        break;
+      case "playback_finished":
+        setStatus("Connected - listening");
+        break;
+      case "stt_empty":
+        setStatus("I couldn't make out that speech. Try again or type a message.");
+        break;
+      case "stt_error":
+        setStatus(String(event.detail ?? "Speech recognition is unavailable."));
         break;
       case "tool_result":
         pushTurn("tool", "tool: " + String(event.name ?? ""));
@@ -57,7 +93,11 @@ export function LiveCallView({
         if (typeof event.call_id === "string") setLastCallId(event.call_id);
         setEnded(String(event.summary ?? "Call ended."));
         setActive(false);
+        onActiveChange?.(false);
         setStatus("");
+        break;
+      case "tts_error":
+        setStatus("Using browser speech playback.");
         break;
       default:
         break;
@@ -65,14 +105,19 @@ export function LiveCallView({
   };
 
   const start = async (callId?: string | null) => {
+    if (connecting) return;
     setEnded(null);
     setTurns([]);
     setPending(null);
+    setBrowserInput(false);
     const call = new LiveVoiceCall("a natural two-way conversation", {
       onEvent: handleEvent,
       onMicLevel: (level) => setLevels(level),
       onClose: () => {
         setActive(false);
+        setConnecting(false);
+        onActiveChange?.(false);
+        onConnectingChange?.(false);
         setStatus("");
         if (callRef.current?.currentCallId) {
           setLastCallId(callRef.current.currentCallId);
@@ -80,15 +125,22 @@ export function LiveCallView({
         callRef.current = null;
       },
       onError: (m) => onToast(m, true),
-    }, null, callId);
+    }, conversationId, callId);
     callRef.current = call;
+    setConnecting(true);
+    onConnectingChange?.(true);
     setStatus("connecting...");
     try {
       await call.connect();
       setActive(true);
+      setConnecting(false);
+      onActiveChange?.(true);
+      onConnectingChange?.(false);
     } catch (err) {
       call.close("failed");
       callRef.current = null;
+      setConnecting(false);
+      onConnectingChange?.(false);
       onToast(err instanceof Error ? err.message : "Could not start the call.", true);
     }
   };
@@ -97,6 +149,7 @@ export function LiveCallView({
     callRef.current?.hangup();
     callRef.current = null;
     setActive(false);
+    onActiveChange?.(false);
     setStatus("");
     setPending(null);
   };
@@ -120,9 +173,11 @@ export function LiveCallView({
         {status && <span className="call-purpose">{status}</span>}
         {active ? (
           <>
-            <button className="btn small" onClick={() => callRef.current?.finishUtterance()}>
-              Done talking
-            </button>
+            {!browserInput && (
+              <button className="btn small" onClick={() => callRef.current?.finishUtterance()}>
+                Done talking
+              </button>
+            )}
             <button className="btn small danger" onClick={hangup}>
               Hang up
             </button>
@@ -131,9 +186,12 @@ export function LiveCallView({
           <>
             <button
               className="btn small primary"
+              disabled={connecting}
               onClick={() => void start(lastCallId)}
             >
-              {lastCallId ? "Reconnect voice session" : "Start live call"}
+              {connecting
+                ? "Connecting..."
+                : lastCallId ? "Reconnect voice session" : "Start live call"}
             </button>
             {lastCallId && (
               <button className="btn small" onClick={() => void start(null)}>

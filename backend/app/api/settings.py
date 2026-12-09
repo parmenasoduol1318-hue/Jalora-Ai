@@ -35,6 +35,7 @@ from app.services.provider_state import PROVIDER_NAMES, normalize_disabled
 from app.services.provider_extensions import (
     set_active_user_keys,
     set_active_user_key_values,
+    set_active_user_providers,
 )
 from app.database.session import SessionLocal
 from app.tools.base import registry
@@ -111,6 +112,7 @@ def _settings_out(prefs: dict) -> SettingsOut:
         ),
         manual_fallback=bool(prefs.get("manual_fallback", False)),
         local_model_only=bool(prefs.get("local_model_only", False)),
+        ollama_enabled=bool(prefs.get("ollama_enabled", False)),
         disabled_providers=normalize_disabled(prefs.get("disabled_providers")),
         provider_keys=provider_keys,
     )
@@ -161,6 +163,7 @@ def patch_settings(body: SettingsPatch, user: User = Depends(get_current_user),
     for key in (
         "response_length", "tone", "timezone", "preferred_provider",
         "free_models_only", "manual_fallback", "local_model_only",
+        "ollama_enabled",
     ):
         val = getattr(body, key)
         if val is not None:
@@ -183,6 +186,21 @@ def patch_settings(body: SettingsPatch, user: User = Depends(get_current_user),
                 f"Unknown provider(s): {', '.join(unknown)}.", "UNKNOWN_PROVIDER"
             )
         prefs["disabled_providers"] = normalize_disabled(body.disabled_providers)
+
+    if body.ollama_enabled is not None:
+        disabled = set(normalize_disabled(prefs.get("disabled_providers")))
+        if body.ollama_enabled:
+            disabled.discard("ollama")
+        else:
+            disabled.add("ollama")
+        prefs["disabled_providers"] = normalize_disabled(disabled)
+
+    if (
+        body.ollama_enabled is False
+        and prefs.get("preferred_provider") == "ollama"
+    ):
+        prefs["preferred_provider"] = "auto"
+        prefs.pop("model_name", None)
 
     user.prefs = prefs
     db.commit()
@@ -336,6 +354,9 @@ def provider_availability_for_user(
     _load_keys = _load_user_provider_keys(prefs)
     set_active_user_keys(frozenset(_load_keys))
     set_active_user_key_values(_load_keys)
+    set_active_user_providers(
+        {"ollama"} if prefs.get("ollama_enabled") else set()
+    )
     try:
         from app.services.provider_state import overview as _overview
         disabled = normalize_disabled(prefs.get("disabled_providers", []))
@@ -349,6 +370,7 @@ def provider_availability_for_user(
     finally:
         set_active_user_keys(frozenset())
         set_active_user_key_values({})
+        set_active_user_providers(set())
 
 
 def _load_user_provider_keys(prefs: dict) -> dict[str, str]:

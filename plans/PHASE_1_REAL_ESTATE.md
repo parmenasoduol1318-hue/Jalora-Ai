@@ -1,14 +1,42 @@
 # Phase 1 - Real Estate Tracker
 
-**Updated:** 2026-12-04
-**Current code migration head:** `v1ax_real_estate_money_decimal`
+**Updated:** 2026-12-07
+**Current code migration head:** `v1az_property_transaction_authorization`
+**Project-workspace preservation check (2026-12-07):** The existing Real Estate
+implementation was left unchanged. Its focused backend module passed 40/40
+tests and all 8 `real-estate.spec.ts` Chromium journeys passed. The first
+browser run exposed a test race: the stage selector's local draft was asserted
+before the PATCH response persisted it. The E2E now waits for and verifies the
+PATCH response before checking the saved API state. This confirms regression
+preservation only; the external/provider/legal/device/production gates below
+remain open, and Phase 1 is not being represented as fully accepted.
 **Current delivery-cycle note:** The isolated release candidate now stores all typed Real Estate monetary columns as `NUMERIC(14,2)`, validates API money input to cents, and preflights legacy rows so fractional cents or out-of-range values block migration without automatic rounding. Focused migration and Real Estate tests cover exact-cent payment allocation and the preflight failure/no-schema-change path. PostgreSQL offline SQL generation emits explicit `USING` casts. The local shared Jalora chat also completed the requested authenticated text/reply round-trip. No production database was modified; live PostgreSQL migration/restore, external provider/legal acceptance and physical-device acceptance remain open. See the current release acceptance report for exact final suite results.
+
+**Visual continuation (2026-12-07):** The shared Jalora navy/emerald design
+foundation applies to the existing Real Estate view, and its listing cards
+receive restrained surface treatment. No listing, market, price, contact, map,
+or verification data is fabricated; existing APIs, access control and role
+workflows remain in place. This pass does not yet deliver the full premium
+property-search/map/gallery redesign described in the visual specification;
+role-specific visual review and the Real Estate regression run remain required.
+
+**Owner/provider transaction consent (2026-12-08):** Listings and imported
+property sources now default to no Jalora transaction authorization. An owner
+must explicitly authorize Jalora's enquiry/viewing/offer workflow or provide a
+validated HTTPS owner-approved platform URL before publishing. External-source
+enquiries are rejected unless the logged-in source owner explicitly opts in
+and chooses Jalora routing. No payment processing or external message delivery
+is implied. Migration `v1az_property_transaction_authorization` adds the
+default-deny flags; controlled CSV/import connectors remain imports, not live
+portal integrations. No provider API/feed credentials or partnership approvals
+are configured, so live platform inventory and external lead delivery remain
+unconnected.
 
 ## Status
 
 | Area | Status | Evidence / next |
 |---|---|---|
-| Listings/search/detail/media | FULLY IMPLEMENTED AND VERIFIED FOR JALORA'S OWN MARKETPLACE | Listing and discovery APIs read active records from Jalora's database; owner/agency workflows can publish listings and browser coverage verifies public seeker discovery, enquiry and viewing. No external property portal/MLS feed is connected in this deployment. Listing data is not independently verified unless its verification status says so; external feed integration and approved provider access remain open. |
+| Listings/search/detail/media | IMPLEMENTED FOR JALORA'S OWN MARKETPLACE; CONSENT ROUTING VERIFIED LOCALLY | Owner/agency workflows can explicitly authorize Jalora's enquiry/viewing/offer workflow or route to an approved HTTPS external listing. Unauthorized Jalora enquiry/viewing requests are blocked server-side. No external property portal/MLS feed is connected in this deployment; imported records are not live-synced. Listing data is not independently verified unless its verification status says so. |
 | Jalora Discover network | PARTIALLY IMPLEMENTED; LOCAL ARCHITECTURE VERIFIED | Dedicated source registry, sync-run history, idempotent imported-source records, explainable duplicate matching, public/internal/external result search, public listing detail without private addresses, external-enquiry lead recording, Africa country/currency configuration, expanded categories/transaction types, natural-language parsing, development projects and distinct unit inventory are implemented and covered by 38 passing Real Estate API tests and 8 passing Chromium journeys. Real external feeds, live availability sync and approved external lead delivery remain blocked or incomplete. See `PHASE_1_JALORA_DISCOVER.md`. |
 | Multi-role onboarding/workspaces | IMPLEMENTED AND VERIFIED WITH API + BROWSER ACCEPTANCE | Browser onboarding saves tenant and owner roles, switches workspaces, and verifies tenant capability restrictions versus owner management access. The role workspace launcher provides consumer/seeker, tenant/renter, owner/landlord, property-manager, agent/agency and developer entry points; the full 8-test Chromium suite verifies these role journeys. API failure cases reject an unselected preferred role and an unknown role without mutating the saved preference. Professional authorization remains organization-based. |
 | Offers/history/transactions | IMPLEMENTED AND VERIFIED FOR LOCAL REVIEW RECORDS | v1ag offer history plus v1ar sale-document history. Accepted lead-linked offers support a non-binding draft, seller submission, buyer review, seller final approval, closing progression, and participant-scoped executed-PDF archiving. The archive upload no longer depends on AI extraction; API permission/file-type/download gates and a seller/buyer Chromium review-upload-download-close flow pass. Buyer identity takes precedence over organization membership. Signature authenticity, title transfer, legal validity, and payment settlement are not verified; external signing remains open. |
