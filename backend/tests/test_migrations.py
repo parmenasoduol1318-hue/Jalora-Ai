@@ -116,6 +116,67 @@ def test_upgrade_on_empty_db_creates_full_schema():
     assert "jalora_transaction_authorized" in columns["property_sources"]
 
 
+def test_idea_project_migration_preserves_existing_task_foreign_keys():
+    _reset()
+    command.upgrade(CFG, "v1ax_real_estate_money_decimal")
+    try:
+        with SessionLocal() as db:
+            owner = User(email="existing-task@test.invalid", password_hash="unused")
+            db.add(owner)
+            db.flush()
+            task_id = new_id()
+            step_id = new_id()
+            now = utcnow().isoformat()
+            db.execute(
+                text(
+                    "INSERT INTO tasks "
+                    "(id, user_id, goal, status, contract_version, input_data, "
+                    "current_step, progress, trigger_data, created_at, started_at, "
+                    "updated_at) VALUES (:id, :user_id, :goal, :status, :version, "
+                    "'{}', 0, 0, '{}', :created_at, :started_at, :updated_at)"
+                ),
+                {
+                    "id": task_id,
+                    "user_id": owner.id,
+                    "goal": "Existing task",
+                    "status": "completed",
+                    "version": "0",
+                    "created_at": now,
+                    "started_at": now,
+                    "updated_at": now,
+                },
+            )
+            db.execute(
+                text(
+                    "INSERT INTO task_steps "
+                    "(id, task_id, idx, description, status, updated_at) "
+                    "VALUES (:id, :task_id, 0, 'Existing step', 'done', :updated_at)"
+                ),
+                {"id": step_id, "task_id": task_id, "updated_at": now},
+            )
+            db.commit()
+
+        command.upgrade(CFG, "head")
+
+        with engine.connect() as conn:
+            assert conn.execute(
+                text("SELECT task_id FROM task_steps WHERE id = :id"),
+                {"id": step_id},
+            ).scalar_one() == task_id
+            assert conn.execute(
+                text("SELECT idea_project_id FROM tasks WHERE id = :id"),
+                {"id": task_id},
+            ).scalar_one() is None
+            assert not conn.exec_driver_sql("PRAGMA foreign_key_check").all()
+            version = conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert version == ScriptDirectory.from_config(CFG).get_current_head()
+    finally:
+        _reset()
+        init_db()
+
+
 def test_migration_graph_has_one_head():
     assert len(ScriptDirectory.from_config(CFG).get_heads()) == 1
 

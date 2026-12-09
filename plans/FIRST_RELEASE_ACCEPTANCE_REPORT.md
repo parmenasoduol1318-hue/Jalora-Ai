@@ -100,6 +100,19 @@ or production configuration change was made. The release remains not ready until
 an authorized provider feed and any required external delivery/payment
 integrations are configured and separately accepted.
 
+## Local Redis and migration verification (2026-12-08)
+
+The released local backend now runs through the existing frontend proxy. Its
+health endpoint returned HTTP 200 with `env=development` and database, Redis,
+and storage all healthy. The local SQLite database was upgraded to
+`v1az_property_transaction_authorization`; integrity and foreign-key checks
+passed. The SQLite project migration now disables foreign-key enforcement only
+while rebuilding the `tasks` table, preserving existing task-step references.
+A regression test covers that populated-table migration case.
+
+This verifies only the local development services. Render/production Redis,
+configuration, and authenticated public chat remain unverified and unchanged.
+
 ## Production and type-check continuation (2026-12-06)
 
 This continuation was developed on `jalora-platform-recovery-20261206`, based

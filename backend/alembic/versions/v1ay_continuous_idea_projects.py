@@ -1,15 +1,33 @@
 """Add persistent project collaboration, activity and versions."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import sqlalchemy as sa
 
-from alembic import op
+from alembic import context, op
+from alembic.operations import BatchOperations
 
 revision: str = "v1ay_continuous_idea_projects"
 down_revision: str | Sequence[str] | None = "v1ax_real_estate_money_decimal"
 branch_labels = None
 depends_on = None
+
+
+def _alter_tasks(operation: Callable[[BatchOperations], None]) -> None:
+    connection = op.get_bind()
+    if connection.dialect.name != "sqlite":
+        with op.batch_alter_table("tasks") as batch:
+            operation(batch)
+        return
+
+    try:
+        with context.get_context().autocommit_block():
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            with op.batch_alter_table("tasks", recreate="always") as batch:
+                operation(batch)
+    finally:
+        with context.get_context().autocommit_block():
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
 
 
 def upgrade() -> None:
@@ -51,7 +69,7 @@ def upgrade() -> None:
     op.create_index(
         "ix_idea_projects_status", "idea_projects", ["status"], unique=False
     )
-    with op.batch_alter_table("tasks") as batch:
+    def add_project_link(batch: BatchOperations) -> None:
         batch.add_column(
             sa.Column("idea_project_id", sa.String(length=32), nullable=True)
         )
@@ -64,6 +82,8 @@ def upgrade() -> None:
         batch.create_index(
             "ix_tasks_idea_project_id", ["idea_project_id"], unique=False
         )
+
+    _alter_tasks(add_project_link)
 
     op.create_table(
         "idea_project_members",
@@ -279,11 +299,13 @@ def downgrade() -> None:
     op.drop_index("ix_idea_project_members_access", table_name="idea_project_members")
     op.drop_table("idea_project_members")
     op.drop_index("ix_tasks_idea_project_id", table_name="tasks")
-    with op.batch_alter_table("tasks") as batch:
+    def remove_project_link(batch: BatchOperations) -> None:
         batch.drop_constraint(
             "fk_tasks_idea_project_id_idea_projects", type_="foreignkey"
         )
         batch.drop_column("idea_project_id")
+
+    _alter_tasks(remove_project_link)
     op.drop_index("ix_idea_projects_status", table_name="idea_projects")
     op.drop_column("idea_projects", "revision")
     op.drop_column("idea_projects", "current_milestone")
