@@ -42,6 +42,9 @@ a registered executable are not discovered.
   in the receipt. Otherwise report an uncertain result.
 - Request a graceful close only for an app launched in this companion session.
 - Open a public HTTP(S) link after local approval when that scope was granted.
+- View recent browser task status and extracted page evidence on demand when
+  `browser.evidence.read` was granted. This read-only scope never transfers
+  website credentials, cookies, or browser storage state.
 - Capture OCR text from the approved app's foreground window, if OCR dependencies
   and the Tesseract executable are installed.
 
@@ -80,4 +83,5 @@ MFA, application restrictions, secure desktops, or OS consent. Closing Jalora
 while an action is in progress can leave its result uncertain. Verified
 receipts are returned to the central task, but real multi-app planning,
 connection-loss recovery, signing, and interactive device acceptance have not
-been demonstrated.
+been demonstrated. Interrupted browser tasks are resumed from the authenticated
+Jalora task view; the Windows companion only displays shared task context.

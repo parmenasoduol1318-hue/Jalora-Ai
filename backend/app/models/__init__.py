@@ -14,6 +14,7 @@ from app.models.agent import AgentRun, Approval, ActivityLog
 from app.models.task import Task, TaskStep
 from app.models.comms import CommsIdentity
 from app.models.credential import Credential
+from app.models.browser import BrowserEvidence, BrowserSessionState
 from app.models.integration import Integration
 from app.models.device import (
     DeviceConnection,
@@ -121,6 +122,8 @@ __all__ = [
     "TaskStep",
     "CommsIdentity",
     "Credential",
+    "BrowserEvidence",
+    "BrowserSessionState",
     "Integration",
     "DeviceConnection",
     "DeviceMessage",

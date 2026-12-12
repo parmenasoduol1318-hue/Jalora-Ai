@@ -850,17 +850,18 @@ export interface OllamaRouteEvent {
 
 export interface OllamaMemorySnapshot {
   enabled: boolean;
-  healthy: boolean;
-  last_check: number;
-  free_gb: number;
-  heavy_model: string;
-  mid_model: string;
-  light_model: string;
-  survival_model: string;
-  loaded: Record<string, number>;
-  installed: string[];
-  last_unloaded: string[];
-  events: string[];
+  connected?: boolean;
+  healthy?: boolean;
+  last_check?: number;
+  free_gb?: number;
+  heavy_model?: string;
+  mid_model?: string;
+  light_model?: string;
+  survival_model?: string;
+  loaded?: Record<string, number>;
+  installed?: string[];
+  last_unloaded?: string[];
+  events?: string[];
 }
 
 export interface UserPlan {

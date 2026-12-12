@@ -18,6 +18,7 @@ from sqlalchemy import func, select
 from app.context import set_tool_context, ToolContext
 from app.database.session import SessionLocal
 from app.models.credential import Credential
+from app.models.browser import BrowserSessionState
 from app.models.user import User
 from app.services import browser_driver, browser_session, credential_store
 from app.services.browser_driver import DriverError, FakeDriver
@@ -71,7 +72,16 @@ def _run_flow(user_id: str, steps: list[tuple[str, dict]]):
     async def runner():
         session: BrowserSession | None = None
         try:
-            set_tool_context(ToolContext(user_id=user_id, run_id="r-unit"))
+            with SessionLocal() as db:
+                if db.get(User, user_id) is None:
+                    db.add(User(
+                        id=user_id,
+                        email=f"{user_id}@browser.test",
+                        name="Browser Test",
+                        password_hash="!",
+                    ))
+                    db.commit()
+            set_tool_context(ToolContext(user_id=user_id))
             out = []
             for name, args in steps:
                 spec = registry.get(name)
@@ -237,6 +247,286 @@ def test_browser_close_releases_session():
         assert browser_session.get_session(user) is None
         set_tool_context(None)
     asyncio.run(run())
+
+
+def test_opt_in_browser_state_is_encrypted_and_explicit_close_clears_it(monkeypatch):
+    user = _user_id("browser-persistence@test.com")
+    private_url = "https://bank.example.com/accounts?access_token=very-secret"
+    browser_session.set_persistence_enabled(user, True)
+    original_driver = FakeDriver(pages=PAGES)
+    original_driver.persisted_storage_state = {
+        "cookies": [{"name": "session", "value": "private-cookie-value"}],
+    }
+    session = BrowserSession(user_id=user, driver=original_driver)
+    session.persist_across_tasks = True
+    browser_session.attach_session(session)
+
+    async def save_and_restore():
+        await session.navigate(private_url)
+        await browser_session.close_user_session(user, preserve_state=True)
+        restored = await browser_session.open_session(user)
+        return restored
+
+    monkeypatch.setattr(
+        browser_session,
+        "create_driver",
+        lambda: FakeDriver(pages=PAGES),
+    )
+    restored = asyncio.run(save_and_restore())
+    with SessionLocal() as db:
+        saved = db.get(BrowserSessionState, user)
+        assert saved is not None and saved.enabled
+        assert saved.encrypted_state
+        assert "private-cookie-value" not in saved.encrypted_state
+        assert "access_token=very-secret" not in saved.encrypted_state
+        saved_session = json.loads(credential_store.fernet_decrypt(saved.encrypted_state))
+        assert saved_session["history"] == [private_url]
+    assert restored.driver.persisted_storage_state == {
+        "cookies": [{"name": "session", "value": "private-cookie-value"}],
+    }
+
+    asyncio.run(browser_session.close_user_session(user))
+    with SessionLocal() as db:
+        saved = db.get(BrowserSessionState, user)
+        assert saved is not None and saved.enabled
+        assert saved.encrypted_state is None
+    browser_session.set_persistence_enabled(user, False)
+    with SessionLocal() as db:
+        assert db.get(BrowserSessionState, user) is None
+
+
+def test_browser_evidence_is_owner_scoped_and_deletable(client, auth_headers):
+    owner_headers = auth_headers("browser-evidence@test.com")
+    outsider_headers = auth_headers("browser-evidence-outsider@test.com")
+    with SessionLocal() as db:
+        user_id = db.scalar(select(User.id).where(User.email == "browser-evidence@test.com"))
+    assert user_id
+    _attach(user_id, PAGES)
+    out, _ = _run_flow(user_id, [
+        ("browser_open", {"url": LOGIN_URL}),
+        ("browser_extract", {"format": "text"}),
+        ("browser_screenshot", {"full_page": True}),
+    ])
+    assert out[1]["success"] and out[2]["success"]
+    evidence_id = out[2]["data"]["evidence_id"]
+    listed = client.get("/api/browser/evidence", headers=owner_headers)
+    assert listed.status_code == 200
+    items = listed.json()
+    assert len(items) == 2
+    screenshot = next(item for item in items if item["id"] == evidence_id)
+    assert screenshot["source_url"] == LOGIN_URL
+    assert screenshot["task_status"] == "not_associated"
+    assert screenshot["artifact_url"]
+    assert client.get("/api/browser/evidence", headers=outsider_headers).json() == []
+    assert client.get(screenshot["artifact_url"], headers=owner_headers).status_code == 200
+
+    deleted = client.delete(
+        f"/api/browser/evidence/{evidence_id}", headers=owner_headers,
+    )
+    assert deleted.status_code == 204
+    assert client.get(screenshot["artifact_url"], headers=owner_headers).status_code == 404
+
+
+def test_browser_extract_flags_human_verification_and_sanitizes_evidence_urls():
+    user = "u-human-handoff"
+    page = (
+        "<html><head><title>Verify account</title></head><body>"
+        "<p>Enter the one-time verification code from your authenticator.</p>"
+        "<input id='otp' autocomplete='one-time-code'>"
+        "</body></html>"
+    )
+    _attach(user, {LOGIN_URL: page})
+    out, _ = _run_flow(user, [
+        ("browser_open", {"url": LOGIN_URL}),
+        ("browser_extract", {"format": "text"}),
+    ])
+    assert out[1]["data"]["human_handoff"]["required"] is True
+    assert "mfa" in out[1]["data"]["human_handoff"]["challenge_types"]
+    from app.services.browser_evidence import sanitize_evidence_url
+
+    assert sanitize_evidence_url(
+        "https://example.com/path?access_token=secret&view=tasks#secret"
+    ) == "https://example.com/path?access_token=%5Bredacted%5D&view=tasks"
+
+
+def test_real_driver_aborts_private_redirect_requests():
+    from types import SimpleNamespace
+
+    driver = browser_driver.RealPlaywrightDriver()
+    main_frame = object()
+    driver._page = SimpleNamespace(main_frame=main_frame)
+
+    class Request:
+        url = "http://127.0.0.1:8000/admin"
+        frame = main_frame
+
+        @staticmethod
+        def is_navigation_request():
+            return True
+
+    class Route:
+        request = Request()
+        aborted = False
+
+        async def abort(self):
+            self.aborted = True
+
+        async def continue_(self):
+            raise AssertionError("Private navigation must be aborted.")
+
+    route = Route()
+
+    async def run():
+        await driver._guard_route(route)
+
+    asyncio.run(run())
+    assert route.aborted
+    with pytest.raises(DriverError) as exc:
+        driver._raise_if_navigation_blocked()
+    assert exc.value.code == "BLOCKED_PRIVATE"
+
+
+def test_authenticated_download_redirect_is_revalidated(monkeypatch):
+    from types import SimpleNamespace
+
+    requests = []
+
+    class Response:
+        status = 302
+        headers = {"location": "http://127.0.0.1:8000/private"}
+
+    class Request:
+        async def get(self, url, **_kwargs):
+            requests.append(url)
+            return Response()
+
+    driver = browser_driver.RealPlaywrightDriver()
+    driver._page = SimpleNamespace(request=Request())
+    monkeypatch.setattr(
+        browser_driver.url_safety,
+        "validate_external_url",
+        lambda url, **_kwargs: "BLOCKED_PRIVATE" if "127.0.0.1" in url else None,
+    )
+
+    with pytest.raises(DriverError) as exc:
+        asyncio.run(driver.download("https://files.example.com/report.pdf"))
+    assert exc.value.code == "BLOCKED_PRIVATE"
+    assert requests == ["https://files.example.com/report.pdf"]
+
+
+def test_real_browser_local_authenticated_login_mfa_and_session_restore(
+    monkeypatch, tmp_path,
+):
+    import http.server
+    import threading
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs
+
+    from app.services import browser_challenges
+
+    pytest.importorskip("playwright")
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/login":
+                body = (
+                    "<form method='post' action='/login'>"
+                    "<input id='username' name='username'>"
+                    "<input id='password' name='password' type='password'>"
+                    "<button type='submit'>Sign in</button></form>"
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/dashboard" and "session=authorized" in self.headers.get("Cookie", ""):
+                body = (
+                    "<title>Local private dashboard</title>"
+                    "<h1>Authenticated dashboard</h1>"
+                    "<p>Enter the one-time verification code to continue.</p>"
+                    "<input id='verification' autocomplete='one-time-code'>"
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(302)
+            self.send_header("Location", "/login")
+            self.end_headers()
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            fields = parse_qs(body.decode())
+            self.send_response(303)
+            if fields.get("username") == ["authorized-user"] and fields.get("password") == ["local-secret"]:
+                self.send_header("Set-Cookie", "session=authorized; Path=/; HttpOnly; SameSite=Lax")
+                self.send_header("Location", "/dashboard")
+            else:
+                self.send_header("Location", "/login")
+            self.end_headers()
+
+        def log_message(self, _format, *_args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setattr(
+        browser_driver,
+        "get_settings",
+        lambda: SimpleNamespace(browse_allow_private=True),
+    )
+    driver = browser_driver.RealPlaywrightDriver()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+
+    async def run():
+        try:
+            await driver.start()
+        except DriverError as exc:
+            if exc.code == "BROWSER_UNAVAILABLE":
+                pytest.skip("No local Chromium/Edge browser is installed.")
+            raise
+        try:
+            await driver.goto(f"{base_url}/login")
+            await driver.fill("#username", "authorized-user")
+            await driver.fill("#password", "local-secret")
+            await driver.click("button[type=submit]")
+            assert await driver.url() == f"{base_url}/dashboard"
+            page = await driver.content()
+            assert "Authenticated dashboard" in page
+            handoff = browser_challenges.detect_human_handoff(page)
+            assert handoff["required"] is True
+            assert "mfa" in handoff["challenge_types"]
+
+            screenshot_path = tmp_path / "authenticated-page.png"
+            await driver.screenshot(str(screenshot_path), full_page=True)
+            assert screenshot_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+            storage_state = await driver.storage_state()
+            assert any(
+                cookie["name"] == "session" and cookie["value"] == "authorized"
+                for cookie in storage_state["cookies"]
+            )
+        finally:
+            await driver.close()
+
+        restored = browser_driver.RealPlaywrightDriver()
+        try:
+            await restored.start_with_storage_state(storage_state)
+            await restored.goto(f"{base_url}/dashboard")
+            assert "Authenticated dashboard" in await restored.content()
+        finally:
+            await restored.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
 
 
 # --------------------------------------------------------------------------- #
@@ -521,6 +811,80 @@ def test_saved_credential_api_hides_secret_and_revoke_is_owner_scoped(
     )
     assert revoked.status_code == 204
     assert client.get("/api/browser/credentials", headers=owner_headers).json() == []
+
+
+def test_website_login_can_be_connected_through_api_without_returning_secret(
+    client, auth_headers,
+):
+    headers = auth_headers("credential-connect@test.com")
+    response = client.post(
+        "/api/browser/credentials",
+        headers=headers,
+        json={
+            "domain": "https://portal.example.com",
+            "username": "authorized-user",
+            "secret": "user-authorized-password",
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert response.json()["domain"] == "portal.example.com"
+    assert "secret" not in response.json()
+    assert "user-authorized-password" not in response.text
+    with SessionLocal() as db:
+        user_id = db.scalar(
+            select(User.id).where(User.email == "credential-connect@test.com")
+        )
+        row = credential_store.get_credential(
+            db, user_id=user_id, domain="portal.example.com",
+        )
+        assert row is not None
+        assert "user-authorized-password" not in row.secret
+        assert credential_store.decrypt_row(row) == (
+            "authorized-user", "user-authorized-password",
+        )
+
+    invalid = client.post(
+        "/api/browser/credentials",
+        headers=headers,
+        json={
+            "domain": "portal.example.com/settings",
+            "username": "authorized-user",
+            "secret": "password",
+        },
+    )
+    assert invalid.status_code == 400
+
+
+def test_browser_session_persistence_is_opt_in_and_revocable(client, auth_headers):
+    headers = auth_headers("browser-persistence-api@test.com")
+    enabled = client.post(
+        "/api/browser/session-persistence",
+        headers=headers,
+        json={"enabled": True},
+    )
+    assert enabled.status_code == 200
+    assert enabled.json()["enabled"] is True
+    assert client.get("/api/browser/status", headers=headers).json()["browser"][
+        "persist_across_tasks"
+    ] is True
+    with SessionLocal() as db:
+        user_id = db.scalar(
+            select(User.id).where(User.email == "browser-persistence-api@test.com")
+        )
+        saved = db.get(BrowserSessionState, user_id)
+        assert saved is not None and saved.enabled
+
+    disabled = client.post(
+        "/api/browser/session-persistence",
+        headers=headers,
+        json={"enabled": False},
+    )
+    assert disabled.status_code == 200
+    assert client.get("/api/browser/status", headers=headers).json()["browser"][
+        "persist_across_tasks"
+    ] is False
+    with SessionLocal() as db:
+        assert db.get(BrowserSessionState, user_id) is None
 
 
 def test_credential_domain_normalization():

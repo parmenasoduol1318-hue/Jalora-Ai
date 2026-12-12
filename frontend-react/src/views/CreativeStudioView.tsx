@@ -154,7 +154,16 @@ interface GenJob {
   status: string;
   progress_pct?: number;
   message?: string;
-  outputs?: { asset_id?: string; url?: string; meta?: Record<string, unknown> }[];
+  error_code?: string | null;
+  error_message?: string | null;
+  outputs?: {
+    asset_id?: string;
+    url?: string;
+    filename?: string;
+    file_type?: MediaType;
+    size_bytes?: number;
+    meta?: Record<string, unknown>;
+  }[];
   created_at?: string;
 }
 
@@ -373,10 +382,9 @@ function OfflineBanner() {
   return (
     <div style={{ background: "rgba(255,184,0,0.15)", border: "1px solid rgba(255,184,0,0.4)",
       borderRadius: 8, padding: "10px 14px", fontSize: 12, color: "#ffd43b" }}>
-      <strong>Offline mode:</strong> No cloud image provider configured or quota exhausted.
-      Falling back to the local procedural engine which draws prompt-aware shapes
-      (tree, house, person, car, etc.) using Pillow. Install torch+diffusers or set
-      an API key for photorealistic results.
+      <strong>Local mode:</strong> This device can create a basic procedural image without a cloud key.
+      It is labeled non-AI and is not suitable for accurate portraits or photorealistic scenes.
+      Connect a supported image provider for model-generated results.
     </div>
   );
 }
@@ -401,6 +409,8 @@ function ImageGenView({ toast }: { toast: ToastFn }) {
   const [prompt, setPrompt] = useState("");
   const [negative, setNegative] = useState("");
   const [aspect, setAspect] = useState("16:9");
+  const [generationMode, setGenerationMode] = useState("cinematic");
+  const [resolution, setResolution] = useState("1080p");
   const [provider, setProvider] = useState("auto");
   const [seed, setSeed] = useState("");
   const [strength, setStrength] = useState(0.75);
@@ -408,13 +418,50 @@ function ImageGenView({ toast }: { toast: ToastFn }) {
   const [maskAsset, setMaskAsset] = useState<string>("");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<MediaAsset | null>(null);
+  const [job, setJob] = useState<GenJob | null>(null);
+  const [pollId, setPollId] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [grounding, setGrounding] = useState<Record<string, unknown> | null>(null);
+  const [stockQuery, setStockQuery] = useState("");
+  const [stockKind, setStockKind] = useState("image");
+  const [stockItems, setStockItems] = useState<Array<Record<string, unknown>>>([]);
+  const [stockBusy, setStockBusy] = useState(false);
+  const searchStock = async () => {
+    if (!stockQuery.trim()) return;
+    setStockBusy(true);
+    try {
+      const res = await api<{ success: boolean; items: Array<Record<string, unknown>> }>(
+        `/api/creative/stock/search?query=${encodeURIComponent(stockQuery.trim())}&kind=${encodeURIComponent(stockKind)}&per_page=16`,
+      );
+      setStockItems(res.items || []);
+    } catch (err: unknown) {
+      toast((err as Error).message || "Stock search failed", true);
+    } finally {
+      setStockBusy(false);
+    }
+  };
+  const resolveTrends = async () => {
+    if (!prompt.trim()) return;
+    try {
+      const res = await api<{ success: boolean; grounding: Record<string, unknown> }>(
+        "/api/creative/trends/resolve",
+        { method: "POST", body: { prompt } },
+      );
+      setGrounding(res.grounding);
+      toast("Prompt grounding updated");
+    } catch (err: unknown) {
+      toast((err as Error).message || "Trend grounding failed", true);
+    }
+  };
 
   const gen = async () => {
     if (!prompt.trim()) return;
     setBusy(true);
+    setErrorMessage(null);
     try {
       const body: Record<string, unknown> = {
         prompt, aspect_ratio: aspect, provider, num_variations: 1, strength,
+        generation_mode: generationMode, resolution,
       };
       if (negative.trim()) body.negative_prompt = negative;
       if (seed.trim()) body.seed = parseInt(seed, 10);
@@ -424,15 +471,73 @@ function ImageGenView({ toast }: { toast: ToastFn }) {
         // cloud providers ignore strength/mask; harmless to omit
         delete body.strength;
       }
-      const res = await api<{ success: boolean; asset?: MediaAsset }>(
-        "/api/creative/generate/image", { method: "POST", body });
-      if (res.success) { setResult(res.asset ?? null); toast("Image generated"); }
+      const res = await api<{ success: boolean; job?: GenJob }>(
+        "/api/creative/generate/image/jobs", { method: "POST", body });
+      if (res.success && res.job) {
+        setResult(null);
+        setJob(res.job);
+        setPollId(res.job.id);
+        toast("Image generation started");
+      }
     } catch (err: unknown) {
-      toast((err as Error).message || "Image generation failed", true);
+      const message = (err as Error).message || "Image generation failed";
+      setErrorMessage(message);
+      toast(message, true);
     } finally {
       setBusy(false);
     }
   };
+
+  useEffect(() => {
+    if (!pollId) return;
+    const iv = window.setInterval(async () => {
+      try {
+        const res = await api<{ success: boolean; job?: GenJob }>(
+          "/api/creative/generation-jobs/" + pollId);
+        const current = res.job;
+        if (!current) return;
+        setJob(current);
+        if (current.status === "completed" && current.outputs?.length) {
+          const output = current.outputs[0];
+          setResult({
+            id: output.asset_id || current.id,
+            filename: output.filename || "generated-image",
+            file_type: "image",
+            size_bytes: output.size_bytes || 0,
+            url: mediaUrl(output.url || ""),
+            metadata: output.meta || {},
+          });
+          setPollId(null);
+          toast(output.meta?.ai === false
+            ? "Image created with the labeled local fallback"
+            : "Image generated");
+        } else if (current.status === "failed" || current.status === "cancelled") {
+          const message = current.error_message || current.message || "Image generation failed";
+          setErrorMessage(message);
+          setPollId(null);
+          toast(message, true);
+        }
+      } catch (err: unknown) {
+        const message = (err as Error).message || "Image status check failed";
+        setErrorMessage(message);
+        setPollId(null);
+        toast(message, true);
+      }
+    }, 1200);
+    return () => window.clearInterval(iv);
+  }, [pollId, toast]);
+
+  const cancel = async () => {
+    if (!job) return;
+    try {
+      await api<{ success: boolean }>(
+        "/api/creative/generation-jobs/" + job.id + "/cancel", { method: "POST" });
+    } catch (err: unknown) {
+      toast((err as Error).message || "Cancel failed", true);
+    }
+    setPollId(null);
+  };
+  const isRunning = job?.status === "queued" || job?.status === "running";
 
   return (
     <div style={{ maxWidth: 820, width: "100%", margin: "0 auto" }}>
@@ -443,6 +548,21 @@ function ImageGenView({ toast }: { toast: ToastFn }) {
           <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)" }}>Prompt / Description</label>
           <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={3}
             placeholder="Cinematic portrait of a cyberpunk explorer in neon rain, 8k..." style={{ width: "100%" }} />
+          <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 6 }}>
+            <button type="button" className="btn small" onClick={() => void resolveTrends()}>
+              Resolve current facts / trends
+            </button>
+          </div>
+          {grounding && (
+            <div style={{ marginTop: 8, fontSize: 11, color: "var(--text-dim)",
+              border: "1px solid var(--border)", borderRadius: 8, padding: 10,
+              background: "var(--bg-3)" }}>
+              {grounding.entity ? <>Resolved entity: <strong>{String(grounding.entity)}</strong><br /></> : null}
+              {grounding.office ? <>Office: {String(grounding.office)}<br /></> : null}
+              {grounding.source ? <>Source: {String(grounding.source)}<br /></> : null}
+              Synthetic/public-figure disclaimer: {String(grounding.policy || "AI-generated label recommended")}
+            </div>
+          )}
         </div>
         <div>
           <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)" }}>Negative Prompt</label>
@@ -451,7 +571,12 @@ function ImageGenView({ toast }: { toast: ToastFn }) {
         </div>
         <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
           <Sel label="Aspect" value={aspect} onChange={setAspect}
-            options={[["16:9", "16:9 Landscape"], ["9:16", "9:16 Vertical"], ["1:1", "1:1 Square"], ["4:3", "4:3 Standard"]]} />
+            options={[["16:9", "16:9 Landscape"], ["9:16", "9:16 Vertical"], ["1:1", "1:1 Square"], ["4:5", "4:5 Portrait"], ["4:3", "4:3 Standard"]]} />
+          <Sel label="Style mode" value={generationMode} onChange={setGenerationMode}
+            options={[["cinematic", "Cinematic"], ["photorealistic", "Photorealistic"],
+              ["stylized_3d", "Stylized 3D"], ["editorial", "Editorial illustration"]]} />
+          <Sel label="Target resolution" value={resolution} onChange={setResolution}
+            options={[["1080p", "1080p"], ["2k", "2K"], ["4k", "4K"]]} />
           <Sel label="Provider" value={provider} onChange={setProvider}
             options={[["auto", "Auto"], ["openai", "OpenAI (GPT Image 1)"],
               ["google", "Google (Gemini)"], ["local-ai", "Local AI (SDXL-Lightning)"],
@@ -480,10 +605,75 @@ function ImageGenView({ toast }: { toast: ToastFn }) {
             <input type="range" min={0} max={1} step={0.05} value={strength}
               onChange={(e) => setStrength(parseFloat(e.target.value) || 0)} style={{ width: "100%" }} />
           </div>
-          <button onClick={gen} disabled={busy} className="btn primary" style={{ padding: "11px 20px" }}>
-            {busy ? "Generating..." : "Generate Image"}
+          <button onClick={gen} disabled={busy || !!isRunning} className="btn primary" style={{ padding: "11px 20px" }}>
+            {busy ? "Starting..." : isRunning ? "Generating..." : "Generate Image"}
           </button>
+          {isRunning && <button className="btn danger small" onClick={cancel}>Cancel</button>}
         </div>
+        <p style={{ fontSize: 11, color: "var(--text-dim)", margin: 0 }}>
+          Generation runs in a background job. Resolution and style are requests to the selected provider;
+          actual output size depends on that provider. Local fallback images are labeled as non-AI.
+        </p>
+        <div style={{ borderTop: "1px solid var(--border)", paddingTop: 14 }}>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <strong style={{ fontSize: 13 }}>Royalty-free media</strong>
+            <input
+              value={stockQuery}
+              onChange={(event) => setStockQuery(event.target.value)}
+              placeholder="Search Pexels / Pixabay"
+              style={{ flex: 1, minWidth: 220 }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") void searchStock();
+              }}
+            />
+            <select value={stockKind} onChange={(event) => setStockKind(event.target.value)}>
+              <option value="image">Photos</option>
+              <option value="video">Videos</option>
+            </select>
+            <button type="button" className="btn small" disabled={stockBusy}
+              onClick={() => void searchStock()}>
+              {stockBusy ? "Searching..." : "Search"}
+            </button>
+          </div>
+          {stockItems.length > 0 && (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(150px,1fr))",
+              gap: 10, marginTop: 10 }}>
+              {stockItems.map((item) => (
+                <a key={String(item.id)} href={String(item.url || "")} target="_blank" rel="noreferrer"
+                  style={{ color: "inherit", textDecoration: "none", border: "1px solid var(--border)",
+                    borderRadius: 8, overflow: "hidden", background: "var(--bg-3)" }}>
+                  {item.thumbnail ? (
+                    <img src={String(item.thumbnail)} alt={String(item.title)}
+                      style={{ width: "100%", height: 100, objectFit: "cover" }} />
+                  ) : (
+                    <div style={{ height: 100, display: "grid", placeItems: "center",
+                      color: "var(--text-dim)", fontSize: 12 }}>Preview unavailable</div>
+                  )}
+                  <div style={{ padding: 8, fontSize: 11 }}>
+                    <strong style={{ display: "block", overflow: "hidden",
+                      textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{String(item.title)}</strong>
+                    {String(item.provider)} · {String(item.license)}
+                  </div>
+                </a>
+              ))}
+            </div>
+          )}
+        </div>
+        {job && isRunning && (
+          <div role="status" style={{ border: "1px solid var(--border)", borderRadius: 8,
+            padding: 12, background: "var(--bg-3)" }}>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
+              {job.provider || "auto"} · {job.status}
+            </div>
+            <div style={{ height: 6, background: "var(--bg-2)", borderRadius: 3, overflow: "hidden" }}>
+              <div style={{ width: `${num(job.progress_pct, 0)}%`, height: "100%",
+                background: "linear-gradient(90deg,#087cff,#00df91)" }} />
+            </div>
+            <p style={{ fontSize: 11, color: "var(--text-dim)", margin: "6px 0 0" }}>
+              {job.message || "Waiting for generation…"}
+            </p>
+          </div>
+        )}
         {provider === "local" && <OfflineBanner />}
         {result && (
           <div style={{ marginTop: 20, border: "1px solid var(--border)", borderRadius: 12, padding: 16,
@@ -496,6 +686,11 @@ function ImageGenView({ toast }: { toast: ToastFn }) {
                   fontWeight: 700, textTransform: "uppercase", padding: "3px 8px", borderRadius: 4,
                   background: "rgba(255,184,0,0.85)", color: "#1a1a1a",
                   border: "1px solid rgba(255,184,0,1)" }}>⚠ Procedural</span>
+              )}
+              {errorMessage && (
+                <p role="alert" style={{ fontSize: 12, color: "#ff6b6b", margin: 0 }}>
+                  {errorMessage}
+                </p>
               )}
             </div>
             <p style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 8 }}>
@@ -524,6 +719,10 @@ function VideoGenView({ toast }: { toast: ToastFn }) {
   const [prompt, setPrompt] = useState("");
   const [aspect, setAspect] = useState("16:9");
   const [duration, setDuration] = useState(5);
+  const [generationMode, setGenerationMode] = useState("cinematic");
+  const [resolution, setResolution] = useState("1080p");
+  const [fps, setFps] = useState("30");
+  const [includeAudio, setIncludeAudio] = useState(true);
   const [provider, setProvider] = useState("auto");
   const [refAsset, setRefAsset] = useState("");
   const [busy, setBusy] = useState(false);
@@ -537,7 +736,9 @@ function VideoGenView({ toast }: { toast: ToastFn }) {
     setBusy(true);
     try {
       const body: Record<string, unknown> = { prompt, aspect_ratio: aspect,
-        duration: parseFloat(String(duration)) || 5 };
+        duration: parseFloat(String(duration)) || 5,
+        generation_mode: generationMode, resolution, fps: Number(fps),
+        include_audio: includeAudio };
       if (provider !== "auto") body.provider = provider;
       if (refAsset) body.reference_asset_id = refAsset;
       const res = await api<{ success: boolean; job?: GenJob }>(
@@ -610,12 +811,20 @@ function VideoGenView({ toast }: { toast: ToastFn }) {
         </div>
         <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
           <Sel label="Format" value={aspect} onChange={setAspect}
-            options={[["16:9", "16:9 Widescreen"], ["9:16", "9:16 TikTok / Reels"]]} />
+            options={[["16:9", "16:9 Widescreen"], ["9:16", "9:16 TikTok / Reels"],
+              ["1:1", "1:1 Square"], ["4:5", "4:5 Portrait"]]} />
+          <Sel label="Generation mode" value={generationMode} onChange={setGenerationMode}
+            options={[["cinematic", "Cinema"], ["stylized_3d", "Stylized 3D"],
+              ["editorial", "Editorial / parody"], ["image_to_video", "Animate reference"]]} />
+          <Sel label="Target resolution" value={resolution} onChange={setResolution}
+            options={[["1080p", "1080p"], ["2k", "2K"], ["4k", "4K"]]} />
           <div style={{ flex: 1, minWidth: 110 }}>
             <label style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)" }}>Duration (s)</label>
-            <input type="number" min={1} max={60} value={duration}
-              onChange={(e) => setDuration(parseInt(e.target.value, 10) || 5)} style={{ width: "100%" }} />
+            <input type="number" min={1} max={15} value={duration}
+              onChange={(e) => setDuration(Math.min(15, Math.max(1, parseInt(e.target.value, 10) || 5)))} style={{ width: "100%" }} />
           </div>
+          <Sel label="Frame rate target" value={fps} onChange={setFps}
+            options={[["24", "24 fps"], ["30", "30 fps"], ["60", "60 fps"]]} />
           <Sel label="Provider" value={provider} onChange={setProvider}
             options={[["auto", "Auto (best available)"], ["openai", "OpenAI (Sora)"],
               ["google", "Google (Veo)"], ["local", "Local (Ken Burns)"]]} />
@@ -626,10 +835,19 @@ function VideoGenView({ toast }: { toast: ToastFn }) {
           </div>
         </div>
         <div style={{ display: "flex", gap: 10, alignItems: "flex-end" }}>
+          <label style={{ display: "inline-flex", gap: 8, alignItems: "center", fontSize: 12 }}>
+            <input type="checkbox" checked={includeAudio}
+              onChange={(event) => setIncludeAudio(event.target.checked)} />
+            Request generated audio (if provider supports it)
+          </label>
           <button onClick={gen} disabled={busy || !!job} className="btn primary"
             style={{ padding: "11px 20px" }}>{busy ? "Starting..." : "Generate Video Clip"}</button>
           {isRunning && <button className="btn danger small" onClick={cancel}>Cancel</button>}
         </div>
+        <p style={{ fontSize: 11, color: "var(--text-dim)", margin: 0 }}>
+          Provider APIs may cap resolution, duration, frame rate, and audio features below the selected target.
+          Synthetic public-figure scenes should use an explicitly editorial or stylized treatment.
+        </p>
 
         {job && isRunning && (
           <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 12, background: "var(--bg-3)" }}>
@@ -2666,6 +2884,8 @@ function ThreeDViewerView({ toast }: { toast: (msg: string, err?: boolean) => vo
   const [lightIntensity, setLightIntensity] = useState(2);
   const [resetVersion, setResetVersion] = useState(0);
   const [uploadBusy, setUploadBusy] = useState(false);
+  const [meshPrompt, setMeshPrompt] = useState("");
+  const [meshBusy, setMeshBusy] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -2829,12 +3049,43 @@ function ThreeDViewerView({ toast }: { toast: (msg: string, err?: boolean) => vo
     }
   };
 
+  const generateMesh = async () => {
+    if (!meshPrompt.trim()) {
+      toast("Enter a 3D mesh prompt.", true);
+      return;
+    }
+    setMeshBusy(true);
+    try {
+      const result = await api<{ success: boolean; job: GenJob }>(
+        "/api/creative/generate/3d",
+        { method: "POST", body: { prompt: meshPrompt, style: "realistic" } },
+      );
+      toast(`3D generation queued (${result.job.id.slice(0, 8)}).`);
+    } catch (error) {
+      toast(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      setMeshBusy(false);
+    }
+  };
+
   return (
     <div style={{ maxWidth: 1000, width: "100%", margin: "0 auto", display: "grid", gap: 12 }}>
       <h1 style={{ fontSize: 22, margin: 0 }}>3D Viewer</h1>
       <p style={{ color: "var(--text-dim)", fontSize: 13 }}>
         Open and inspect 3D objects, products, architectural models and scenes. Supported uploads: GLB, glTF, OBJ and STL. This is a model viewer, not a numerical chart.
       </p>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <input
+          value={meshPrompt}
+          onChange={(event) => setMeshPrompt(event.target.value)}
+          placeholder="Generate a rotatable 3D model, e.g. a low-poly Nairobi matatu"
+          style={{ flex: 1, minWidth: 260 }}
+        />
+        <button type="button" className="btn primary" disabled={meshBusy}
+          onClick={() => void generateMesh()}>
+          {meshBusy ? "Queuing..." : "Generate 3D mesh"}
+        </button>
+      </div>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         <input value={assetId} onChange={(event) => setAssetId(event.target.value)} placeholder="Uploaded 3D asset ID" style={{ flex: 1, minWidth: 220 }} />
         <button type="button" className="btn primary" onClick={() => void loadAsset()}>Load 3D asset</button>

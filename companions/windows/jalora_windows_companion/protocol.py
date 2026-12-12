@@ -135,6 +135,14 @@ class DeviceProtocolClient:
             token=access_token,
         )
 
+    def browser_evidence(self, device_token: str) -> dict:
+        """Read account-shared browser task context under the explicit device scope."""
+        return self._request(
+            "GET",
+            "/api/devices/browser-evidence/target",
+            token=device_token,
+        )
+
     def decide(self, access_token: str, command_id: str, nonce: str, approve: bool) -> dict:
         return self._request(
             "POST",

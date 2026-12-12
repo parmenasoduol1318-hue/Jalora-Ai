@@ -101,6 +101,47 @@ def _map_error(exc: Exception, provider: str) -> CreativeEngineError:
     return CreativeEngineError(msg, code, provider=provider)
 
 
+def _generation_prompt(req: GenRequest, *, media_kind: str) -> str:
+    """Translate the selected style into explicit, provider-neutral direction."""
+    mode = str((req.extra or {}).get("generation_mode") or "cinematic")
+    style = {
+        "photorealistic": (
+            "Photorealistic, natural materials and skin texture, physically "
+            "plausible lighting, deliberate composition, fine detail."
+        ),
+        "cinematic": (
+            "Cinematic composition, controlled camera language, motivated "
+            "lighting, intentional color grade, strong visual hierarchy."
+        ),
+        "stylized_3d": (
+            "Clearly stylized 3D render, dimensional forms, detailed materials, "
+            "soft global illumination and volumetric light; avoid mimicking a "
+            "real photograph."
+        ),
+        "editorial": (
+            "Editorial illustration with an unmistakably illustrated or "
+            "caricatured treatment; do not present invented events as documentary "
+            "photography."
+        ),
+        "image_to_video": (
+            "Animate the supplied reference image while preserving its subject "
+            "and composition; use smooth, physically coherent motion."
+        ),
+    }.get(mode, "")
+    resolution = str((req.extra or {}).get("resolution") or "")
+    delivery = (
+        f"Compose details for a {resolution} delivery target where supported."
+        if resolution else ""
+    )
+    audio = (
+        "Include synchronized natural ambient sound and effects when supported."
+        if media_kind == "video" and (req.extra or {}).get("include_audio", True)
+        else ""
+    )
+    pieces = [req.prompt.strip(), style, delivery, audio]
+    return "\n\n".join(piece for piece in pieces if piece)
+
+
 def validate_image_output(data: bytes, provider: str = "image",
                           min_quality: bool = False) -> dict | None:
     """QA validation: ensure a generated image is valid, non-empty, and above
@@ -207,22 +248,46 @@ class OpenAIImageProvider(ImageProvider):
         # Enhance prompts using prompt_engine for better DALL·E / GPT-Image results
         try:
             from app.services.creative import prompt_engine
-            display_prompt = prompt_engine.format_prompt(req.prompt, req.aspect_ratio)
+            display_prompt = prompt_engine.format_prompt(
+                _generation_prompt(req, media_kind="image"), req.aspect_ratio,
+            )
         except Exception:
             display_prompt = req.prompt
         try:
             client = self._client()
             outputs: list[GenOutput] = []
+            quality = (
+                "high"
+                if (req.extra or {}).get("resolution") in {"2k", "4k"}
+                else "medium"
+            )
             if req.reference_image and req.mask_image:
                 kwargs = dict(model=model, prompt=display_prompt, size=size, n=1)
+                if model.startswith("gpt-image"):
+                    kwargs["quality"] = quality
                 with open(req.reference_image, "rb") as img, open(req.mask_image, "rb") as mask:
                     resp = client.images.edit(image=img, mask=mask, **kwargs)
             elif req.reference_image:
+                kwargs = {
+                    "model": model,
+                    "prompt": display_prompt,
+                    "size": size,
+                    "n": req.num_variations,
+                }
+                if model.startswith("gpt-image"):
+                    kwargs["quality"] = quality
                 with open(req.reference_image, "rb") as img:
-                    resp = client.images.edit(model=model, image=img, prompt=display_prompt, size=size, n=req.num_variations)
+                    resp = client.images.edit(image=img, **kwargs)
             else:
-                resp = client.images.generate(model=model, prompt=display_prompt, size=size,
-                                              n=req.num_variations)
+                kwargs = {
+                    "model": model,
+                    "prompt": display_prompt,
+                    "size": size,
+                    "n": req.num_variations,
+                }
+                if model.startswith("gpt-image"):
+                    kwargs["quality"] = quality
+                resp = client.images.generate(**kwargs)
             for item in resp.data:
                 if getattr(item, "b64_json", None):
                     img_data = base64.b64decode(item.b64_json)
@@ -230,13 +295,17 @@ class OpenAIImageProvider(ImageProvider):
                     qm = validate_image_output(img_data, provider=self.name, min_quality=True)
                     outputs.append(GenOutput(img_data, ".png", "image/png",
                                              {"ai": True, "provider": self.name, "model": model,
+                                              "generation_mode": (req.extra or {}).get("generation_mode"),
+                                              "target_resolution": (req.extra or {}).get("resolution"),
                                               **(qm or {})}))
                 elif getattr(item, "url", None):
                     r = httpx.get(item.url, timeout=120)
                     r.raise_for_status()
                     validate_image_output(r.content, provider=self.name, min_quality=True)
                     outputs.append(GenOutput(r.content, ".png", "image/png",
-                                             {"ai": True, "provider": self.name, "model": model}))
+                                             {"ai": True, "provider": self.name, "model": model,
+                                              "generation_mode": (req.extra or {}).get("generation_mode"),
+                                              "target_resolution": (req.extra or {}).get("resolution")}))
             if not outputs:
                 raise CreativeEngineError("OpenAI returned no image data.", "EMPTY_OUTPUT",
                                           provider=self.name)
@@ -268,7 +337,7 @@ class GoogleImageProvider(ImageProvider):
                                       provider=self.name)
         model = req.model or self.settings.image_model or "gemini-2.5-flash-image"
         parts: list[dict] = []
-        prompt = req.prompt
+        prompt = _generation_prompt(req, media_kind="image")
         if req.negative_prompt:
             prompt += f"\nAvoid: {req.negative_prompt}"
         prompt += f"\nCompose for a {req.aspect_ratio} aspect ratio."
@@ -304,6 +373,8 @@ class GoogleImageProvider(ImageProvider):
                         qm = validate_image_output(img_data, provider=self.name, min_quality=True)
                         outputs.append(GenOutput(img_data, ext, mime,
                                                  {"ai": True, "provider": self.name, "model": model,
+                                                  "generation_mode": (req.extra or {}).get("generation_mode"),
+                                                  "target_resolution": (req.extra or {}).get("resolution"),
                                                   **(qm or {})}))
         if not outputs:
             raise CreativeEngineError("Google returned no image data.", "EMPTY_OUTPUT", provider=self.name)
@@ -365,6 +436,12 @@ class LocalImageProvider(ImageProvider):
 
         ram_gb = model_registry.available_ram_gb()
         device_str = model_registry.get_device_torch("auto", settings.image_local_device)
+        if device_str == "cpu" and settings.image_local_device == "auto":
+            logger.info(
+                "No local accelerator is available; skipping slow CPU diffusion "
+                "and using the labeled procedural fallback",
+            )
+            return None
 
         # If a specific model is configured, try it first — but if it doesn't
         # fit in available RAM, fall through to auto-selection of a smaller tier
@@ -416,7 +493,9 @@ class LocalImageProvider(ImageProvider):
         # Build enhanced prompt using structured type-aware templates
         image_type = req.extra.get("image_type") if req.extra else None
         enhanced = prompt_engine.format_prompt(
-            req.prompt, req.aspect_ratio, image_type=image_type,
+            _generation_prompt(req, media_kind="image"),
+            req.aspect_ratio,
+            image_type=image_type,
         )
         neg_prompt = prompt_engine.build_negative_prompt(req.negative_prompt)
         w, h = self._resolve_size(req, spec)
@@ -665,7 +744,8 @@ class LocalImageProvider(ImageProvider):
 
         ratio = {r: s for r, s in {
             "16:9": (1280, 720), "9:16": (720, 1280), "1:1": (1024, 1024),
-            "4:3": (1024, 768), "3:4": (768, 1024), "3:2": (1200, 800), "2:3": (800, 1200),
+            "4:5": (1024, 1280), "4:3": (1024, 768), "3:4": (768, 1024),
+            "3:2": (1200, 800), "2:3": (800, 1200),
         }.items()}.get(req.aspect_ratio, (1280, 720))
         outputs: list[GenOutput] = []
         for i in range(max(1, min(req.num_variations, 8))):
@@ -1172,7 +1252,7 @@ class OpenAIVideoProvider(VideoProvider):
             from openai import OpenAI
             client = OpenAI(api_key=self.settings.openai_api_key,
                             base_url=self.settings.openai_base_url)
-            create_kwargs = dict(model=model, prompt=req.prompt,
+            create_kwargs = dict(model=model, prompt=_generation_prompt(req, media_kind="video"),
                                  seconds=str(int(max(1, min(req.duration, 12)))),
                                  size=_sora_size(req.aspect_ratio))
             if req.reference_image:
@@ -1214,7 +1294,7 @@ class GoogleVideoProvider(VideoProvider):
             raise CreativeEngineError("Google AI is not configured.", "PROVIDER_NOT_CONFIGURED",
                                       provider=self.name)
         model = req.model or self.settings.video_model or "veo-3.1-fast-generate-preview"
-        instance: dict = {"prompt": req.prompt}
+        instance: dict = {"prompt": _generation_prompt(req, media_kind="video")}
         if req.reference_image:
             instance["image"] = {"imageBytes": base64.b64encode(req.reference_image.read_bytes()).decode(),
                                  "mimeType": _guess_mime(req.reference_image)}
@@ -1274,35 +1354,37 @@ class LocalVideoProvider(VideoProvider):
     name = "local"
     ai = False
     capabilities = {"text_to_video": True, "image_to_video": True, "max_duration": 60,
-                    "aspect_ratios": ["16:9", "9:16", "1:1", "4:3"], "audio": False,
+                    "aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "4:5"], "audio": False,
                     "procedural": True}
 
     def configured(self) -> bool:
         return True
 
     def generate(self, req: GenRequest, progress=None) -> list[GenOutput]:
-        import tempfile
+        from tempfile import TemporaryDirectory
 
         from app.services.creative import media_engine
 
         size = {"16:9": (1280, 720), "9:16": (720, 1280), "1:1": (1024, 1024),
-                "4:3": (1024, 768), "3:4": (768, 1024)}.get(req.aspect_ratio, (1280, 720))
-        tmp = Path(tempfile.mkdtemp())
-        dest = tmp / "local_motion.mp4"
-        if req.reference_image:
-            media_engine.image_to_video(req.reference_image, dest, duration=req.duration,
-                                        size=size, ken_burns=True, zoom_to=1.15)
-        else:
-            from app.services.creative.providers import LocalImageProvider
-            img_out = LocalImageProvider().generate(
-                GenRequest(kind="image", prompt=req.prompt, aspect_ratio=req.aspect_ratio,
-                           seed=req.seed))[0]
-            src = tmp / "src.png"
-            src.write_bytes(img_out.data)
-            media_engine.image_to_video(src, dest, duration=req.duration, size=size,
-                                        ken_burns=True, pan="auto")
-        return [GenOutput(dest.read_bytes(), ".mp4", "video/mp4",
-                          {"ai": False, "provider": "local-motion", "model": "jalora-kenburns"})]
+                "4:3": (1024, 768), "3:4": (768, 1024),
+                "4:5": (720, 900)}.get(req.aspect_ratio, (1280, 720))
+        with TemporaryDirectory(prefix="jalora-video-") as tmp_dir:
+            tmp = Path(tmp_dir)
+            dest = tmp / "local_motion.mp4"
+            if req.reference_image:
+                media_engine.image_to_video(req.reference_image, dest, duration=req.duration,
+                                            size=size, ken_burns=True, zoom_to=1.15)
+            else:
+                img_out = LocalImageProvider().generate(
+                    GenRequest(kind="image", prompt=req.prompt, aspect_ratio=req.aspect_ratio,
+                               seed=req.seed))[0]
+                src = tmp / "src.png"
+                src.write_bytes(img_out.data)
+                media_engine.image_to_video(src, dest, duration=req.duration, size=size,
+                                            ken_burns=True, pan="auto")
+            return [GenOutput(dest.read_bytes(), ".mp4", "video/mp4",
+                              {"ai": False, "provider": "local-motion",
+                               "model": "jalora-kenburns"})]
 
     def estimate_cost(self, req: GenRequest) -> float | None:
         return 0.0

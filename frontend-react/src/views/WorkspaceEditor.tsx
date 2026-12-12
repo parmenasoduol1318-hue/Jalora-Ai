@@ -59,6 +59,8 @@ export interface WorkspaceEditorProps {
   onSave: () => void;
   /** Translator function from the host view. */
   t: (key: string) => string;
+  wordWrap?: boolean;
+  minimap?: boolean;
 }
 
 interface MonacoLoadBoundaryProps {
@@ -155,7 +157,9 @@ function EditorFallback({
   );
 }
 
-export function WorkspaceEditor({ path, value, saving, onChange, onSave, t }: WorkspaceEditorProps) {
+export function WorkspaceEditor({
+  path, value, saving, onChange, onSave, t, wordWrap = true, minimap = true,
+}: WorkspaceEditorProps) {
   const [editorReady, setEditorReady] = useState(false);
   const [loadTimedOut, setLoadTimedOut] = useState(false);
 
@@ -210,6 +214,27 @@ export function WorkspaceEditor({ path, value, saving, onChange, onSave, t }: Wo
             value={value}
             onChange={onChange}
             loading={fallback}
+            options={{
+              automaticLayout: true,
+              bracketPairColorization: { enabled: true },
+              cursorBlinking: "smooth",
+              detectIndentation: true,
+              folding: true,
+              fontFamily: "Consolas, 'Courier New', monospace",
+              fontSize: 14,
+              glyphMargin: true,
+              guides: { bracketPairs: true, indentation: true },
+              lineNumbers: "on",
+              minimap: { enabled: minimap, side: "right", showSlider: "mouseover" },
+              mouseWheelZoom: true,
+              parameterHints: { enabled: true },
+              renderLineHighlight: "line",
+              scrollBeyondLastLine: false,
+              smoothScrolling: true,
+              stickyScroll: { enabled: true },
+              suggestOnTriggerCharacters: true,
+              wordWrap: wordWrap ? "on" : "off",
+            }}
             onMount={() => setEditorReady(true)}
           />
         </div>

@@ -8,6 +8,7 @@ import io
 import html
 import math
 import json
+import httpx
 from collections import defaultdict
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from app.api.creative._helpers import (
 from app.api.creative._schemas import (
     AudioGenerationRequest,
     ImageGenerationRequest,
+    ThreeDGenerationRequest,
     VideoGenerationRequest,
 )
 from app.api.deps import get_current_user
@@ -35,6 +37,7 @@ from app.errors import BadRequestError, NotFoundError, TooManyRequestsError
 from app.models.creative import GenerationJob
 from app.models.user import User
 from app.services.creative import CreativeEngineError, image_engine, jobs, providers, storage
+from app.services.creative.trend_grounder import resolve_grounding
 
 router = APIRouter(dependencies=[Depends(require_creative)])
 
@@ -86,6 +89,167 @@ def capabilities(settings: Settings = Depends(get_settings)):
     }
 
 
+@router.post("/trends/resolve")
+async def resolve_trend(payload: dict, user: User = Depends(get_current_user)):
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        raise BadRequestError("prompt is required.", "TREND_PROMPT_REQUIRED")
+    return {"success": True, "grounding": await resolve_grounding(prompt)}
+
+
+@router.get("/stock/search")
+def search_stock_media(
+    query: str,
+    kind: str = "image",
+    per_page: int = 12,
+    settings: Settings = Depends(get_settings),
+):
+    """Search Pexels or Pixabay for royalty-free media without storing provider keys."""
+    query = query.strip()
+    if not query:
+        raise BadRequestError("query is required.", "STOCK_QUERY_REQUIRED")
+    per_page = max(1, min(per_page, 40))
+    kind = kind.lower()
+    if kind not in {"image", "video"}:
+        raise BadRequestError("kind must be image or video.", "STOCK_KIND_INVALID")
+
+    provider = None
+    items: list[dict] = []
+    if settings.pexels_api_key:
+        provider = "pexels"
+        headers = {"Authorization": settings.pexels_api_key}
+        if kind == "image":
+            url = "https://api.pexels.com/v1/search"
+            response = httpx.get(
+                url, headers=headers,
+                params={"query": query, "per_page": per_page},
+                timeout=20,
+            )
+            if response.status_code == 200:
+                items = [
+                    {
+                        "id": str(photo["id"]),
+                        "type": "image",
+                        "title": photo.get("alt") or "Pexels image",
+                        "thumbnail": (photo.get("src") or {}).get("medium"),
+                        "url": (photo.get("src") or {}).get("original"),
+                        "provider": "pexels",
+                        "license": "Pexels license",
+                    }
+                    for photo in (response.json().get("photos") or [])
+                ]
+        else:
+            response = httpx.get(
+                "https://api.pexels.com/videos/search",
+                headers=headers,
+                params={"query": query, "per_page": per_page},
+                timeout=20,
+            )
+            if response.status_code == 200:
+                items = []
+                for video in response.json().get("videos") or []:
+                    files = video.get("video_files") or []
+                    playable = next(
+                        (item.get("link") for item in files if item.get("link")),
+                        None,
+                    )
+                    image = video.get("image")
+                    items.append({
+                        "id": str(video["id"]),
+                        "type": "video",
+                        "title": f"Pexels video {video['id']}",
+                        "thumbnail": image,
+                        "url": playable,
+                        "provider": "pexels",
+                        "license": "Pexels license",
+                    })
+    if not items and settings.pixabay_api_key:
+        provider = "pixabay"
+        params = {
+            "key": settings.pixabay_api_key,
+            "q": query,
+            "per_page": per_page,
+            "safesearch": "true",
+        }
+        endpoint = "https://pixabay.com/api/videos/" if kind == "video" else "https://pixabay.com/api/"
+        response = httpx.get(endpoint, params=params, timeout=20)
+        if response.status_code == 200:
+            raw_items = response.json().get("hits") or []
+            items = []
+            for item in raw_items:
+                if kind == "video":
+                    video_files = item.get("videos") or {}
+                    playable = next(
+                        (data.get("url") for data in video_files.values()
+                         if isinstance(data, dict) and data.get("url")),
+                        None,
+                    )
+                    thumbnail = item.get("picture_id")
+                    thumbnail_url = (
+                        f"https://i.vimeocdn.com/video/{thumbnail}_640x360.jpg"
+                        if thumbnail else None
+                    )
+                else:
+                    playable = item.get("largeImageURL")
+                    thumbnail_url = item.get("previewURL")
+                items.append({
+                    "id": str(item["id"]),
+                    "type": kind,
+                    "title": item.get("tags") or f"Pixabay {kind}",
+                    "thumbnail": thumbnail_url,
+                    "url": playable,
+                    "provider": "pixabay",
+                    "license": "Pixabay license",
+                })
+    if not items:
+        raise BadRequestError(
+            "No stock provider is configured or returned media.",
+            "STOCK_PROVIDER_UNAVAILABLE",
+        )
+    return {"success": True, "provider": provider, "items": items}
+
+
+@router.post("/generate/3d", status_code=status.HTTP_202_ACCEPTED)
+def queue_3d_generation(
+    req: ThreeDGenerationRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+):
+    if req.project_id:
+        editable_project(db, user, req.project_id)
+    if not settings.meshy_api_key:
+        raise BadRequestError(
+            "No 3D provider key is configured. Add JALORA_MESHY_API_KEY "
+            "or JALORA_TRIPO_API_KEY, then retry.",
+            "THREE_D_PROVIDER_NOT_CONFIGURED",
+        )
+    ref = _resolve_ref(db, user, req.reference_asset_id)
+    job = GenerationJob(
+        id=uuid.uuid4().hex,
+        user_id=user.id,
+        project_id=req.project_id,
+        kind="3d",
+        provider="meshy",
+        model="meshy-text-to-3d",
+        prompt=str(req.prompt),
+        negative_prompt=str(req.negative_prompt) if req.negative_prompt else None,
+        params_json={"style": req.style, "reference_asset": ref},
+        status="queued",
+        progress_pct=0.0,
+        message="Waiting for 3D generation.",
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    jobs.submit_3d_generation(job.id, {
+        "provider": "meshy",
+        "style": req.style,
+        "reference_asset": ref,
+    })
+    return {"success": True, "job": serialize_generation_job(job)}
+
+
 def _resolve_ref(db, user, asset_id):
     if not asset_id:
         return None
@@ -120,6 +284,10 @@ def _build_extra(req) -> dict:
         extra["image_type"] = image_type
     if getattr(req, "remove_background", False):
         extra["remove_background"] = True
+    for key in ("generation_mode", "resolution", "fps", "include_audio"):
+        value = getattr(req, key, None)
+        if value is not None:
+            extra[key] = value
     return extra
 
 
@@ -142,8 +310,16 @@ def _sync_generate(kind: str, req, db, user, settings, *, project_id, reference=
                 gen_request, getattr(req, "provider", "auto"), settings
             )
         except CreativeEngineError as exc:
-            from app.api.creative._helpers import raise_http
-            raise_http(exc)
+            if exc.code != "AI_IMAGE_GENERATION_UNAVAILABLE":
+                from app.api.creative._helpers import raise_http
+                raise_http(exc)
+            provider = providers.resolve_provider("image", "local", settings)
+            outputs = provider.generate(gen_request)
+            fallback = {
+                "reason": exc.code,
+                "message": str(exc),
+                "to": "local-procedural",
+            }
     else:
         provider = providers.resolve_provider(
             kind, getattr(req, "provider", "auto"), settings
@@ -180,6 +356,9 @@ def _sync_generate(kind: str, req, db, user, settings, *, project_id, reference=
     assets = []
     for i, out in enumerate(outputs):
         meta = dict(out.meta)
+        meta["generation"] = gen_request.extra
+        meta["ai_generated"] = meta.get("ai") is True
+        meta["synthetic_content"] = True
         if fallback:
             meta["fallback"] = fallback
         asset = persist_bytes(
@@ -231,6 +410,63 @@ def generate_image(req: ImageGenerationRequest, db: Session = Depends(get_db),
                           project_id=req.project_id, reference=ref, mask=mask)
 
 
+@router.post("/generate/image/jobs", status_code=status.HTTP_202_ACCEPTED)
+def queue_image_generation(
+    req: ImageGenerationRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+):
+    """Queue potentially slow image inference and return a pollable job."""
+    _check_image_rate_limit(user, settings)
+    if req.project_id:
+        editable_project(db, user, req.project_id)
+    ref = _resolve_ref(db, user, req.reference_asset_id)
+    mask = _resolve_ref(db, user, req.mask_asset_id)
+    job = GenerationJob(
+        id=uuid.uuid4().hex,
+        user_id=user.id,
+        project_id=req.project_id,
+        kind="image",
+        provider=req.provider,
+        model=req.model,
+        prompt=str(req.prompt),
+        negative_prompt=str(req.negative_prompt) if req.negative_prompt else None,
+        params_json={
+            "aspect_ratio": str(req.aspect_ratio or "16:9"),
+            "num_variations": int(req.num_variations or 1),
+            "seed": _coerce_seed(req.seed),
+            "reference_asset_id": req.reference_asset_id,
+            "mask_asset_id": req.mask_asset_id,
+            "generation_mode": req.generation_mode,
+            "resolution": req.resolution,
+        },
+        status="queued",
+        progress_pct=0.0,
+        message="Waiting for an image-generation worker.",
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    jobs.submit_generation(job.id, {
+        "aspect_ratio": str(req.aspect_ratio or "16:9"),
+        "num_variations": int(req.num_variations or 1),
+        "seed": _coerce_seed(req.seed),
+        "provider": req.provider,
+        "model": req.model,
+        "reference_image": ref,
+        "mask_image": mask,
+        "extra": {
+            "generation_mode": req.generation_mode,
+            "resolution": req.resolution,
+            "strength": req.strength,
+            "image_type": req.image_type,
+            "remove_background": req.remove_background,
+        },
+    })
+    return {"success": True, "job": serialize_generation_job(job)}
+
+
 @router.post("/generate/audio")
 def generate_audio(req: AudioGenerationRequest, db: Session = Depends(get_db),
                    user: User = Depends(get_current_user),
@@ -252,6 +488,12 @@ def generate_video(req: VideoGenerationRequest, db: Session = Depends(get_db),
         kind="video", prompt=req.prompt, negative_prompt=req.negative_prompt,
         aspect_ratio=req.aspect_ratio, duration=req.duration, seed=req.seed,
         reference_image=ref, model=req.model,
+        extra={
+            "generation_mode": req.generation_mode,
+            "resolution": req.resolution,
+            "fps": req.fps,
+            "include_audio": req.include_audio,
+        },
     )
     cost = None
     try:
@@ -263,7 +505,10 @@ def generate_video(req: VideoGenerationRequest, db: Session = Depends(get_db),
         provider=provider.name, model=req.model, prompt=req.prompt,
         negative_prompt=req.negative_prompt,
         params_json={"aspect_ratio": req.aspect_ratio, "duration": req.duration,
-                     "seed": req.seed, "reference_asset_id": req.reference_asset_id},
+                     "seed": req.seed, "reference_asset_id": req.reference_asset_id,
+                     "generation_mode": req.generation_mode,
+                     "resolution": req.resolution, "fps": req.fps,
+                     "include_audio": req.include_audio},
         cost_estimate_usd=cost, status="queued",
     )
     db.add(job)
@@ -272,6 +517,7 @@ def generate_video(req: VideoGenerationRequest, db: Session = Depends(get_db),
     jobs.submit_generation(job.id, {
         "aspect_ratio": req.aspect_ratio, "duration": req.duration, "seed": req.seed,
         "provider": req.provider, "model": req.model, "reference_image": ref,
+        "extra": gen_request.extra,
     })
     return {"success": True, "job": serialize_generation_job(job)}
 
@@ -608,6 +854,7 @@ def validate_3d_asset(
     payload: dict,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
 ):
     asset_id = str(payload.get("asset_id") or "").strip()
     if not asset_id:
@@ -630,8 +877,13 @@ def validate_3d_asset(
         "asset": serialize_asset(asset),
         "supported": supported,
         "format": suffix.lstrip("."),
-        "generation_available": False,
-        "disclaimer": "This validates an uploaded 3D asset. Text/image-to-3D provider generation is not claimed.",
+        "generation_available": bool(settings.meshy_api_key),
+        "disclaimer": (
+            "Text-to-3D generation is available through Meshy when "
+            "JALORA_MESHY_API_KEY is configured."
+            if settings.meshy_api_key
+            else "Uploaded 3D assets are supported; provider-backed generation is not configured."
+        ),
     }
 
 

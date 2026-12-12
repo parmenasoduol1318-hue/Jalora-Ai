@@ -294,12 +294,13 @@ def get_aspect_sizes(width: int, height: int) -> dict[str, tuple[int, int]]:
     that are multiples of 8 (required by the U-Net)."""
     return {
         "1:1": (1024, 1024),
-        "16:9": (1152, 896),     # closest to 16:9 that's a multiple of 8
+        "16:9": (1152, 648),
         "9:16": (896, 1152),
-        "4:3": (1152, 896),      # same as 16:9; SDXL uses 1024x768 rounded
-        "3:4": (896, 1152),
-        "3:2": (1216, 832),
-        "2:3": (832, 1216),
+        "4:5": (832, 1040),
+        "4:3": (1024, 768),
+        "3:4": (768, 1024),
+        "3:2": (1152, 768),
+        "2:3": (768, 1152),
     }
 
 

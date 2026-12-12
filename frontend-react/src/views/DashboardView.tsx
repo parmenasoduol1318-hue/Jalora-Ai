@@ -103,6 +103,12 @@ export function DashboardView({
   const activityRows = activity.status === "ready" ? activity.value : [];
   const eventRows = todayEvents.status === "ready" ? todayEvents.value : [];
   const providerRows = providers.status === "ready" ? providers.value : {};
+  const ollamaFreeGb = ollama.status === "ready"
+    && ollama.value.enabled
+    && typeof ollama.value.free_gb === "number"
+    && Number.isFinite(ollama.value.free_gb)
+    ? ollama.value.free_gb
+    : null;
   const dataReady = [health, ollama, tasks, activity, providers, todayEvents, projects]
     .every((data) => data.status !== "loading");
 
@@ -303,8 +309,13 @@ export function DashboardView({
                 </div>
                 {ollama.status === "ready" && (
                   <div className="dc-label" style={{ marginTop: 6 }}>
-                    {t("ramIndicator").replace("{free}", ollama.value.free_gb.toFixed(2))}
-                    {ramModel && ` · ${t("ramTier").replace("{tier}", ramModel.tier)}`}
+                    {ollamaFreeGb !== null
+                      ? t("ramIndicator").replace("{free}", ollamaFreeGb.toFixed(2))
+                      : ollama.status === "ready" && !ollama.value.enabled
+                        ? t("localModelMemoryDisabled")
+                        : t("dashboardUnavailable")}
+                    {ollamaFreeGb !== null && ramModel
+                      && ` · ${t("ramTier").replace("{tier}", ramModel.tier)}`}
                   </div>
                 )}
                 {ollama.status === "error" && (

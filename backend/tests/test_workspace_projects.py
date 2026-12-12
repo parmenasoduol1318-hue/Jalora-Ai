@@ -496,6 +496,45 @@ def test_editor_crud_with_project(client):
     assert "main.py" not in _tree_paths(client, headers, a)
 
 
+def test_github_repository_listing_requires_connection(client):
+    headers, _ = _user(client, "ws_github@test.com")
+    response = client.get("/api/workspace/github/repos", headers=headers)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "GITHUB_NOT_CONNECTED"
+
+
+def test_workspace_search_is_literal_and_project_scoped(client):
+    headers, _ = _user(client, "ws_search@test.com")
+    project_id = _session(client, headers, "Search Project")
+    created = client.post(
+        "/api/workspace/file",
+        params={"project_id": project_id},
+        headers=headers,
+        json={"path": "src/example.py", "content": "needle = 'North Star'\n"},
+    )
+    assert created.status_code == 201, created.text
+
+    matches = client.get(
+        "/api/workspace/search",
+        params={"project_id": project_id, "query": "North Star"},
+        headers=headers,
+    )
+    assert matches.status_code == 200, matches.text
+    assert matches.json()["matches"] == [{
+        "path": "src/example.py",
+        "line": 1,
+        "text": "needle = 'North Star'",
+    }]
+
+    literal = client.get(
+        "/api/workspace/search",
+        params={"project_id": project_id, "query": "North.*Star"},
+        headers=headers,
+    )
+    assert literal.status_code == 200
+    assert literal.json()["matches"] == []
+
+
 def test_rename_into_existing_rejected(client):
     headers, _ = _user(client, "ws_dup@test.com")
     a = _session(client, headers)

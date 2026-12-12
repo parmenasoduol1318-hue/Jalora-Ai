@@ -146,7 +146,7 @@ ModelRouter.route_chain = _route_chain_with_loaded_lmstudio_model  # type: ignor
 #: Extension providers are registered cloud-first; local runtimes are ordered
 #: after configured cloud providers.
 _EXTENDED_PRIORITY: list[str] = [
-    "cohere",  # cloud — https://api.cohere.ai/compatibility/v1
+    "cohere",  # cloud — https://api.cohere.com/compatibility/v1
     "cerebras",  # cloud — https://api.cerebras.ai/v1
     "perplexity",  # cloud — https://api.perplexity.ai/v1
     "poolside",  # cloud — https://inference.poolside.ai/v1
@@ -243,7 +243,7 @@ def _extra_specs(s: Settings) -> dict[str, ProviderSpec]:
         "cohere": ProviderSpec(
             name="cohere",
             api_style="openai",
-            base_url="https://api.cohere.ai/compatibility/v1",
+            base_url="https://api.cohere.com/compatibility/v1",
             api_key=s.cohere_api_key,
             default_model=s.cohere_model,
             strong_model=s.cohere_model,

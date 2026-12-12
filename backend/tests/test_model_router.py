@@ -22,6 +22,7 @@ _PROVIDER_KEY_ENV = (
     "JALORA_GROQ_API_KEY", "JALORA_DEEPSEEK_API_KEY", "JALORA_MISTRAL_API_KEY",
     "JALORA_OPENROUTER_API_KEY", "JALORA_TAVILY_API_KEY", "JALORA_DEFAULT_PROVIDER",
     "JALORA_POOLSIDE_API_KEY", "JALORA_CEREBRAS_API_KEY", "JALORA_NVIDIA_API_KEY",
+    "JALORA_COHERE_API_KEY", "JALORA_PERPLEXITY_API_KEY",
 )
 
 # ``app.services.provider_extensions`` (imported via ``app.main`` in conftest)
@@ -151,7 +152,7 @@ def test_requested_openai_compatible_providers_use_configured_models():
                    "gemini-3.5-flash-lite", "google-test"),
         "groq": ("https://api.groq.com/openai/v1",
                  "openai/gpt-oss-20b", "groq-test"),
-        "cohere": ("https://api.cohere.ai/compatibility/v1",
+        "cohere": ("https://api.cohere.com/compatibility/v1",
                    "command-r-plus", "cohere-test"),
         "cerebras": ("https://api.cerebras.ai/v1",
                      "qwen-3.8-27b", "cerebras-test"),
@@ -413,12 +414,88 @@ def test_429_credit_exhaustion_cools_all_models_for_provider():
     assert provider_health.is_cooling_down("openai", "gpt-4o-mini")
 
 
+def test_cohere_compatibility_endpoint_and_method_not_allowed_failover():
+    router = ModelRouter(_settings(cohere_api_key="cohere-test"))
+    cohere = router.specs["cohere"]
+    assert cohere.base_url == "https://api.cohere.com/compatibility/v1"
+
+    error = router.get_model(mr.TaskRoute(
+        cohere, cohere.default_model, "test",
+    ))._provider_error(405)
+    assert provider_health.is_retryable_provider_error(error)
+    assert provider_health.is_cooling_down("cohere", cohere.default_model)
+    routes = router.route_chain(message="hello", provider_override="cohere")
+    assert "cohere" not in {route.provider.name for route in routes}
+
+
+def test_google_resource_exhaustion_skips_provider_and_routes_to_another():
+    router = ModelRouter(_settings(
+        google_api_key="google-test",
+        openai_api_key="sk-test",
+    ))
+    error = router.get_model(mr.TaskRoute(
+        router.specs["google"], router.specs["google"].default_model, "test",
+    ))._provider_error(
+        429,
+        body=json.dumps({
+            "error": {
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Resource exhausted: daily request quota reached.",
+            },
+        }),
+    )
+
+    assert error.failure_kind == "quota_exhausted"
+    assert provider_health.is_cooling_down("google", router.specs["google"].default_model)
+    routes = router.route_chain(message="hello", provider_override="google")
+    assert "google" not in {route.provider.name for route in routes}
+    assert "openai" in {route.provider.name for route in routes}
+
+
+def test_transient_429_remains_model_scoped_rate_limit():
+    assert mr._classify_provider_failure(
+        429, '{"error":{"status":"RATE_LIMIT_EXCEEDED","message":"Too many requests"}}'
+    ) == "rate_limit"
+
+
+def test_incomplete_provider_stream_is_retryable_and_model_scoped():
+    router = ModelRouter(_settings(openai_api_key="sk-test"))
+    model_name = router.specs["openai"].default_model
+    error = router.get_model(mr.TaskRoute(
+        router.specs["openai"], model_name, "test",
+    ))._provider_error(502, body="Incomplete provider stream: missing completion marker.")
+
+    assert error.failure_kind == "incomplete_stream"
+    assert provider_health.is_retryable_provider_error(error)
+    provider_health.record_failure("openai", model_name, error)
+    assert provider_health.is_cooling_down("openai", model_name)
+    assert not provider_health.is_cooling_down(
+        "openai", router.specs["openai"].strong_model,
+    )
+
+
 def test_context_window_failure_is_model_scoped_and_fallback_eligible():
     router = ModelRouter(_settings(openai_api_key="sk-test"))
     model = router.specs["openai"].default_model
     error = router.get_model(mr.TaskRoute(
         router.specs["openai"], model, "test",
     ))._provider_error(400, body="maximum context length exceeded")
+
+    assert error.failure_kind == "context_window"
+    assert provider_health.is_retryable_provider_error(error)
+    provider_health.record_failure("openai", model, error)
+    assert provider_health.is_cooling_down("openai", model)
+    assert not provider_health.is_cooling_down(
+        "openai", router.specs["openai"].strong_model,
+    )
+
+
+def test_payload_too_large_is_model_scoped_and_fallback_eligible():
+    router = ModelRouter(_settings(openai_api_key="sk-test"))
+    model = router.specs["openai"].default_model
+    error = router.get_model(mr.TaskRoute(
+        router.specs["openai"], model, "test",
+    ))._provider_error(413, body="Request Entity Too Large")
 
     assert error.failure_kind == "context_window"
     assert provider_health.is_retryable_provider_error(error)
@@ -973,6 +1050,47 @@ def test_astream_empty_cloud_stream_yields_nothing(monkeypatch):
     text = asyncio.run(_collect_text(model._astream_openai({"model": "m"})))
     assert text == ""
     assert len(client.calls) == 1
+
+
+def test_astream_openai_rejects_stream_without_completion_marker(monkeypatch):
+    spec = mr.ProviderSpec(
+        "google", "openai", "https://generativelanguage.googleapis.com/v1beta/openai",
+        "google-test", "m", "m",
+    )
+    model = mr.JaloraChatModel(spec=spec, model_name="m")
+    client = _FakeStreamClient(_FakeStream(
+        200,
+        lines=[
+            'data: {"choices":[{"delta":{"content":"partial"},"index":0}]}',
+        ],
+    ))
+    monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
+
+    with pytest.raises(mr.ProviderRequestError) as error:
+        asyncio.run(_collect_text(model._astream_openai({"model": "m"})))
+
+    assert error.value.failure_kind == "incomplete_stream"
+
+
+def test_astream_openai_rejects_output_length_finish_reason(monkeypatch):
+    spec = mr.ProviderSpec(
+        "google", "openai", "https://generativelanguage.googleapis.com/v1beta/openai",
+        "google-test", "m", "m",
+    )
+    model = mr.JaloraChatModel(spec=spec, model_name="m")
+    client = _FakeStreamClient(_FakeStream(
+        200,
+        lines=[
+            'data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length","index":0}]}',
+            "data: [DONE]",
+        ],
+    ))
+    monkeypatch.setattr(mr, "get_async_client", lambda timeout=120.0: client)
+
+    with pytest.raises(mr.ProviderRequestError) as error:
+        asyncio.run(_collect_text(model._astream_openai({"model": "m"})))
+
+    assert error.value.failure_kind == "incomplete_stream"
 
 
 # ---------------------------------------------------------------------------

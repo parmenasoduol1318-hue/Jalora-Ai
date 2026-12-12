@@ -6,15 +6,17 @@ import hashlib
 import hmac
 import ipaddress
 import logging
+import os
 import secrets
 import sys
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Literal
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import unquote, urlencode, urlsplit
 
 import jwt
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
@@ -38,8 +40,9 @@ from app.models.device import (
     DeviceScreenCommand,
     LocalDeviceApp,
 )
+from app.models.browser import BrowserEvidence
 from app.models.user import User, utcnow
-from app.models.task import TaskStep
+from app.models.task import Task, TaskStep
 from app.services import local_device_control
 from app.services.device_command_protocol import (
     DEVICE_ACCESS_TTL,
@@ -63,6 +66,7 @@ DEVICE_SCOPES = frozenset(
         "messages.draft",
         "messages.send",
         "remote.browser.open_url",
+        "browser.evidence.read",
         "remote.screen.control",
         "location.report",
         "windows.apps.launch",
@@ -85,6 +89,9 @@ DEVICE_SCOPE_LABELS = {
     "messages.send": "Send replies after your approval",
     "remote.browser.open_url": (
         "Approve opening external web links in the target browser"
+    ),
+    "browser.evidence.read": (
+        "Read saved browser task evidence and screenshots; never transfers website logins"
     ),
     "remote.screen.control": (
         "Allow the paired Android accessibility service to inspect and control "
@@ -803,6 +810,9 @@ def list_device_scopes():
         ],
         "note": (
             "The browser companion can open target-approved public web links only. "
+            "The optional browser evidence permission shares saved task status, page "
+            "extractions and screenshots only; it never transfers website credentials "
+            "or browser cookies. "
             "Android screen control requires the native accessibility companion "
             "and the phone owner's OS accessibility permission. The granted "
             "pairing scope authorizes actions while the phone is unlocked. Location "
@@ -1355,10 +1365,11 @@ def list_target_screen_commands(
             )
     if commands:
         db.commit()
-    return [
+    items = [
         _screen_command_out(command, include_payload=True)
         for command in commands
     ]
+    return items
 
 
 @router.post("/screen-commands/{command_id}/decision")
@@ -1772,6 +1783,73 @@ def list_target_remote_commands(
         .limit(20)
     ).all()
     return [_remote_command_out(command) for command in commands]
+
+
+@router.get("/browser-evidence/target")
+def list_target_browser_evidence(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Share task context with a paired device without transferring credentials."""
+    device = _authenticate_device(authorization, db)
+    _require_scope(device, "browser.evidence.read")
+    rows = db.execute(
+        select(BrowserEvidence, Task.status, Task.goal)
+        .outerjoin(Task, BrowserEvidence.task_id == Task.id)
+        .where(BrowserEvidence.user_id == device.user_id)
+        .order_by(BrowserEvidence.created_at.desc())
+        .limit(30)
+    ).all()
+    items = [
+        {
+            "id": evidence.id,
+            "kind": evidence.kind,
+            "source_url": evidence.source_url,
+            "page_title": evidence.page_title,
+            "screenshot_url": (
+                f"/api/devices/browser-evidence/target/{evidence.id}/screenshot"
+                if evidence.artifact_url else None
+            ),
+            "extracted_text": evidence.extracted_text[:5000],
+            "extracted_data": evidence.extracted_data,
+            "status": evidence.status,
+            "created_at": evidence.created_at,
+            "task_id": evidence.task_id,
+            "task_goal": task_goal or "",
+            "task_status": task_status or "not_associated",
+            "run_id": evidence.run_id,
+        }
+        for evidence, task_status, task_goal in rows
+    ]
+    return {"items": items}
+
+
+@router.get("/browser-evidence/target/{evidence_id}/screenshot")
+def get_target_browser_screenshot(
+    evidence_id: str,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Serve one screenshot only to a paired device granted evidence-read scope."""
+    device = _authenticate_device(authorization, db)
+    _require_scope(device, "browser.evidence.read")
+    evidence = db.scalar(
+        select(BrowserEvidence).where(
+            BrowserEvidence.id == evidence_id,
+            BrowserEvidence.user_id == device.user_id,
+        )
+    )
+    if evidence is None or not evidence.artifact_url:
+        raise NotFoundError("Browser screenshot not found.", "EVIDENCE_NOT_FOUND")
+    prefix = f"/api/artifacts/{device.user_id}/"
+    if not evidence.artifact_url.startswith(prefix):
+        raise NotFoundError("Browser screenshot not found.", "EVIDENCE_NOT_FOUND")
+    root = (get_settings().upload_dir / device.user_id).resolve()
+    relative = unquote(evidence.artifact_url[len(prefix):])
+    path = (root / relative).resolve()
+    if not path.is_file() or not str(path).startswith(str(root) + os.sep):
+        raise NotFoundError("Browser screenshot not found.", "EVIDENCE_NOT_FOUND")
+    return FileResponse(path, media_type="image/png")
 
 
 @router.post("/remote-commands/{command_id}/decision")

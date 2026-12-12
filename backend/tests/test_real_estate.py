@@ -609,14 +609,20 @@ def test_multi_role_workspaces_and_recently_viewed_history(client, auth_headers)
         "/api/real-estate/account/workspaces",
         headers=consumer,
         json={
-            "roles": ["consumer", "tenant", "owner", "investor"],
+            "roles": [
+                "consumer", "tenant", "owner", "landlord", "property_manager",
+                "agent", "agency", "developer", "investor",
+            ],
             "preferred_role": "tenant",
             "onboarding_complete": True,
         },
     )
     assert updated.status_code == 200
     assert updated.json()["preferred_role"] == "tenant"
-    assert set(updated.json()["roles"]) == {"consumer", "tenant", "owner", "investor"}
+    assert set(updated.json()["roles"]) == {
+        "consumer", "tenant", "owner", "landlord", "property_manager",
+        "agent", "agency", "developer", "investor",
+    }
     invalid_preference = client.put(
         "/api/real-estate/account/workspaces",
         headers=consumer,
@@ -647,6 +653,54 @@ def test_multi_role_workspaces_and_recently_viewed_history(client, auth_headers)
     assert capabilities.json()["role"] == "tenant"
     assert capabilities.json()["sections"] == ["overview", "tenant-portal"]
     assert capabilities.json()["capabilities"]["can_manage_listings"] is False
+    role_views = (
+        (
+            "consumer",
+            {"discover", "saved-properties", "viewings", "leads"},
+            {"property-management", "my-listings"},
+        ),
+        (
+            "investor",
+            {"discover", "saved-properties", "market-intelligence"},
+            {"property-management", "my-listings", "leads"},
+        ),
+        (
+            "landlord",
+            {"property-management", "my-listings", "verification-center"},
+            {"discover", "saved-properties"},
+        ),
+        (
+            "agent",
+            {"agents", "my-listings", "leads", "viewings", "transactions"},
+            {"property-management", "discover"},
+        ),
+        (
+            "developer",
+            {"developments", "discover", "my-listings", "leads"},
+            {"property-management", "saved-properties"},
+        ),
+    )
+    for role, expected_sections, hidden_sections in role_views:
+        client.put(
+            "/api/real-estate/account/workspaces",
+            headers=consumer,
+            json={
+                "roles": [
+                    "consumer", "tenant", "owner", "landlord",
+                    "property_manager", "agent", "agency", "developer",
+                    "investor",
+                ],
+                "preferred_role": role,
+                "onboarding_complete": True,
+            },
+        )
+        role_capabilities = client.get(
+            "/api/real-estate/capabilities",
+            headers=consumer,
+        ).json()
+        sections = set(role_capabilities["sections"])
+        assert expected_sections <= sections
+        assert hidden_sections.isdisjoint(sections)
 
     listing = client.post(
         "/api/real-estate/listings",
@@ -1178,6 +1232,14 @@ def test_tenant_lease_invitation_is_one_time_and_portal_is_account_scoped(
             "price": 45000,
         },
     ).json()["listing"]
+    property_video = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"
+    uploaded_video = client.post(
+        f"/api/real-estate/listings/{listing['id']}/media",
+        headers=landlord,
+        files={"file": ("tenant-property-tour.mp4", property_video, "video/mp4")},
+    )
+    assert uploaded_video.status_code == 201
+    video_url = uploaded_video.json()["media_url"]
     lease_response = client.post(
         "/api/real-estate/leases",
         headers=landlord,
@@ -1249,6 +1311,9 @@ def test_tenant_lease_invitation_is_one_time_and_portal_is_account_scoped(
     )
     assert claimed.status_code == 200
     assert claimed.json()["lease_id"] == lease_id
+    tenant_media = client.get(video_url, headers=tenant)
+    assert tenant_media.status_code == 200
+    assert tenant_media.content == property_video
 
     portal = client.get("/api/real-estate/tenant/portal", headers=tenant)
     assert portal.status_code == 200
@@ -1259,6 +1324,7 @@ def test_tenant_lease_invitation_is_one_time_and_portal_is_account_scoped(
         "id": listing["id"],
         "title": "Tenant portal apartment",
         "city": "Nairobi",
+        "media_urls": [video_url],
     }
     assert tenant_lease["schedules"] == [{
         "id": schedule_id,
@@ -3139,6 +3205,20 @@ def test_listing_media_upload_serving_reordering_and_owner_isolation(client, aut
     served = client.get(media_url, headers=owner)
     assert served.status_code == 200
     assert served.content == valid_jpeg
+    valid_mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"
+    uploaded_video = client.post(
+        f"/api/real-estate/listings/{listing_id}/media",
+        headers=owner,
+        files={"file": ("property-tour.mp4", valid_mp4, "video/mp4")},
+    )
+    assert uploaded_video.status_code == 201
+    video_url = uploaded_video.json()["media_url"]
+    served_video = client.get(video_url, headers=owner)
+    assert served_video.status_code == 200
+    assert served_video.headers["content-type"] == "video/mp4"
+    assert served_video.content == valid_mp4
+    hidden_video = client.get(video_url, headers=outsider)
+    assert hidden_video.status_code == 404
 
     invalid_content = client.post(
         f"/api/real-estate/listings/{listing_id}/media",
@@ -3154,13 +3234,20 @@ def test_listing_media_upload_serving_reordering_and_owner_isolation(client, aut
     )
     assert mismatched_content.status_code == 400
     assert mismatched_content.json()["error"]["code"] == "PROPERTY_MEDIA_FORMAT_MISMATCH"
+    invalid_video = client.post(
+        f"/api/real-estate/listings/{listing_id}/media",
+        headers=owner,
+        files={"file": ("not-a-video.mp4", b"not-an-mp4-file", "video/mp4")},
+    )
+    assert invalid_video.status_code == 400
+    assert invalid_video.json()["error"]["code"] == "INVALID_PROPERTY_MEDIA_CONTENT"
 
     listed = client.get(
         f"/api/real-estate/listings/{listing_id}",
         headers=owner,
     )
     assert listed.status_code == 200
-    assert listed.json()["listing"]["media_urls"] == [media_url]
+    assert listed.json()["listing"]["media_urls"] == [media_url, video_url]
 
     outsider_upload = client.post(
         f"/api/real-estate/listings/{listing_id}/media",
@@ -3172,7 +3259,7 @@ def test_listing_media_upload_serving_reordering_and_owner_isolation(client, aut
     reordered = client.patch(
         f"/api/real-estate/listings/{listing_id}",
         headers=owner,
-        json={"media_urls": [media_url]},
+        json={"media_urls": [media_url, video_url]},
     )
     assert reordered.status_code == 200
 
@@ -3182,7 +3269,13 @@ def test_listing_media_upload_serving_reordering_and_owner_isolation(client, aut
         headers=owner,
     )
     assert deleted.status_code == 200
-    assert deleted.json()["media_urls"] == []
+    assert deleted.json()["media_urls"] == [video_url]
+    deleted_video = client.delete(
+        f"/api/real-estate/listings/{listing_id}/media/{video_url.rsplit('/', 1)[1]}",
+        headers=owner,
+    )
+    assert deleted_video.status_code == 200
+    assert deleted_video.json()["media_urls"] == []
 
     deleted_again = client.delete(
         f"/api/real-estate/listings/{listing_id}/media/{filename}",

@@ -32,6 +32,7 @@ _SCOPE_LABELS = {
     "windows.apps.launch": "Launch/close allowlisted apps",
     "windows.screen.read": "Read accessibility controls/OCR (private screen text is sent to Jalora)",
     "windows.screen.control": "Click, scroll, and enter approved text in accessible controls",
+    "browser.evidence.read": "Read saved browser task evidence (no website credentials or cookies)",
 }
 
 
@@ -90,6 +91,11 @@ class JaloraWindowsCompanion:
         ttk.Entry(pairing, textvariable=self.pairing_link).pack(fill="x", pady=6)
         self.pair_button = ttk.Button(pairing, text="Review and pair", command=self._pair)
         self.pair_button.pack(anchor="e")
+        ttk.Button(
+            pairing,
+            text="View shared browser task context",
+            command=self._show_browser_evidence,
+        ).pack(anchor="e", pady=(6, 0))
 
         apps_frame = ttk.LabelFrame(container, text="Local application allowlist", padding=10)
         apps_frame.pack(fill="both", expand=True, pady=(12, 0))
@@ -155,6 +161,62 @@ class JaloraWindowsCompanion:
         self.apps_list.delete(0, tk.END)
         for app in self.config["applications"]:
             self.apps_list.insert(tk.END, f"{app['name']}  ·  {app['path']}")
+
+    def _show_browser_evidence(self) -> None:
+        if not self.credentials:
+            messagebox.showinfo("Not paired", "Pair this device with Jalora first.")
+            return
+        if "browser.evidence.read" not in self.credentials.get("scopes", []):
+            messagebox.showinfo(
+                "Permission required",
+                "Enable the optional browser.evidence.read permission in Jalora "
+                "Integrations and pair this device again. Website credentials and "
+                "cookies are never shared.",
+                parent=self.root,
+            )
+            return
+        self.status.set("Loading shared browser task evidence…")
+
+        def fetch() -> None:
+            client = DeviceProtocolClient(self.credentials["api_base"])
+            try:
+                response = client.browser_evidence(self.credentials["device_token"])
+                self.events.put(("browser_evidence", response.get("items", [])))
+            except Exception as exc:
+                self.events.put(("status", f"Could not load browser evidence: {exc}"))
+            finally:
+                client.close()
+
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def _show_browser_evidence_window(self, items: list[dict]) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Shared browser task context")
+        dialog.geometry("760x560")
+        body = ttk.Frame(dialog, padding=12)
+        body.pack(fill="both", expand=True)
+        ttk.Label(
+            body,
+            text="Read-only task status and evidence. Website cookies and credentials are not transferred.",
+            wraplength=700,
+        ).pack(anchor="w", pady=(0, 8))
+        content = tk.Text(body, wrap="word")
+        content.pack(fill="both", expand=True)
+        if not items:
+            content.insert("end", "No browser task evidence has been saved.")
+        for item in items[:30]:
+            content.insert(
+                "end",
+                f"{item.get('page_title') or item.get('kind', 'Browser evidence')}\n"
+                f"Task: {item.get('task_status', 'unknown')} — "
+                f"{item.get('task_goal', 'No associated task')}\n"
+                f"Captured: {item.get('created_at', '')}\n"
+                f"Source: {item.get('source_url', '')}\n"
+                f"Evidence: {item.get('status', '')}\n"
+                f"{str(item.get('extracted_text', ''))[:5000]}\n\n"
+                "----------------------------------------\n\n",
+            )
+        content.configure(state="disabled")
 
     def _add_application(self) -> None:
         path_text = filedialog.askopenfilename(
@@ -609,6 +671,9 @@ class JaloraWindowsCompanion:
                 rows = self.history.get_children()
                 for row in rows[50:]:
                     self.history.delete(row)
+            elif event == "browser_evidence":
+                self._show_browser_evidence_window(payload)
+                self.status.set(f"Loaded {len(payload)} shared browser evidence item(s).")
             elif event == "stopped":
                 self.start_button.configure(state="normal")
                 self.stop_button.configure(state="disabled")

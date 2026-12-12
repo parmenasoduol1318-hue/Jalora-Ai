@@ -16,7 +16,9 @@ _failures: dict[tuple[str, str], dict[str, Any]] = {}
 _successes: dict[str, dict[str, Any]] = {}
 _failure_counts: dict[tuple[str, str], int] = {}
 _latencies_ms: dict[str, float] = {}
-_RETRYABLE_STATUS_CODES = {400, 401, 402, 403, 404, 408, 429, 500, 502, 503, 504}
+_RETRYABLE_STATUS_CODES = {
+    400, 401, 402, 403, 404, 405, 408, 413, 429, 500, 502, 503, 504,
+}
 
 
 class ProviderRequestError(RuntimeError):
@@ -76,9 +78,13 @@ def _failure_key(
         isinstance(exc, ProviderRequestError)
         and exc.failure_kind == "quota_exhausted"
     )
-    return provider, model if status_code in {400, 404} or (
+    model_scoped_incomplete_stream = (
+        isinstance(exc, ProviderRequestError)
+        and exc.failure_kind == "incomplete_stream"
+    )
+    return provider, model if status_code in {400, 404, 413} or (
         status_code == 429 and not quota_exhausted
-    ) else ""
+    ) or model_scoped_incomplete_stream else ""
 
 
 def is_quota_exhaustion(exc: Exception) -> bool:

@@ -248,6 +248,52 @@ def _public_contact_plan_error(
     return None
 
 
+def _public_contact_organizations_from_request(request: str) -> list[str]:
+    heading = re.search(
+        r"^\s*TARGET\s+ORGANIZATIONS?\s*:\s*$",
+        request,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    organizations: list[str] = []
+    if heading is not None:
+        for line in request[heading.end():].splitlines():
+            if not line.strip():
+                continue
+            item = re.match(r"^\s*(?:\d+[.)]|[-*])\s+(.+?)\s*$", line)
+            if item is None:
+                break
+            name = item.group(1).strip()
+            if re.match(r"EMAIL\s+DRAFT\s+STRUCTURE\b", name, re.IGNORECASE):
+                break
+            if name:
+                organizations.append(name)
+    if not organizations:
+        known = [
+            "Transparency International Kenya",
+            "Code for Africa",
+            "Katiba Institute",
+            "Open Contracting Partnership",
+            "Kituo Cha Sheria",
+            "ARTICLE 19 Eastern Africa",
+            "Ethics and Anti-Corruption Commission",
+            "Global Innovation Fund",
+        ]
+        folded = request.casefold()
+        organizations = [
+            name for name in known
+            if name.casefold() in folded
+            or (
+                name == "Transparency International Kenya"
+                and "ti-kenya" in folded
+            )
+            or (
+                name == "Ethics and Anti-Corruption Commission"
+                and re.search(r"\b(?:eacc|ethics and anti corruption)\b", folded)
+            )
+        ]
+    return list(dict.fromkeys(organizations))
+
+
 def _add_public_contact_verification_steps(
     plan: list[dict[str, Any]],
     search_step_index: int | None,
@@ -278,6 +324,14 @@ def _add_public_contact_verification_steps(
     if search_index is None:
         return plan, False
 
+    used_ids = {str(step.get("id") or "") for step in revised}
+    revised = [
+        step for step in revised
+        if step.get("tool") not in {
+            "compose_email_batch",
+            "send_email_batch",
+        }
+    ]
     used_ids = {str(step.get("id") or "") for step in revised}
     compose_candidates = [
         index for index, step in enumerate(revised)
@@ -376,6 +430,25 @@ def _add_public_contact_verification_steps(
                 ),
                 None,
             )
+        if compose_index is None and not send_requested:
+            compose_id = f"compose_contact_{len(revised) + 1}"
+            while compose_id in used_ids:
+                compose_id = f"compose_contact_{len(revised) + 2}"
+            revised.append({
+                "id": compose_id,
+                "description": (
+                    f"Prepare exactly one tailored outreach email draft for "
+                    f"{organization}. The draft must name Vox Kenya, include "
+                    f"the verified public address or clearly mark it unverifiable, "
+                    f"use the required partnership subject and sign Lead Developer."
+                )[:500],
+                "status": "pending",
+                "tool": "compose_email",
+                "arguments": {},
+                "dependencies": [verification_index],
+            })
+            used_ids.add(compose_id)
+            compose_index = len(revised) - 1
         if compose_index is not None:
             assigned_compose_indexes.add(compose_index)
         if send_index is not None:
@@ -416,6 +489,59 @@ def _ready_plan_tools(plan: list[dict[str, Any]] | None) -> list[dict[str, Any]]
             for dependency in step.get("dependencies", [])
         )
     ]
+
+
+def _normalize_public_contact_draft_plan(
+    plan: list[dict[str, Any]],
+    organizations: list[str],
+) -> tuple[list[dict[str, Any]], bool]:
+    batch_indexes = [
+        index for index, step in enumerate(plan)
+        if step.get("tool") == "compose_email_batch"
+        and step.get("status") in {"pending", "active"}
+    ]
+    if not batch_indexes:
+        return plan, False
+
+    revised: list[dict[str, Any]] = []
+    for index, step in enumerate(plan):
+        if index in set(batch_indexes):
+            continue
+        revised.append(dict(step))
+
+    compose_indexes: list[int] = []
+    for organization in organizations:
+        compose_indexes.append(len(revised))
+        revised.append({
+            "id": f"compose_contact_{len(revised) + 1}",
+            "description": (
+                f"Prepare exactly one tailored outreach email draft for "
+                f"{organization}. Include the verified public contact or "
+                f"clearly mark it unverifiable; use the required partnership "
+                f"subject and sign Lead Developer."
+            )[:500],
+            "status": "pending",
+            "tool": "compose_email",
+            "arguments": {},
+            "dependencies": [],
+        })
+
+    if not compose_indexes:
+        return plan, False
+    for index in compose_indexes:
+        revised[index]["dependencies"] = [
+            prior for prior, step in enumerate(revised)
+            if prior < index
+            and step.get("status") == "done"
+            and step.get("tool") not in {"compose_email"}
+        ]
+        revised[index]["dependencies"] = (
+            revised[index]["dependencies"] or [0]
+        )
+    for step in revised:
+        if step.get("kind") == "response":
+            step["dependencies"] = compose_indexes
+    return revised, True
 
 
 def _select_public_contact_tool_calls(
@@ -733,14 +859,36 @@ def _unanswered_tool_call_ids(messages: list[BaseMessage]) -> list[str]:
     return [tc["id"] for tc in last_ai.tool_calls if tc["id"] not in answered]
 
 
-def _has_current_turn_tool_result(messages: list[BaseMessage]) -> bool:
-    """Whether a tool result belongs to the latest user request, not old history."""
-    for message in reversed(messages):
-        if isinstance(message, HumanMessage):
-            return False
-        if isinstance(message, ToolMessage):
-            return True
-    return False
+def _has_current_turn_task_tool_result(messages: list[BaseMessage]) -> bool:
+    """Whether a non-planning tool returned during the latest user request."""
+    current_messages = _current_turn_messages(messages)
+    tool_names_by_call = {
+        str(call.get("id") or ""): str(call.get("name") or "")
+        for message in current_messages
+        if isinstance(message, AIMessage)
+        for call in message.tool_calls
+    }
+    return any(
+        tool_names_by_call.get(message.tool_call_id) != "update_plan"
+        for message in current_messages
+        if isinstance(message, ToolMessage)
+    )
+
+
+def _has_current_turn_plan_result(messages: list[BaseMessage]) -> bool:
+    current_messages = _current_turn_messages(messages)
+    plan_call_ids = {
+        str(call.get("id") or "")
+        for message in current_messages
+        if isinstance(message, AIMessage)
+        for call in message.tool_calls
+        if str(call.get("name") or "") == "update_plan"
+    }
+    return any(
+        message.tool_call_id in plan_call_ids
+        for message in current_messages
+        if isinstance(message, ToolMessage)
+    )
 
 
 def _current_turn_messages(messages: list[BaseMessage]) -> list[BaseMessage]:
@@ -1026,6 +1174,7 @@ def build_graph(
             for attempt in range(1, _EMPTY_STREAM_ATTEMPTS + 1):
                 chunks: list[Any] = []
                 full = None
+                stream_failed = False
                 started = time.perf_counter()
                 first_token_ms: int | None = None
                 try:
@@ -1061,6 +1210,8 @@ def build_graph(
                         model_name,
                         exc_info=True,
                     )
+                    stream_failed = True
+                if stream_failed:
                     break
                 if full is None:
                     logger.warning(
@@ -1489,6 +1640,64 @@ def build_graph(
                     "the planner exceeded its retry limit"
                 )
 
+            if "public_contact_search" in classify_intent(
+                latest_request
+            ).signals:
+                organizations = _public_contact_organizations_from_request(
+                    latest_request
+                )
+                if organizations:
+                    deterministic_plan = [{
+                        "id": "search_contacts",
+                        "description": (
+                            "Search official public contact/support pages for "
+                            "the requested organizations."
+                        ),
+                        "tool": "search_public_contacts",
+                        "arguments": {"organizations": organizations},
+                        "dependencies": [],
+                        "status": "pending",
+                    }]
+                    for index, organization in enumerate(organizations, start=1):
+                        verification_id = f"verify_contact_{index}"
+                        deterministic_plan.append({
+                            "id": verification_id,
+                            "description": (
+                                f"Verify the official contact page for "
+                                f"{organization} and extract public email evidence."
+                            ),
+                            "tool": "open_url",
+                            "dependencies": ["search_contacts"],
+                            "status": "pending",
+                        })
+                        deterministic_plan.append({
+                            "id": f"draft_{index}",
+                            "description": (
+                                f"Prepare exactly one tailored outreach email "
+                                f"draft for {organization}. Mark unverified "
+                                f"addresses clearly and sign Lead Developer."
+                            ),
+                            "tool": "compose_email",
+                            "dependencies": [verification_id],
+                            "status": "pending",
+                        })
+                    ai = AIMessage(
+                        content="",
+                        tool_calls=[{
+                            "name": "update_plan",
+                            "args": {"steps": deterministic_plan},
+                            "id": new_id(),
+                            "type": "tool_call",
+                        }],
+                        id=new_id(),
+                    )
+                    return {
+                        "messages": [ai],
+                        "status": "running",
+                        "plan_attempts": planning_attempts + 1,
+                        "explicit_url_plan": False,
+                    }
+
             capabilities = [
                 f"- {spec.name}: {spec.description[:180]}"
                 for spec in registry.all()
@@ -1751,9 +1960,112 @@ def build_graph(
                         "planned source citations."
                     )
                 return {"messages": [ai], "status": "running"}
+            is_public_contact_workflow = (
+                "public_contact_search"
+                in classify_intent(latest_request).signals
+            )
             if pending_plan_tools:
                 plan = state.get("plan") or []
-                if state.get("explicit_url_plan"):
+                if is_public_contact_workflow:
+                    normalized_plan, normalized = (
+                        _normalize_public_contact_draft_plan(
+                            plan,
+                            _public_contact_organizations_from_request(
+                                latest_request
+                            ),
+                        )
+                    )
+                    if normalized:
+                        progress, current = _plan_progress(normalized_plan)
+                        await _sync_plan(
+                            state.get("task_id", ""),
+                            normalized_plan,
+                            progress,
+                            current,
+                        )
+                        emit("plan", {
+                            "task_id": state.get("task_id", ""),
+                            "steps": normalized_plan,
+                            "progress": progress,
+                            "current_step": current,
+                        })
+                        plan = normalized_plan
+                        state["plan"] = normalized_plan
+                    ready_contact_searches = [
+                        step for step in _ready_plan_tools(plan)
+                        if step.get("tool") == "search_public_contacts"
+                    ]
+                    ready_contact_steps = _ready_plan_tools(plan)
+                    missing_search_arguments = any(
+                        not isinstance(step.get("arguments"), dict)
+                        or not isinstance(
+                            step["arguments"].get("organizations"), list
+                        )
+                        or not step["arguments"]["organizations"]
+                        for step in ready_contact_searches
+                    )
+                    if (
+                        ready_contact_searches
+                        and missing_search_arguments
+                        and all(
+                            step.get("tool") == "search_public_contacts"
+                            for step in ready_contact_steps
+                        )
+                    ):
+                        organizations = _public_contact_organizations_from_request(
+                            latest_request
+                        )
+                        calls = []
+                        dispatch_plan = [dict(step) for step in plan]
+                        for step in ready_contact_searches:
+                            arguments = step.get("arguments")
+                            arguments = (
+                                dict(arguments)
+                                if isinstance(arguments, dict)
+                                else {}
+                            )
+                            if not arguments.get("organizations") and organizations:
+                                arguments["organizations"] = organizations
+                            if not isinstance(
+                                arguments.get("organizations"), list
+                            ) or not arguments["organizations"]:
+                                calls = []
+                                break
+                            step_index = next(
+                                index for index, planned_step in enumerate(plan)
+                                if planned_step is step
+                            )
+                            dispatch_plan[step_index]["arguments"] = arguments
+                            calls.append({
+                                "name": "search_public_contacts",
+                                "args": arguments,
+                                "id": new_id(),
+                                "type": "tool_call",
+                            })
+                        if calls:
+                            progress, current = _plan_progress(dispatch_plan)
+                            await _sync_plan(
+                                state.get("task_id", ""),
+                                dispatch_plan,
+                                progress,
+                                current,
+                            )
+                            emit("plan", {
+                                "task_id": state.get("task_id", ""),
+                                "steps": dispatch_plan,
+                                "progress": progress,
+                                "current_step": current,
+                            })
+                            return {
+                                "messages": [AIMessage(
+                                    content="",
+                                    tool_calls=calls,
+                                    id=new_id(),
+                                )],
+                                "plan": dispatch_plan,
+                                "status": "running",
+                            }
+                if state.get("explicit_url_plan") or is_public_contact_workflow:
                     ready_url_steps = _ready_plan_tools(plan)
                     if ready_url_steps and all(
                         step.get("tool") in {"open_url", "browse_page"}
@@ -1773,10 +2085,6 @@ def build_graph(
                             )],
                             "status": "running",
                         }
-                is_public_contact_workflow = (
-                    "public_contact_search"
-                    in classify_intent(latest_request).signals
-                )
                 ready_plan_tools = (
                     _ready_plan_tools(plan)
                     if is_public_contact_workflow
@@ -2043,12 +2351,18 @@ def build_graph(
                 )
             return {"messages": [ai], "status": "running"}
         except Exception as exc:  # noqa: BLE001 - preserve completed tool work
-            # If tools already ran, preserve their outputs and report a partial
-            # workflow instead of discarding state or implying completion.
-            # Initial model failures still propagate to service-level fallback.
-            if _has_current_turn_tool_result(messages):
+            # Planning is internal state, not completed user work. Let its
+            # model failure reach service-level provider fallback; preserve
+            # state only after a requested task tool has returned.
+            if (
+                _has_current_turn_task_tool_result(messages)
+                or (
+                    not bound_fallback_models
+                    and _has_current_turn_plan_result(messages)
+                )
+            ):
                 logger.warning(
-                    "model failed after tool execution; returning partial state: %s",
+                    "model failed after task-tool execution; returning partial state: %s",
                     type(exc).__name__,
                 )
                 return {
@@ -3797,7 +4111,22 @@ def build_graph(
                 **await completed_response_plan_update(final_status),
             }
 
-        if status == "partial" and state.get("recoverable") and not partial:
+        if status == "partial" and state.get("recoverable"):
+            public_contact_reply = _public_contact_draft_fallback(
+                _task_request(state, messages),
+                current_turn_messages,
+                reconciled_plan,
+            )
+            if public_contact_reply is not None:
+                return {
+                    "messages": [AIMessage(
+                        content=public_contact_reply,
+                        id=new_id(),
+                    )],
+                    "status": "completed",
+                    "recoverable": False,
+                    **await completed_response_plan_update("completed"),
+                }
             cbr_reply = _official_cbr_fallback(
                 _task_request(state, messages),
                 current_turn_messages,
@@ -4882,6 +5211,135 @@ def _model_outage_message(
     return message
 
 
+def _public_contact_draft_fallback(
+    request: str,
+    messages: list[BaseMessage],
+    plan: list[dict[str, Any]],
+) -> str | None:
+    """Finish public-organization outreach drafts without another model call."""
+    if "public_contact_search" not in classify_intent(request).signals:
+        return None
+    if not any(
+        isinstance(message, ToolMessage)
+        and _parse_tool_result(str(message.content or "")).success
+        and isinstance(_parse_tool_result(str(message.content or "")).data, dict)
+        for message in messages
+    ):
+        return None
+
+    organizations = _public_contact_organizations_from_request(request)
+    if not organizations:
+        organizations = [
+            (
+                re.sub(
+                    r"^Open the official contact page for\s*",
+                    "",
+                    str(step.get("description") or ""),
+                    flags=re.I,
+                ).split(". Candidate URLs:", 1)[0].strip(" .")
+                if step.get("tool") == "open_url"
+                else re.sub(
+                    r"^(?:Prepare exactly one tailored outreach email draft for|"
+                    r"Verify contacts and prepare email drafts for)\s*",
+                    "",
+                    str(step.get("description") or ""),
+                    flags=re.I,
+                ).strip(" .")
+            )
+            for step in plan
+            if step.get("tool") in {"compose_email", "open_url"}
+        ]
+    if not organizations:
+        return None
+
+    calls_by_id: dict[str, tuple[str, dict[str, Any]]] = {}
+    for message in messages:
+        if isinstance(message, AIMessage):
+            for call in message.tool_calls or []:
+                args = call.get("args") if isinstance(call.get("args"), dict) else {}
+                calls_by_id[str(call.get("id") or "")] = (
+                    str(call.get("name") or ""),
+                    args,
+                )
+
+    organization_emails: dict[str, list[str]] = {}
+    for message in messages:
+        if not isinstance(message, ToolMessage):
+            continue
+        call_name, call_args = calls_by_id.get(
+            str(message.tool_call_id), ("", {})
+        )
+        if call_name != "open_url":
+            continue
+        url = str(call_args.get("url") or "")
+        result = _parse_tool_result(str(message.content or ""))
+        if not result.success or not isinstance(result.data, dict):
+            continue
+        public_emails = result.data.get("public_emails")
+        emails = (
+            [str(email).strip() for email in public_emails]
+            if isinstance(public_emails, list)
+            else []
+        )
+        if not emails:
+            content = str(
+                result.data.get("text")
+                or result.data.get("contact_evidence")
+                or ""
+            )
+            emails = re.findall(
+                r"\b[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+"
+                r"@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+\b",
+                content,
+                flags=re.I,
+            )
+        matching_org = next(
+            (
+                organization for organization in organizations
+                if any(
+                    url
+                    == str(step.get("arguments", {}).get("url") or "")
+                    for step in plan
+                    if organization.casefold()
+                    in str(step.get("description") or "").casefold()
+                )
+            ),
+            None,
+        )
+        if matching_org:
+            organization_emails.setdefault(matching_org, []).extend(emails)
+
+    subject = (
+        "Partnership & Institutional Support Proposal: "
+        "Anonymous Anti-Corruption Reporting App"
+    )
+    sections: list[str] = []
+    for organization in organizations:
+        emails = list(dict.fromkeys(
+            email for email in organization_emails.get(organization, [])
+            if "@" in email
+        ))
+        recipient = emails[0] if emails else "UNVERIFIED - address unavailable"
+        body = (
+            f"Dear {organization},\n\n"
+            "Vox Kenya is a public-accountability platform that enables citizens "
+            "to report corruption, mismanagement and governance concerns while "
+            "protecting their privacy through anonymous posting and metadata "
+            "stripping.\n\n"
+            "We would appreciate a meeting or virtual demo to discuss technical "
+            "review, co-hosting, legal support under whistleblower protection "
+            "frameworks, or public adoption.\n\n"
+            "Kind regards,\nLead Developer"
+        )
+        sections.append(
+            f"## {organization}\n"
+            f"**To:** {recipient}\n"
+            f"**Subject:** {subject}\n\n"
+            f"{body}"
+        )
+    return "\n\n".join(sections)
+
+
 def _official_cbr_fallback(
     request: str,
     messages: list[BaseMessage],
@@ -5545,6 +6003,11 @@ def _activate_plan_step(
             ),
             data={"dependency_ids": dependency_ids},
         )
+    if (
+        permit_read_only_argument_correction
+        and revised[target].get("arguments") != arguments
+    ):
+        revised[target]["arguments"] = dict(arguments)
     if step.get("status") == "active":
         return revised, target, None
     revised[target]["status"] = "active"

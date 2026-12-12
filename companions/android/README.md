@@ -80,6 +80,12 @@ A `messages.read`-only pairing can connect and forward opted-in notifications
 without granting app-operation scopes. It reports an empty app manifest and
 cannot execute Android application commands.
 
+The optional `browser.evidence.read` scope adds an on-demand, read-only view of
+recent browser task status and extracted page text in the companion. It does not
+transfer website passwords, cookies, or browser storage state and does not
+grant Android screen access. Resume interrupted tasks from the authenticated
+Jalora task view; the phone companion does not execute browser tasks.
+
 In Jalora chat, ask for an app by its visible name and describe the task, for
 example: “Open Maps on my Android phone and inspect the route.” Jalora discovers
 a live paired phone with the required scopes. The companion resolves the

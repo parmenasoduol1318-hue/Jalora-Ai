@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, healthApi } from "../lib/api";
+import { BrowserEvidenceGallery } from "../components/BrowserEvidenceGallery";
 import { ProviderLogo } from "../components/ProviderLogos";
 import type { IntegrationItem, ProviderCard, CustomIntegrationOut } from "../lib/types";
 
@@ -53,6 +54,7 @@ type BrowserStatus = {
   title: string;
   can_back: boolean;
   can_forward: boolean;
+  persist_across_tasks?: boolean;
 };
 
 type SavedWebsiteLogin = {
@@ -86,10 +88,26 @@ export function IntegrationsView({
   const [savedWebsiteLogins, setSavedWebsiteLogins] = useState<SavedWebsiteLogin[]>([]);
   const [savedLoginsLoading, setSavedLoginsLoading] = useState(false);
   const [removingLogin, setRemovingLogin] = useState("");
+  const [websiteLoginDraft, setWebsiteLoginDraft] = useState({
+    domain: "",
+    username: "",
+    secret: "",
+  });
+  const [savingWebsiteLogin, setSavingWebsiteLogin] = useState(false);
+  const [browserActionBusy, setBrowserActionBusy] = useState(false);
+  const [challengeSelector, setChallengeSelector] = useState("");
+  const [challengeValue, setChallengeValue] = useState("");
+  const [evidenceRefreshKey, setEvidenceRefreshKey] = useState(0);
   const [browserInspection, setBrowserInspection] = useState<{
     text: string;
     links: Array<[string, string]>;
     inputs: Array<Record<string, unknown>>;
+    buttons: Array<Record<string, unknown>>;
+    human_handoff: {
+      required: boolean;
+      challenge_types: string[];
+      instruction: string;
+    };
     tables: Array<{
       caption: string;
       headers: string[];
@@ -305,6 +323,12 @@ export function IntegrationsView({
         text: string;
         links: Array<[string, string]>;
         inputs: Array<Record<string, unknown>>;
+        buttons: Array<Record<string, unknown>>;
+        human_handoff: {
+          required: boolean;
+          challenge_types: string[];
+          instruction: string;
+        };
         tables: Array<{
           caption: string;
           headers: string[];
@@ -319,10 +343,107 @@ export function IntegrationsView({
         text: result.text.slice(0, 3000),
         links: result.links,
         inputs: result.inputs,
+        buttons: result.buttons,
+        human_handoff: result.human_handoff,
         tables: result.tables,
       });
     } catch (err) {
       onToast((err as Error).message, true);
+    }
+  };
+
+  const saveWebsiteLogin = async () => {
+    setSavingWebsiteLogin(true);
+    try {
+      await api("/api/browser/credentials", {
+        method: "POST",
+        body: websiteLoginDraft,
+      });
+      setWebsiteLoginDraft({ domain: "", username: "", secret: "" });
+      onToast("Website login saved in the encrypted credential vault.");
+      await loadSavedWebsiteLogins();
+    } catch (err) {
+      onToast((err as Error).message, true);
+    } finally {
+      setSavingWebsiteLogin(false);
+    }
+  };
+
+  const toggleBrowserPersistence = async (enabled: boolean) => {
+    try {
+      await api("/api/browser/session-persistence", {
+        method: "POST",
+        body: { enabled },
+      });
+      setBrowserStatus((current) => current
+        ? { ...current, persist_across_tasks: enabled }
+        : current);
+      onToast(enabled
+        ? "Encrypted browser session persistence enabled."
+        : "Saved browser session state cleared.");
+    } catch (err) {
+      onToast((err as Error).message, true);
+      await load();
+    }
+  };
+
+  const captureBrowserScreenshot = async () => {
+    try {
+      await api("/api/browser/screenshot", {
+        method: "POST",
+        body: { full_page: true },
+      });
+      setEvidenceRefreshKey((current) => current + 1);
+      onToast("Genuine full-page screenshot saved as browser evidence.");
+    } catch (err) {
+      onToast((err as Error).message, true);
+    }
+  };
+
+  const fillChallengeField = async () => {
+    if (!challengeSelector || !challengeValue) {
+      onToast("Select a page field and enter the one-time value.", true);
+      return;
+    }
+    setBrowserActionBusy(true);
+    try {
+      await api("/api/browser/interact", {
+        method: "POST",
+        body: {
+          action: "fill",
+          selector: challengeSelector,
+          text: challengeValue,
+        },
+      });
+      setChallengeValue("");
+      onToast("Entered the value in the selected page field. Inspect and submit it yourself.");
+      await inspectBrowser();
+    } catch (err) {
+      onToast((err as Error).message, true);
+    } finally {
+      setChallengeValue("");
+      setBrowserActionBusy(false);
+    }
+  };
+
+  const clickChallengeControl = async (control: Record<string, unknown>) => {
+    const selector = String(control.selector || "");
+    const label = String(control.label || selector);
+    if (!selector || !window.confirm(
+      `Click "${label}" on ${browserStatus?.url || "this website"}? This may submit information or change your account.`,
+    )) return;
+    setBrowserActionBusy(true);
+    try {
+      await api("/api/browser/interact", {
+        method: "POST",
+        body: { action: "click", selector, confirm_action: true },
+      });
+      onToast("Website control clicked. Inspect the page to verify the result.");
+      await inspectBrowser();
+    } catch (err) {
+      onToast((err as Error).message, true);
+    } finally {
+      setBrowserActionBusy(false);
     }
   };
 
@@ -527,6 +648,19 @@ export function IntegrationsView({
             {browserStatus.url ? ` · ${browserStatus.url}` : ""}
           </div>
         )}
+        <label className="row gap browser-session-persistence">
+          <input
+            type="checkbox"
+            checked={Boolean(browserStatus?.persist_across_tasks)}
+            onChange={(event) => void toggleBrowserPersistence(event.target.checked)}
+          />
+          <span>
+            <strong>Remember this browser login between tasks</strong>
+            <span className="muted small">
+              Session cookies and local storage are encrypted at rest. Turning this off or closing the browser clears saved session state.
+            </span>
+          </span>
+        </label>
         <div className="row gap" style={{ flexWrap: "wrap" }}>
           <input
             aria-label="Website URL"
@@ -550,6 +684,9 @@ export function IntegrationsView({
           <button type="button" className="btn" onClick={() => void inspectBrowser()} disabled={!browserStatus?.session_open}>
             Inspect
           </button>
+          <button type="button" className="btn" onClick={() => void captureBrowserScreenshot()} disabled={!browserStatus?.session_open}>
+            Capture full-page screenshot
+          </button>
           <button type="button" className="btn" onClick={() => void scrollBrowser("down")} disabled={!browserStatus?.session_open}>
             Scroll down
           </button>
@@ -559,6 +696,71 @@ export function IntegrationsView({
         </div>
         {browserInspection && (
           <div style={{ display: "grid", gap: 8, marginTop: 12 }}>
+            {browserInspection.human_handoff.required && (
+              <div className="notice warn browser-human-handoff">
+                <strong>Human verification required: {browserInspection.human_handoff.challenge_types.join(", ")}</strong>
+                <p>{browserInspection.human_handoff.instruction}</p>
+                <p className="small">
+                  Jalora will not solve or bypass security checks. Enter one-time codes only here, not in chat. If the challenge is inside an unsupported frame, stop and use the website's own recovery/help flow.
+                </p>
+                {browserInspection.inputs.length > 0 && (
+                  <div className="row gap browser-handoff-controls">
+                    <select
+                      aria-label="Security challenge field"
+                      value={challengeSelector}
+                      onChange={(event) => setChallengeSelector(event.target.value)}
+                    >
+                      <option value="">Select a page field</option>
+                      {browserInspection.inputs.map((input, index) => {
+                        const selector = String(input.selector || "");
+                        return (
+                          <option key={`${selector}-${index}`} value={selector}>
+                            {String(input.label || input.name || input.placeholder || selector)}
+                          </option>
+                        );
+                      })}
+                    </select>
+                    <input
+                      type="password"
+                      autoComplete="one-time-code"
+                      aria-label="One-time verification value"
+                      placeholder="One-time code (not saved)"
+                      value={challengeValue}
+                      onChange={(event) => setChallengeValue(event.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={browserActionBusy || !challengeValue}
+                      onClick={() => void fillChallengeField()}
+                    >
+                      Enter code
+                    </button>
+                  </div>
+                )}
+                {browserInspection.buttons.length > 0 && (
+                  <div className="browser-handoff-buttons">
+                    <strong>Page controls</strong>
+                    <div className="row gap">
+                      {browserInspection.buttons.slice(0, 12).map((control, index) => (
+                        <button
+                          key={`${String(control.selector)}-${index}`}
+                          type="button"
+                          className="btn"
+                          disabled={browserActionBusy || Boolean(control.disabled)}
+                          onClick={() => void clickChallengeControl(control)}
+                        >
+                          {String(control.label || "Unnamed control")}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <button type="button" className="btn" onClick={() => void inspectBrowser()}>
+                  Re-inspect page after verification
+                </button>
+              </div>
+            )}
             {browserStatus?.url && (
               <div className="notice">
                 <strong>{t("browserSource")}</strong>{" "}
@@ -634,6 +836,45 @@ export function IntegrationsView({
       </div>
 
       <div className="panel">
+        <h3>Connect a website login</h3>
+        <p className="muted small">
+          Add only an account you are authorized to use. The password is encrypted before storage and is never returned by the API or shown to the agent.
+        </p>
+        <div className="browser-credential-form">
+          <input
+            aria-label="Website domain"
+            autoComplete="url"
+            placeholder="example.com"
+            value={websiteLoginDraft.domain}
+            onChange={(event) => setWebsiteLoginDraft((current) => ({ ...current, domain: event.target.value }))}
+          />
+          <input
+            aria-label="Website username"
+            autoComplete="username"
+            placeholder="Username or email"
+            value={websiteLoginDraft.username}
+            onChange={(event) => setWebsiteLoginDraft((current) => ({ ...current, username: event.target.value }))}
+          />
+          <input
+            aria-label="Website password"
+            type="password"
+            autoComplete="new-password"
+            placeholder="Password"
+            value={websiteLoginDraft.secret}
+            onChange={(event) => setWebsiteLoginDraft((current) => ({ ...current, secret: event.target.value }))}
+          />
+          <button
+            type="button"
+            className="btn primary"
+            disabled={savingWebsiteLogin || !websiteLoginDraft.domain.trim() || !websiteLoginDraft.username.trim() || !websiteLoginDraft.secret}
+            onClick={() => void saveWebsiteLogin()}
+          >
+            {savingWebsiteLogin ? "Saving securely…" : "Save encrypted login"}
+          </button>
+        </div>
+      </div>
+
+      <div className="panel">
         <h3>{t("savedWebsiteLogins")}</h3>
         <p className="muted small">{t("savedWebsiteLoginsHint")}</p>
         {savedLoginsLoading ? (
@@ -665,6 +906,10 @@ export function IntegrationsView({
             ))}
           </div>
         )}
+      </div>
+
+      <div key={evidenceRefreshKey}>
+        <BrowserEvidenceGallery onToast={onToast} />
       </div>
 
       <div className="panel">

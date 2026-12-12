@@ -5,7 +5,7 @@ import asyncio
 import logging
 import re
 from typing import TypedDict
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -130,6 +130,14 @@ def _extract_page_public_emails(html: str, readable_text: str) -> list[str]:
     )
 
 
+def _is_absolute_http_url(value: str) -> bool:
+    try:
+        parsed = urlsplit(value.strip())
+        return parsed.scheme.lower() in {"http", "https"} and bool(parsed.hostname)
+    except ValueError:
+        return False
+
+
 class _CompanySearchResult(TypedDict):
     title: str
     url: str
@@ -172,7 +180,7 @@ async def search_public_contacts(
         len(normalized),
         settings.public_contact_search_concurrency,
     ))
-    timeout_seconds = max(1.0, settings.search_timeout_seconds) * 2
+    timeout_seconds = max(5.0, min(float(settings.search_timeout_seconds), 15.0))
 
     async def search_organization(
         name: str,
@@ -181,6 +189,8 @@ async def search_public_contacts(
         queries = (
             f'"{name}" official contact email',
             f"{name} contact email official website",
+            f"{name} official website",
+            f"{name} contact",
         )
         for query in queries:
             try:
@@ -188,8 +198,12 @@ async def search_public_contacts(
             except search_service.SearchError as exc:
                 last_error = exc
                 continue
-            if results:
-                return [result.as_dict() for result in results]
+            valid_results = [
+                result for result in results
+                if _is_absolute_http_url(str(result.url or ""))
+            ]
+            if valid_results:
+                return [result.as_dict() for result in valid_results]
         return last_error or []
 
     async def lookup(
@@ -388,8 +402,7 @@ async def search_companies(task: str, max_results: int = 8) -> ToolResult:
         for result in batch:
             item = result.as_dict()
             url = str(item.get("url") or "").strip()
-            parsed = urlsplit(url)
-            if parsed.scheme not in {"https", "http"} or not parsed.hostname:
+            if not _is_absolute_http_url(url):
                 continue
             snippet = str(item.get("snippet") or "")
             title = str(item.get("title") or "")
@@ -451,71 +464,192 @@ async def search_companies(task: str, max_results: int = 8) -> ToolResult:
 async def open_url(url: str) -> ToolResult:
     """Open a webpage URL and return its readable text content. Use to read sources found in search results."""
     settings = get_settings()
-    blocked = url_safety.validate_external_url(
-        url, allow_private=settings.browse_allow_private
-    )
-    if blocked:
-        message = url_safety.blocked_message(blocked, url)
-        return ToolResult.fail(blocked, url, message=message)
-
+    current_url = url
+    redirect_count = 0
+    response = None
     try:
         client = get_async_client()
-        resp = await client.get(
-            url,
-            follow_redirects=True,
-            headers={"User-Agent": USER_AGENT},
-            timeout=25.0,
-        )
-        if resp.status_code >= 400:
-            return ToolResult.fail(
-                "HTTP_ERROR",
-                f"{url} returned HTTP {resp.status_code}",
-                message=f"The page could not be opened (HTTP {resp.status_code}).",
+        while True:
+            blocked = url_safety.validate_external_url(
+                current_url,
+                allow_private=settings.browse_allow_private,
             )
-        content_type = resp.headers.get("content-type", "")
-        if "html" not in content_type and "text" not in content_type:
+            if blocked:
+                message = url_safety.blocked_message(blocked, current_url)
+                return ToolResult.fail(blocked, current_url, message=message)
+            response = await client.get(
+                current_url,
+                follow_redirects=False,
+                headers={"User-Agent": USER_AGENT},
+                timeout=25.0,
+            )
+            if response.status_code not in {301, 302, 303, 307, 308}:
+                break
+            location = response.headers.get("location")
+            if not location:
+                break
+            if redirect_count >= 5:
+                return ToolResult.fail(
+                    "TOO_MANY_REDIRECTS",
+                    f"{url} exceeded the redirect limit.",
+                    message="The page redirected too many times to be opened safely.",
+                )
+            current_url = urljoin(current_url, location)
+            redirect_count += 1
+
+        assert response is not None
+        status_code = response.status_code
+        content_type = response.headers.get("content-type", "")
+        html = response.text if status_code < 400 else ""
+        if status_code < 400 and "html" not in content_type and "text" not in content_type:
             return ToolResult.fail(
                 "UNSUPPORTED_CONTENT",
                 f"content-type: {content_type}",
                 message="This URL does not return readable text.",
             )
-        html = resp.text
     except httpx.TimeoutException:
-        return ToolResult.fail("TIMEOUT", f"{url} did not respond in time",
-                               message="The page timed out.")
+        fetch_error = ToolResult.fail(
+            "TIMEOUT",
+            f"{current_url} did not respond in time",
+            message="The page timed out.",
+        )
     except httpx.HTTPError as exc:
-        return ToolResult.fail("NETWORK_ERROR", f"{type(exc).__name__}: {exc}",
-                               message="The page could not be fetched.")
+        fetch_error = ToolResult.fail(
+            "NETWORK_ERROR",
+            f"{type(exc).__name__}: {exc}",
+            message="The page could not be fetched.",
+        )
+    else:
+        fetch_error = None
 
-    title, text = html_to_text(html)
-    title = title or url
-    if len(text) < 300:
+    if response is None and fetch_error is not None:
         from app.services import browser
 
         if browser.browser_available():
             try:
-                rendered_title, rendered_text = await browser.render_url(
+                rendered_title, rendered_text, rendered_url = await browser.render_url(
                     url,
                     timeout_ms=int(settings.browser_timeout_seconds * 1000),
+                    allow_private=settings.browse_allow_private,
+                )
+            except Exception as exc:  # noqa: BLE001 - report both retrieval failures
+                _logger.warning(
+                    "browser recovery failed for %s (%s)",
+                    url,
+                    type(exc).__name__,
+                )
+                detail = (
+                    f"{fetch_error.error.details if fetch_error.error else fetch_error.message} "
+                    f"Browser rendering also failed: {type(exc).__name__}: {exc}"
+                )
+                return ToolResult.fail(
+                    fetch_error.error.code if fetch_error.error else "NETWORK_ERROR",
+                    detail,
+                    message=(
+                        f"{fetch_error.message} Browser rendering could not recover "
+                        "the page."
+                    ),
+                )
+            if rendered_text:
+                final_url = rendered_url or url
+                return ToolResult.ok(
+                    f"Rendered '{rendered_title or final_url}' "
+                    f"({len(rendered_text)} characters) after HTTP retrieval failed.",
+                    {
+                        "url": final_url,
+                        "title": rendered_title or final_url,
+                        "text": rendered_text[:MAX_PAGE_CHARS],
+                        "total_chars": len(rendered_text),
+                        "public_emails": _extract_public_emails(rendered_text),
+                        "untrusted": True,
+                        "retrieval_method": "browser",
+                        "retrieval_warning": fetch_error.message,
+                    },
+                )
+        return fetch_error
+
+    status_code = response.status_code
+    title, text = html_to_text(html)
+    title = title or current_url
+    render_warning = ""
+    render_attempted = False
+    should_render = (
+        status_code in {401, 403, 429}
+        or status_code >= 500
+        or (status_code < 400 and len(text) < 300)
+    )
+    used_browser = False
+    if should_render:
+        from app.services import browser
+
+        if browser.browser_available():
+            render_attempted = True
+            try:
+                rendered_title, rendered_text, rendered_url = await browser.render_url(
+                    current_url,
+                    timeout_ms=int(settings.browser_timeout_seconds * 1000),
+                    allow_private=settings.browse_allow_private,
                 )
                 if len(rendered_text) > len(text):
                     title = rendered_title or title
                     text = rendered_text
-            except Exception as exc:  # noqa: BLE001 - keep usable static content
+                    current_url = rendered_url or current_url
+                    used_browser = True
+            except Exception as exc:  # noqa: BLE001 - return static content when available
+                render_warning = (
+                    f"Browser rendering fallback failed: "
+                    f"{type(exc).__name__}: {exc}"
+                )
                 _logger.warning(
                     "browser extraction fallback failed for %s (%s)",
-                    url,
+                    current_url,
                     type(exc).__name__,
                 )
+        else:
+            render_warning = "Browser rendering is unavailable on this server."
+
+    if status_code >= 400 and not text:
+        detail = f"{current_url} returned HTTP {status_code}"
+        if render_warning:
+            detail += f"; {render_warning}"
+        elif not render_attempted:
+            detail += "; browser rendering is unavailable"
+        return ToolResult.fail(
+            "HTTP_ERROR",
+            detail,
+            message=(
+                f"The page could not be opened (HTTP {status_code}). "
+                "Browser rendering could not recover readable page content."
+            ),
+        )
+
     public_emails = _extract_page_public_emails(html, text)
     if not text and not public_emails:
-        return ToolResult.fail("EMPTY_PAGE", url, message="The page contained no readable text.")
+        detail = f"No readable text was extracted from {current_url}."
+        if render_warning:
+            detail += f" {render_warning}"
+        return ToolResult.fail("EMPTY_PAGE", detail,
+                               message="The page contained no readable text.")
     truncated = text[:MAX_PAGE_CHARS]
+    data = {
+        "url": current_url,
+        "title": title,
+        "text": truncated,
+        "total_chars": len(text),
+        "public_emails": public_emails,
+        "untrusted": True,
+        "retrieval_method": "browser" if used_browser else "http",
+    }
+    if status_code >= 400:
+        data["http_warning"] = (
+            f"The HTTP fetch returned status {status_code}; browser rendering "
+            "recovered readable content."
+        )
+    if render_warning:
+        data["retrieval_warning"] = render_warning
     return ToolResult.ok(
         f"Opened '{title}' ({len(text)} characters).",
-        {"url": url, "title": title, "text": truncated, "total_chars": len(text),
-         "public_emails": public_emails,
-         "untrusted": True},
+        data,
     )
 
 

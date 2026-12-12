@@ -28,6 +28,7 @@ apscheduler==3.11.3
 psutil>=5.9.8
 pywinauto==0.6.9
 Pillow>=10.3.0
+av>=14.0,<17
 pytesseract==0.3.13
 numpy==2.5.3
 sympy==1.14.0
@@ -63,6 +64,7 @@ opentelemetry-sdk==1.45.1
 # sandbox tools; Codex runs only in a per-project isolated staging workspace.
 github-copilot-sdk==1.0.26; python_version >= "3.11"
 openai-codex==0.163.0
+openai>=1.55,<4
 # Real-time voice pipeline (in-app live call). Local engines (faster-whisper
 # STT, Piper TTS) are keyless/offline; pipecat-ai orchestrates STT->LLM->TTS.
 # All three are imported lazily so the app still runs (mock-first) without them.

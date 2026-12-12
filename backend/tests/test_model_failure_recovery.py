@@ -706,14 +706,11 @@ def test_historical_tool_result_does_not_hide_current_turn_model_failure(monkeyp
 def test_model_turn_fallback_discards_failed_candidate_output(monkeypatch):
     from conftest import Box, FakeModel
     from langchain_core.messages import AIMessageChunk
-    from langchain_core.outputs import ChatGenerationChunk
     from app.events import ListEmitter, set_emitter
 
     class FailingAfterPartialModel(FakeModel):
-        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
-            yield ChatGenerationChunk(
-                message=AIMessageChunk(content="uncommitted primary text")
-            )
+        async def astream(self, messages, **kwargs):
+            yield AIMessageChunk(content="uncommitted primary text")
             raise httpx.ConnectError("primary provider unavailable")
 
     async def no_audit(*args, **kwargs):
@@ -1041,6 +1038,330 @@ def test_provider_falls_back_on_credit_exhaustion(monkeypatch):
     assert result["messages"][-1].content == "fallback completed"
 
 
+def test_task_continues_after_quota_and_bad_endpoint_without_replaying_tool(
+    monkeypatch,
+):
+    from conftest import Box, FakeModel
+    from app.services.model_router import ProviderSpec
+    from app.services.provider_health import ProviderRequestError, reset
+
+    reset()
+    user_id, task_id, run_id = _persisted_task_run(
+        "Perform one action and finish the response."
+    )
+    tool_calls = 0
+
+    async def completed_action() -> ToolResult:
+        nonlocal tool_calls
+        tool_calls += 1
+        return ToolResult.ok("Action completed once.")
+
+    class ProviderModel(FakeModel):
+        spec: ProviderSpec
+        model_name: str
+        failure_status: int
+        failure_kind: str
+
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            raise ProviderRequestError(
+                self.spec.name,
+                self.failure_status,
+                model=self.model_name,
+                failure_kind=self.failure_kind,
+            )
+            yield
+
+    class PrimaryFailsAfterAction(FakeModel):
+        spec: ProviderSpec
+        model_name: str
+        calls: int = 0
+
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            self.calls += 1
+            if self.calls > 1:
+                raise ProviderRequestError(
+                    self.spec.name,
+                    429,
+                    model=self.model_name,
+                    failure_kind="quota_exhausted",
+                )
+            async for chunk in super()._astream(
+                messages, stop, run_manager, **kwargs
+            ):
+                yield chunk
+
+    class CompletingProviderModel(FakeModel):
+        spec: ProviderSpec
+        model_name: str
+
+    async def no_audit(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.agents.graph._audit_tool", no_audit)
+    registry = ToolRegistry()
+    registry.register(completed_action, permission=PermissionLevel.AUTO)
+    primary = PrimaryFailsAfterAction(
+        spec=ProviderSpec(
+            "openai", "openai", "https://api.openai.com/v1", "test",
+            "primary-test", "primary-test",
+        ),
+        model_name="primary-test",
+        script=Box([AIMessage(
+            content="",
+            tool_calls=[{
+                "name": "completed_action",
+                "args": {},
+                "id": "completed-action-once",
+            }],
+        )]),
+    )
+    unavailable_endpoint = ProviderModel(
+        spec=ProviderSpec(
+            "cohere", "openai", "https://api.cohere.com/compatibility/v1",
+            "test", "cohere-test", "cohere-test",
+        ),
+        model_name="cohere-test",
+        failure_status=405,
+        failure_kind="request_error",
+    )
+    final_provider = CompletingProviderModel(
+        spec=ProviderSpec(
+            "google", "openai", "https://generativelanguage.googleapis.com/v1beta/openai",
+            "test", "google-test", "google-test",
+        ),
+        model_name="google-test",
+        script=Box([AIMessage(content="The task completed.")])
+    )
+    state = {
+        "messages": [HumanMessage(content="Perform one action and finish.")],
+        "steps": 0,
+        "sources": [],
+        "artifacts": [],
+        "pending_approval": None,
+        "approved_call_ids": [],
+        "rejected_call_ids": [],
+        "status": "running",
+        "run_id": run_id,
+        "user_id": user_id,
+        "task_id": task_id,
+        "plan": None,
+        "tool_calls": 0,
+        "policy": {"autonomy": 2, "tool_policies": {}},
+        "intent": "chat",
+    }
+
+    try:
+        result = asyncio.run(build_graph(
+            model=primary,
+            fallback_models=[unavailable_endpoint, final_provider],
+            registry=registry,
+            max_steps=5,
+            tool_timeout=2,
+            max_tool_calls=5,
+            max_retries=0,
+            system_prompt="test",
+        ).ainvoke(state))
+    finally:
+        reset()
+
+    assert result["status"] == "completed"
+    assert result["messages"][-1].content == "The task completed."
+    assert tool_calls == 1
+
+
+def test_model_failure_after_plan_does_not_short_circuit_provider_recovery(
+    monkeypatch,
+):
+    import pytest
+
+    from conftest import FakeModel
+    from app.services.provider_health import ProviderRequestError
+
+    user_id, task_id, run_id = _persisted_task_run(
+        "Search organization emails and prepare outreach drafts."
+    )
+
+    class UnavailableModel(FakeModel):
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            raise ProviderRequestError(
+                "groq", 429, model="gpt-oss-20b", failure_kind="quota_exhausted",
+            )
+            yield
+
+    async def no_audit(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.agents.graph._audit_tool", no_audit)
+    registry = ToolRegistry()
+
+    async def search_public_contacts(organizations: list[str]) -> ToolResult:
+        return ToolResult.ok("Public contacts searched.")
+
+    registry.register(
+        search_public_contacts,
+        permission=PermissionLevel.AUTO,
+        side_effect="read_only",
+    )
+    pending_plan = [{
+        "id": "search_contacts",
+        "description": "Search the public contact addresses",
+        "tool": "search_public_contacts",
+        "arguments": {"organizations": ["Transparency International Kenya"]},
+        "dependencies": [],
+        "status": "pending",
+    }]
+    state = {
+        "messages": [
+            HumanMessage(content="Search organization emails and prepare drafts."),
+            AIMessage(content="", tool_calls=[{
+                "name": "update_plan",
+                "args": {"steps": pending_plan},
+                "id": "plan-ready",
+            }]),
+            ToolMessage(content='{"success":true}', tool_call_id="plan-ready"),
+        ],
+        "steps": 0, "sources": [], "artifacts": [], "pending_approval": None,
+        "approved_call_ids": [], "rejected_call_ids": [], "status": "running",
+        "run_id": run_id, "user_id": user_id, "task_id": task_id,
+        "plan": pending_plan, "tool_calls": 0,
+        "policy": {"autonomy": 2, "tool_policies": {}}, "intent": "research",
+    }
+
+    async def run():
+        graph = build_graph(
+            model=UnavailableModel(),
+            fallback_models=[UnavailableModel()],
+            registry=registry,
+            max_steps=5,
+            tool_timeout=2,
+            max_tool_calls=5,
+            max_retries=0,
+            system_prompt="test",
+            tool_names=["search_public_contacts", "update_plan"],
+        )
+        return await graph.ainvoke(state)
+
+    with pytest.raises(ProviderRequestError):
+        asyncio.run(run())
+
+
+def test_chat_activates_another_provider_after_planning_only_failure(
+    client, fake_router, monkeypatch,
+):
+    from app.services import chat_service
+    from app.services.model_router import ProviderSpec, TaskRoute
+    from app.services.provider_health import ProviderRequestError
+    from conftest import Box, FakeModel
+    from test_agent_phase_b import _token
+
+    class QuotaLimitedPrimary(FakeModel):
+        calls: int = 0
+
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            self.calls += 1
+            if self.calls > 1:
+                raise ProviderRequestError(
+                    "groq", 429, model="gpt-oss-20b",
+                    failure_kind="quota_exhausted",
+                )
+                yield
+            async for chunk in super()._astream(
+                messages, stop, run_manager, **kwargs
+            ):
+                yield chunk
+
+    class QuotaLimitedFallback(FakeModel):
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            raise ProviderRequestError(
+                "groq", 429, model="gpt-oss-20b",
+                failure_kind="quota_exhausted",
+            )
+            yield
+
+    fallback_spec = ProviderSpec(
+        "backup", "openai", "http://localhost:9/v1", None,
+        "backup-model", "backup-model", requires_key=False,
+    )
+    fallback_route = TaskRoute(fallback_spec, "backup-model", "test fallback")
+    fallback_model = FakeModel(script=Box([
+        AIMessage(content="", tool_calls=[{
+            "name": "update_plan",
+            "args": {"steps": [
+                {"description": "Check the current date", "tool": "current_datetime"},
+                {
+                    "description": "Report the result",
+                    "kind": "response",
+                    "dependencies": ["step_1"],
+                },
+            ]},
+            "id": "fallback-plan",
+        }]),
+        AIMessage(content="", tool_calls=[{
+            "name": "current_datetime", "args": {}, "id": "fallback-date",
+        }]),
+        AIMessage(content="The task completed using the backup provider."),
+    ]))
+    fallback_routes_requested: list[str] = []
+    fake_router.model = QuotaLimitedPrimary(script=Box([AIMessage(
+        content="", tool_calls=[{
+            "name": "update_plan",
+            "args": {"steps": [
+                {"description": "Check the current date", "tool": "current_datetime"},
+                {
+                    "description": "Report the result",
+                    "kind": "response",
+                    "dependencies": ["step_1"],
+                },
+            ]},
+            "id": "primary-plan",
+        }],
+    )]))
+    fake_router.route_chain = lambda **kwargs: [fallback_route]
+    fake_router.specs = {"fake": fake_router.route().provider, "backup": fallback_spec}
+    fake_router.get_model = lambda route: (
+        fallback_model if route.provider.name == "backup" else fake_router.model
+    )
+    fake_router._is_loopback_local_provider = lambda name: False
+    fake_router._local_runtime_reachable = lambda name: True
+
+    def fallback_models_for_route(_router, route, **kwargs):
+        fallback_routes_requested.append(route.provider.name)
+        return [QuotaLimitedFallback()]
+
+    monkeypatch.setattr(chat_service, "get_model_router", lambda: fake_router)
+    monkeypatch.setattr(
+        chat_service,
+        "_fallback_models_for_turn",
+        fallback_models_for_route,
+    )
+    fallback_graph_candidates: list[list[object]] = []
+    original_build_graph = chat_service.build_graph
+
+    def capture_build_graph(**kwargs):
+        fallback_graph_candidates.append(
+            kwargs.get("fallback_models") or []
+        )
+        return original_build_graph(**kwargs)
+
+    monkeypatch.setattr(chat_service, "build_graph", capture_build_graph)
+
+    response = client.post(
+        "/api/chat",
+        headers=_token(client, "provider-failover-after-plan@test.com"),
+        json={"message": "Check the current date and report it."},
+    )
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["status"] == "completed"
+    assert payload["model"].startswith("backup:")
+    assert fallback_model.tape
+    assert "backup" in fallback_routes_requested
+    assert len(fallback_graph_candidates) == 2
+    assert len(fallback_graph_candidates[1]) == 1
+    assert isinstance(fallback_graph_candidates[1][0], QuotaLimitedFallback)
+
+
 def test_model_unavailability_after_tool_fails_over_without_replaying_work(
     monkeypatch,
 ):
@@ -1116,6 +1437,246 @@ def test_model_unavailability_after_tool_fails_over_without_replaying_work(
     assert result["status"] == "completed"
     assert result["messages"][-1].content == "workflow completed"
     assert calls == 1
+
+
+def test_public_contact_plan_runs_ready_source_reads_and_falls_back_for_reply(
+    monkeypatch,
+):
+    from conftest import Box, FakeModel
+    from app.services.provider_health import ProviderRequestError
+
+    user_id, task_id, run_id = _persisted_task_run(
+        "Find public contact emails for Example Organization and prepare a draft."
+    )
+    opened_urls: list[str] = []
+
+    async def search_public_contacts(organizations: list[str]) -> ToolResult:
+        return ToolResult.ok("Public contacts searched.")
+
+    async def open_url(url: str) -> ToolResult:
+        opened_urls.append(url)
+        return ToolResult.ok("Official contact page verified.", {"url": url})
+
+    registry = ToolRegistry()
+    registry.register(
+        search_public_contacts,
+        permission=PermissionLevel.AUTO,
+        side_effect="read_only",
+    )
+    registry.register(
+        open_url,
+        permission=PermissionLevel.AUTO,
+        side_effect="read_only",
+    )
+
+    class UnavailablePrimary(FakeModel):
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            raise ProviderRequestError(
+                "google", 429, model="gemini-test",
+                failure_kind="quota_exhausted",
+            )
+            yield
+
+    primary = UnavailablePrimary()
+    fallback = FakeModel(script=Box([
+        AIMessage(content="The verified page was reviewed and the draft is ready.")
+    ]))
+    plan = [
+        {
+            "id": "search",
+            "description": "Search public contact pages",
+            "tool": "search_public_contacts",
+            "arguments": {"organizations": ["Example Organization"]},
+            "dependencies": [],
+            "status": "done",
+        },
+        {
+            "id": "verify",
+            "description": "Open the official contact page for Example Organization",
+            "tool": "open_url",
+            "arguments": {"url": "https://example.org/contact"},
+            "dependencies": [0],
+            "status": "pending",
+        },
+    ]
+    state = {
+        "messages": [
+            HumanMessage(content=(
+                "Find public contact emails for Example Organization and "
+                "prepare a draft."
+            )),
+            AIMessage(content="", tool_calls=[{
+                "name": "search_public_contacts",
+                "args": {"organizations": ["Example Organization"]},
+                "id": "contact-search",
+            }]),
+            ToolMessage(
+                content=ToolResult.ok("Public contacts searched.").model_dump_json(),
+                tool_call_id="contact-search",
+            ),
+        ],
+        "steps": 1,
+        "sources": [],
+        "artifacts": [],
+        "pending_approval": None,
+        "approved_call_ids": [],
+        "rejected_call_ids": [],
+        "status": "running",
+        "run_id": run_id,
+        "user_id": user_id,
+        "task_id": task_id,
+        "plan": plan,
+        "tool_calls": 1,
+        "policy": {"autonomy": 2, "tool_policies": {}},
+        "intent": "research",
+    }
+
+    async def no_audit(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.agents.graph._audit_tool", no_audit)
+    result = asyncio.run(build_graph(
+        model=primary,
+        fallback_models=[fallback],
+        registry=registry,
+        max_steps=5,
+        tool_timeout=2,
+        max_tool_calls=5,
+        max_retries=0,
+        system_prompt="test",
+    ).ainvoke(state))
+
+    assert result["status"] == "completed"
+    assert opened_urls == ["https://example.org/contact"]
+    assert result["messages"][-1].content == (
+        "The verified page was reviewed and the draft is ready."
+    )
+
+
+def test_public_contact_search_dispatches_from_explicit_organization_list(
+    monkeypatch,
+):
+    from conftest import Box, FakeModel
+    from app.agents.graph import _public_contact_organizations_from_request
+    from app.services.provider_health import ProviderRequestError
+
+    user_id, task_id, run_id = _persisted_task_run(
+        "Search official organization contact pages."
+    )
+    request = (
+        "Search for the official public contact emails for these organizations.\n\n"
+        "TARGET ORGANIZATIONS:\n"
+        "1. Transparency International Kenya (TI-Kenya)\n"
+        "2. Code for Africa (CfA)\n"
+        "3. Katiba Institute\n"
+        "4. Open Contracting Partnership (OCP)\n"
+        "5. Kituo Cha Sheria\n"
+        "6. ARTICLE 19 Eastern Africa\n"
+        "7. Ethics and Anti-Corruption Commission (EACC) - Public Reporting Desk\n"
+        "8. Global Innovation Fund (GIF)\n\n"
+        "3. EMAIL DRAFT STRUCTURE TO GENERATE FOR EACH:\n"
+        "- Prepare one email per organization."
+    )
+    searched: list[str] = []
+
+    async def search_public_contacts(organizations: list[str]) -> ToolResult:
+        searched.extend(organizations)
+        return ToolResult.ok("Public contacts searched.")
+
+    registry = ToolRegistry()
+    registry.register(
+        search_public_contacts,
+        permission=PermissionLevel.AUTO,
+        side_effect="read_only",
+    )
+    plan = [{
+        "id": "contacts",
+        "description": "Search the public contact pages for each organization.",
+        "tool": "search_public_contacts",
+        "arguments": {"organizations": []},
+        "dependencies": [],
+        "status": "pending",
+    }]
+    from app.agents.graph import _sync_plan
+
+    asyncio.run(_sync_plan(task_id, plan, 0, 0))
+    state = {
+        "messages": [
+            HumanMessage(content=request),
+            AIMessage(content="", tool_calls=[{
+                "name": "update_plan",
+                "args": {"steps": [{
+                    "id": "contacts",
+                    "description": plan[0]["description"],
+                    "tool": "search_public_contacts",
+                    "arguments": {"organizations": []},
+                    "dependencies": [],
+                }]},
+                "id": "plan-ready",
+            }]),
+            ToolMessage(
+                content=ToolResult.ok("Plan updated.").model_dump_json(),
+                tool_call_id="plan-ready",
+            ),
+        ],
+        "steps": 0,
+        "sources": [],
+        "artifacts": [],
+        "pending_approval": None,
+        "approved_call_ids": [],
+        "rejected_call_ids": [],
+        "status": "running",
+        "run_id": run_id,
+        "user_id": user_id,
+        "task_id": task_id,
+        "plan": plan,
+        "tool_calls": 0,
+        "policy": {"autonomy": 2, "tool_policies": {}},
+        "intent": "research",
+        "request": request,
+    }
+
+    class UnavailableModel(FakeModel):
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            raise ProviderRequestError(
+                "groq", 401, model="test-model",
+                failure_kind="authentication",
+            )
+            yield
+
+    async def no_audit(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("app.agents.graph._audit_tool", no_audit)
+    result = asyncio.run(build_graph(
+        model=UnavailableModel(),
+        fallback_models=[FakeModel(script=Box([
+            AIMessage(content="Contact research is complete.")
+        ]))],
+        registry=registry,
+        max_steps=5,
+        tool_timeout=2,
+        max_tool_calls=5,
+        max_retries=0,
+        system_prompt="test",
+        tool_names=["search_public_contacts", "update_plan"],
+    ).ainvoke(state))
+
+    expected = [
+        "Transparency International Kenya (TI-Kenya)",
+        "Code for Africa (CfA)",
+        "Katiba Institute",
+        "Open Contracting Partnership (OCP)",
+        "Kituo Cha Sheria",
+        "ARTICLE 19 Eastern Africa",
+        "Ethics and Anti-Corruption Commission (EACC) - Public Reporting Desk",
+        "Global Innovation Fund (GIF)",
+    ]
+    assert _public_contact_organizations_from_request(request) == expected
+    assert searched == expected
+    assert result["status"] == "completed"
+    assert result["plan"][0]["arguments"] == {"organizations": expected}
+    assert result["messages"][-1].content == "Contact research is complete."
 
 
 def test_failed_provider_is_not_retried_during_the_same_workflow(monkeypatch):

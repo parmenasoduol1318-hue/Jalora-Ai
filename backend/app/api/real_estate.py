@@ -940,7 +940,10 @@ def get_capabilities(request: Request, user: User = Depends(get_current_user),
         role = "tenant"
         can_mutate = False
         can_manage_agency = False
-    elif preferred_role in {"owner", "landlord", "property_manager", "developer", "agent", "agency"}:
+    elif preferred_role in {
+        "owner", "landlord", "property_manager", "developer", "agent",
+        "agency", "investor",
+    }:
         role = preferred_role
 
     can_moderate_listings = can_manage_agency or _is_platform_moderator(user)
@@ -950,9 +953,14 @@ def get_capabilities(request: Request, user: User = Depends(get_current_user),
         "can_view_crm": (
             role == "individual"
             or role in MUTATION_ROLES
-            or preferred_role in {"owner", "landlord", "property_manager", "developer", "agent", "agency"}
+            or preferred_role in {
+                "owner", "landlord", "property_manager", "developer", "agent",
+                "agency",
+            }
         ),
-        "can_manage_crm": can_mutate or preferred_role in {"agent", "agency", "developer"},
+        "can_manage_crm": can_mutate or preferred_role in {
+            "agent", "agency", "developer",
+        },
         "can_manage_viewings": can_mutate,
         "can_manage_transactions": can_mutate,
         "can_manage_agency": can_manage_agency,
@@ -983,24 +991,25 @@ def get_capabilities(request: Request, user: User = Depends(get_current_user),
         ]
         if preferred_role == "agency" and can_manage_agency:
             sections.insert(1, "agencies")
+    elif preferred_role == "investor":
+        sections = [
+            "overview", "discover", "saved-properties", "saved-searches",
+            "transactions", "market-intelligence", "ai-assistant", "messages",
+        ]
     else:
         sections = [
-            "overview", "discover", "saved-properties", "saved-searches", "my-listings",
-            "viewings", "transactions", "ai-assistant", "tenant-portal",
+            "overview", "discover", "saved-properties", "saved-searches",
+            "viewings", "transactions", "ai-assistant", "messages",
+            "market-intelligence", "agents",
         ]
-        if role in {"individual", "owner", "admin", "manager", "member"}:
-            sections.append("property-management")
-        sections.extend(["messages", "documents"])
-        sections.append("market-intelligence")
         if capabilities["can_view_crm"]:
             sections.append("leads")
-        if can_manage_agency:
-            sections.append("agencies")
-        sections.append("agents")
-        if can_moderate_listings:
-            sections.append("review-queue")
-        if can_mutate or can_review_verifications:
-            sections.append("verification-center")
+    if can_manage_agency and "agencies" not in sections:
+        sections.insert(1, "agencies")
+    if can_moderate_listings and "review-queue" not in sections:
+        sections.append("review-queue")
+    if can_review_verifications and "verification-center" not in sections:
+        sections.append("verification-center")
     return {
         "success": True,
         "user_id": user.id,
@@ -2406,61 +2415,83 @@ async def upload_listing_media(
         raise NotFoundError("Listing not found.", "LISTING_NOT_FOUND")
     _require_listing_management(db, listing, user)
     content_type = (file.content_type or "").lower()
-    if content_type not in {"image/jpeg", "image/png", "image/webp"}:
-        raise BadRequestError(
-            "Only JPEG, PNG or WebP property photographs are supported.",
-            "UNSUPPORTED_PROPERTY_MEDIA",
-        )
-    content = await file.read(10 * 1024 * 1024 + 1)
-    if not content:
-        raise BadRequestError("The uploaded photograph is empty.", "EMPTY_PROPERTY_MEDIA")
-    if len(content) > 10 * 1024 * 1024:
-        raise BadRequestError(
-            "Property photographs must be 10 MB or smaller.",
-            "PROPERTY_MEDIA_TOO_LARGE",
-        )
-    try:
-        from PIL import Image
-        with Image.open(BytesIO(content)) as image:
-            image.verify()
-        with Image.open(BytesIO(content)) as image:
-            if image.format not in {"JPEG", "PNG", "WEBP"}:
-                raise BadRequestError(
-                    "The uploaded file is not a supported actual image.",
-                    "INVALID_PROPERTY_MEDIA_CONTENT",
-                )
-            declared_format = {
-                "image/jpeg": "JPEG",
-                "image/png": "PNG",
-                "image/webp": "WEBP",
-            }[content_type]
-            if image.format != declared_format:
-                raise BadRequestError(
-                    "The file content does not match the declared image type.",
-                    "PROPERTY_MEDIA_FORMAT_MISMATCH",
-                )
-            if image.width < 32 or image.height < 32:
-                raise BadRequestError(
-                    "Property photographs must be at least 32 x 32 pixels.",
-                    "PROPERTY_MEDIA_TOO_SMALL",
-                )
-            if image.width * image.height > 50_000_000:
-                raise BadRequestError(
-                    "Property photographs exceed the supported pixel limit.",
-                    "PROPERTY_MEDIA_TOO_LARGE",
-                )
-    except BadRequestError:
-        raise
-    except Exception as exc:
-        raise BadRequestError(
-            "The uploaded file is not a valid JPEG, PNG or WebP image.",
-            "INVALID_PROPERTY_MEDIA_CONTENT",
-        ) from exc
-    extension = {
+    media_types = {
         "image/jpeg": ".jpg",
         "image/png": ".png",
         "image/webp": ".webp",
-    }[content_type]
+        "video/mp4": ".mp4",
+        "video/webm": ".webm",
+    }
+    if content_type not in media_types:
+        raise BadRequestError(
+            "Supported property media: JPEG, PNG, WebP, MP4, or WebM.",
+            "UNSUPPORTED_PROPERTY_MEDIA",
+        )
+    is_video = content_type.startswith("video/")
+    max_size = 50 * 1024 * 1024 if is_video else 10 * 1024 * 1024
+    content = await file.read(max_size + 1)
+    if not content:
+        raise BadRequestError("The uploaded media file is empty.", "EMPTY_PROPERTY_MEDIA")
+    if len(content) > max_size:
+        raise BadRequestError(
+            "Property videos must be 50 MB or smaller."
+            if is_video else "Property photographs must be 10 MB or smaller.",
+            "PROPERTY_MEDIA_TOO_LARGE",
+        )
+    if is_video:
+        is_mp4 = (
+            content_type == "video/mp4"
+            and len(content) >= 12
+            and content[4:8] == b"ftyp"
+        )
+        is_webm = (
+            content_type == "video/webm"
+            and content.startswith(b"\x1a\x45\xdf\xa3")
+        )
+        if not (is_mp4 or is_webm):
+            raise BadRequestError(
+                "The uploaded file is not a supported MP4 or WebM video.",
+                "INVALID_PROPERTY_MEDIA_CONTENT",
+            )
+    else:
+        try:
+            from PIL import Image
+            with Image.open(BytesIO(content)) as image:
+                image.verify()
+            with Image.open(BytesIO(content)) as image:
+                if image.format not in {"JPEG", "PNG", "WEBP"}:
+                    raise BadRequestError(
+                        "The uploaded file is not a supported actual image.",
+                        "INVALID_PROPERTY_MEDIA_CONTENT",
+                    )
+                declared_format = {
+                    "image/jpeg": "JPEG",
+                    "image/png": "PNG",
+                    "image/webp": "WEBP",
+                }[content_type]
+                if image.format != declared_format:
+                    raise BadRequestError(
+                        "The file content does not match the declared image type.",
+                        "PROPERTY_MEDIA_FORMAT_MISMATCH",
+                    )
+                if image.width < 32 or image.height < 32:
+                    raise BadRequestError(
+                        "Property photographs must be at least 32 x 32 pixels.",
+                        "PROPERTY_MEDIA_TOO_SMALL",
+                    )
+                if image.width * image.height > 50_000_000:
+                    raise BadRequestError(
+                        "Property photographs exceed the supported pixel limit.",
+                        "PROPERTY_MEDIA_TOO_LARGE",
+                    )
+        except BadRequestError:
+            raise
+        except Exception as exc:
+            raise BadRequestError(
+                "The uploaded file is not a valid JPEG, PNG or WebP image.",
+                "INVALID_PROPERTY_MEDIA_CONTENT",
+            ) from exc
+    extension = media_types[content_type]
     media_dir = get_settings().upload_dir / "property-media" / listing.id
     media_dir.mkdir(parents=True, exist_ok=True)
     filename = f"{uuid4().hex}{extension}"
@@ -2494,7 +2525,20 @@ def get_listing_media(
     if listing is None:
         raise NotFoundError("Listing not found.", "LISTING_NOT_FOUND")
     member = membership(db, listing.organization_id, user.id) if listing.organization_id else None
-    if listing.status != "active" and listing.user_id != user.id and not member and not _is_platform_moderator(user):
+    tenant_lease = db.scalar(
+        select(PropertyLease.id).where(
+            PropertyLease.property_id == listing.id,
+            PropertyLease.tenant_user_id == user.id,
+            PropertyLease.status == "active",
+        ).limit(1)
+    )
+    if (
+        listing.status != "active"
+        and listing.user_id != user.id
+        and not member
+        and not tenant_lease
+        and not _is_platform_moderator(user)
+    ):
         raise NotFoundError("Property media not found.", "PROPERTY_MEDIA_NOT_FOUND")
     if not filename or Path(filename).name != filename:
         raise NotFoundError("Property media not found.", "PROPERTY_MEDIA_NOT_FOUND")
@@ -2506,6 +2550,8 @@ def get_listing_media(
         ".jpeg": "image/jpeg",
         ".png": "image/png",
         ".webp": "image/webp",
+        ".mp4": "video/mp4",
+        ".webm": "video/webm",
     }
     media_type = media_types.get(path.suffix.lower(), "application/octet-stream")
     return FileResponse(path, media_type=media_type, filename=filename)
@@ -4063,6 +4109,7 @@ def get_tenant_portal(
                     "id": listing.id,
                     "title": listing.title,
                     "city": listing.city,
+                    "media_urls": listing.media_urls or [],
                 },
                 "status": lease.status,
                 "start_date": lease.start_date.isoformat(),

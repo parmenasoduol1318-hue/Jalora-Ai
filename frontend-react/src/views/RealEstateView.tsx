@@ -216,7 +216,7 @@ interface TenantPortalSchedule {
 
 interface TenantPortalLease {
   id: string;
-  property: { id: string; title: string; city: string };
+  property: { id: string; title: string; city: string; media_urls: string[] };
   status: string;
   start_date: string;
   end_date: string;
@@ -455,6 +455,20 @@ const REAL_ESTATE_WORKSPACE_CARDS = [
     section: "developments",
     action: "Open developer workspace",
   },
+  {
+    role: "investor",
+    title: "Property investors",
+    description: "Track saved opportunities, market signals, and your active property transactions.",
+    section: "market-intelligence",
+    action: "Open investor workspace",
+  },
+  {
+    role: "agency",
+    title: "Real estate agencies",
+    description: "Coordinate agency inventory, team access, leads, appointments, and transactions.",
+    section: "agencies",
+    action: "Open agency workspace",
+  },
 ] as const;
 
 const readStoredSection = () => {
@@ -463,6 +477,8 @@ const readStoredSection = () => {
     ? section
     : "overview";
 };
+
+const isVideoMedia = (url: string) => /\.(?:mp4|webm)(?:[?#].*)?$/i.test(url);
 
 export function RealEstateView({ t, onToast }: Props) {
   const loadVersion = useRef(0);
@@ -651,6 +667,7 @@ export function RealEstateView({ t, onToast }: Props) {
   const [agentSpecializations, setAgentSpecializations] = useState("");
   const [workspaces, setWorkspaces] = useState<RealEstateWorkspaces | null>(null);
   const [onboardingRoles, setOnboardingRoles] = useState<string[]>(["consumer"]);
+  const [onboardingPreferredRole, setOnboardingPreferredRole] = useState("consumer");
   const [discoverSources, setDiscoverSources] = useState<Array<Record<string, unknown>>>([]);
   const [discoverCountries, setDiscoverCountries] = useState<Array<Record<string, unknown>>>([]);
   const [developments, setDevelopments] = useState<Array<Record<string, unknown>>>([]);
@@ -968,6 +985,20 @@ export function RealEstateView({ t, onToast }: Props) {
           { label: "Offers", value: offers.length, section: "transactions" },
           { label: "Deals", value: deals.length, section: "transactions" },
         ]
+        : activeWorkspaceRole === "developer"
+          ? [
+            { label: "Developments", value: developments.length, section: "developments" },
+            { label: "Available developments", value: developments.filter((item) => item.status === "selling" || item.status === "launching").length, section: "developments" },
+            { label: "Sales enquiries", value: leads.length, section: "leads" },
+            { label: "Viewings", value: viewings.length, section: "viewings" },
+          ]
+          : activeWorkspaceRole === "investor"
+            ? [
+              { label: "Saved opportunities", value: savedProperties.length, section: "saved-properties" },
+              { label: "Saved searches", value: searches.length, section: "saved-searches" },
+              { label: "Transactions", value: deals.length, section: "transactions" },
+              { label: "Market insights", value: marketData ? "Ready" : "—", section: "market-intelligence" },
+            ]
         : [
           { label: "Saved properties", value: savedProperties.length, section: "saved-properties" },
           { label: "Saved searches", value: searches.length, section: "saved-searches" },
@@ -1094,12 +1125,15 @@ export function RealEstateView({ t, onToast }: Props) {
       onToast("Choose at least one way to use Real Estate.", true);
       return;
     }
+    const preferredRole = selectedRoles.includes(onboardingPreferredRole)
+      ? onboardingPreferredRole
+      : selectedRoles[0];
     try {
       const result = await api<RealEstateWorkspaces>("/api/real-estate/account/workspaces", {
         method: "PUT",
         body: {
           roles: selectedRoles,
-          preferred_role: selectedRoles.includes("consumer") ? "consumer" : selectedRoles[0],
+          preferred_role: preferredRole,
           onboarding_complete: true,
         },
       });
@@ -1427,12 +1461,23 @@ export function RealEstateView({ t, onToast }: Props) {
       {rows.map((listing) => (
         <div key={listing.id} className="re-property-card" style={{ border: "1px solid var(--border)", borderRadius: 12, padding: 14, background: "var(--bg-2)", overflow: "hidden" }}>
           {listing.media_urls?.[0] ? (
-            <img
-              src={listing.media_urls[0].startsWith("/api/") ? mediaUrl(listing.media_urls[0]) : listing.media_urls[0]}
-              alt={`${listing.title} property photograph`}
-              loading="lazy"
-              style={{ width: "calc(100% + 28px)", height: 190, margin: "-14px -14px 12px", objectFit: "cover", display: "block" }}
-            />
+            isVideoMedia(listing.media_urls[0]) ? (
+              <video
+                src={listing.media_urls[0].startsWith("/api/") ? mediaUrl(listing.media_urls[0]) : listing.media_urls[0]}
+                aria-label={`${listing.title} property video`}
+                controls
+                preload="metadata"
+                playsInline
+                style={{ width: "calc(100% + 28px)", height: 190, margin: "-14px -14px 12px", objectFit: "cover", display: "block", background: "#000" }}
+              />
+            ) : (
+              <img
+                src={listing.media_urls[0].startsWith("/api/") ? mediaUrl(listing.media_urls[0]) : listing.media_urls[0]}
+                alt={`${listing.title} property photograph`}
+                loading="lazy"
+                style={{ width: "calc(100% + 28px)", height: 190, margin: "-14px -14px 12px", objectFit: "cover", display: "block" }}
+              />
+            )
           ) : (
             <div style={{ width: "calc(100% + 28px)", height: 190, margin: "-14px -14px 12px", display: "grid", placeItems: "center", background: "var(--bg-3)", color: "var(--text-dim)", borderBottom: "1px solid var(--border)", fontSize: 12 }}>
               Photographs unavailable
@@ -1521,10 +1566,10 @@ export function RealEstateView({ t, onToast }: Props) {
                 <span style={{ color: "var(--text-dim)", fontSize: 12 }}>Awaiting review</span>
               )}
               <label className="btn" style={{ cursor: mediaUploadId === listing.id ? "wait" : "pointer" }}>
-                {mediaUploadId === listing.id ? "Uploading…" : "Upload photograph"}
+                {mediaUploadId === listing.id ? "Uploading…" : "Upload photos or video"}
                 <input
                   type="file"
-                  accept="image/jpeg,image/png,image/webp"
+                  accept="image/jpeg,image/png,image/webp,video/mp4,video/webm"
                   disabled={mediaUploadId === listing.id}
                   style={{ display: "none" }}
                   onChange={(event) => {
@@ -1613,9 +1658,9 @@ export function RealEstateView({ t, onToast }: Props) {
       );
       if (!response.ok) {
         const detail = await response.json().catch(() => null) as { error?: { message?: string } } | null;
-        throw new Error(detail?.error?.message || `Property photograph upload failed (${response.status}).`);
+        throw new Error(detail?.error?.message || `Property media upload failed (${response.status}).`);
       }
-      onToast("Property photograph uploaded");
+      onToast("Property media uploaded");
       await load();
     } catch (error) {
       onToast(error instanceof Error ? error.message : String(error), true);
@@ -1631,7 +1676,7 @@ export function RealEstateView({ t, onToast }: Props) {
       await api(`/api/real-estate/listings/${listingId}/media/${encodeURIComponent(filename)}`, {
         method: "DELETE",
       });
-      onToast("Property photograph removed");
+      onToast("Property media removed");
       await openProperty(listingId);
       await load();
     } catch (error) {
@@ -2895,7 +2940,10 @@ export function RealEstateView({ t, onToast }: Props) {
 
       {workspaces && !workspaces.onboarding_complete && (
         <section aria-label="Real Estate onboarding" style={{ border: "1px solid var(--border)", borderRadius: 12, padding: 14, display: "grid", gap: 10 }}>
-          <h3 style={{ margin: 0 }}>How would you like to use Jalora Real Estate?</h3>
+          <h3 style={{ margin: 0 }}>Choose your Real Estate role</h3>
+          <p style={{ color: "var(--text-dim)", margin: 0, fontSize: 13 }}>
+            You are signed in to Jalora. Choose the workspace that matches you; each role gets its own dashboard and relevant tools. You can add or switch workspaces later.
+          </p>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
             {[
               ["consumer", "Explore properties"],
@@ -2906,23 +2954,31 @@ export function RealEstateView({ t, onToast }: Props) {
               ["agent", "Work as an agent"],
               ["agency", "Manage an agency"],
               ["developer", "Manage developments"],
-              ["investor", "Track investments"],
+              ["investor", "Track property investments"],
             ].map(([role, label]) => (
               <label key={role} className="btn" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                 <input
                   type="checkbox"
                   checked={onboardingRoles.includes(role)}
-                  onChange={(event) => setOnboardingRoles((current) =>
-                    event.target.checked
-                      ? [...current, role]
-                      : current.filter((item) => item !== role))}
+                  onChange={(event) => {
+                    if (event.target.checked) {
+                      setOnboardingRoles((current) => [...current, role]);
+                      setOnboardingPreferredRole(role);
+                      return;
+                    }
+                    const nextRoles = onboardingRoles.filter((item) => item !== role);
+                    setOnboardingRoles(nextRoles);
+                    if (onboardingPreferredRole === role) {
+                      setOnboardingPreferredRole(nextRoles[0] || "consumer");
+                    }
+                  }}
                 />
                 {label}
               </label>
             ))}
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button type="button" className="btn primary" onClick={() => void saveRealEstateOnboarding()}>Save choices</button>
+            <button type="button" className="btn primary" onClick={() => void saveRealEstateOnboarding()}>Continue to my dashboard</button>
             <button type="button" className="btn" onClick={() => {
               setOnboardingRoles(["consumer"]);
               void saveRealEstateOnboarding(["consumer"]);
@@ -2936,7 +2992,7 @@ export function RealEstateView({ t, onToast }: Props) {
           <div>
             <h3 style={{ margin: 0 }}>Choose your Real Estate space</h3>
             <p style={{ color: "var(--text-dim)", margin: "5px 0 0", fontSize: 13 }}>
-              Consumer, landlord, property-owner, property-manager and professional workspaces are available. Choose one below or use the Workspace selector to add and switch spaces at any time.
+              Pick a role to switch to its focused dashboard. Add multiple workspaces in onboarding if you use Jalora in more than one capacity.
             </p>
           </div>
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 10 }}>
@@ -4646,6 +4702,31 @@ export function RealEstateView({ t, onToast }: Props) {
                   {lease.property.city} · {lease.status} · {new Date(lease.start_date).toLocaleDateString()} – {new Date(lease.end_date).toLocaleDateString()}
                 </div>
               </div>
+              {lease.property.media_urls.length > 0 && (
+                <div aria-label={`${lease.property.title} photos and videos`} style={{ display: "flex", gap: 8, overflowX: "auto" }}>
+                  {lease.property.media_urls.map((url, index) => (
+                    isVideoMedia(url) ? (
+                      <video
+                        key={`${url}-${index}`}
+                        src={mediaUrl(url)}
+                        aria-label={`${lease.property.title} video ${index + 1}`}
+                        controls
+                        preload="metadata"
+                        playsInline
+                        style={{ width: 220, height: 140, objectFit: "cover", borderRadius: 8, background: "#000" }}
+                      />
+                    ) : (
+                      <img
+                        key={`${url}-${index}`}
+                        src={mediaUrl(url)}
+                        alt={`${lease.property.title} photo ${index + 1}`}
+                        loading="lazy"
+                        style={{ width: 220, height: 140, objectFit: "cover", borderRadius: 8 }}
+                      />
+                    )
+                  ))}
+                </div>
+              )}
               <div>
                 <strong>{lease.currency} {lease.rent_amount.toLocaleString()}</strong> monthly · due day {lease.rent_due_day}
               </div>
@@ -5016,12 +5097,24 @@ export function RealEstateView({ t, onToast }: Props) {
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 10 }}>
               {selectedPropertyImages.map((url, index) => (
-                <img
-                  key={`fullscreen-${url}-${index}`}
-                  src={url.startsWith("/api/") ? mediaUrl(url) : url}
-                  alt={`${selectedProperty.title} photo ${index + 1}`}
-                  style={{ width: "100%", maxHeight: 520, objectFit: "contain", borderRadius: 10 }}
-                />
+                isVideoMedia(url) ? (
+                  <video
+                    key={`fullscreen-${url}-${index}`}
+                    src={url.startsWith("/api/") ? mediaUrl(url) : url}
+                    aria-label={`${selectedProperty.title} video ${index + 1}`}
+                    controls
+                    preload="metadata"
+                    playsInline
+                    style={{ width: "100%", maxHeight: 520, borderRadius: 10, background: "#000" }}
+                  />
+                ) : (
+                  <img
+                    key={`fullscreen-${url}-${index}`}
+                    src={url.startsWith("/api/") ? mediaUrl(url) : url}
+                    alt={`${selectedProperty.title} photo ${index + 1}`}
+                    style={{ width: "100%", maxHeight: 520, objectFit: "contain", borderRadius: 10 }}
+                  />
+                )
               ))}
             </div>
           </div>
@@ -5062,7 +5155,18 @@ export function RealEstateView({ t, onToast }: Props) {
               <div style={{ display: "flex", gap: 8, overflowX: "auto", margin: "16px 0" }}>
                 {selectedPropertyImages.map((url, index) => (
                       <div key={`${url}-${index}`} style={{ position: "relative", flex: "0 0 auto" }}>
-                        <img src={url.startsWith("/api/") ? mediaUrl(url) : url} alt={`${selectedProperty.title} photo ${index + 1}`} loading="lazy" style={{ width: 220, height: 150, objectFit: "cover", borderRadius: 8, display: "block" }} />
+                        {isVideoMedia(url) ? (
+                          <video
+                            src={url.startsWith("/api/") ? mediaUrl(url) : url}
+                            aria-label={`${selectedProperty.title} video ${index + 1}`}
+                            controls
+                            preload="metadata"
+                            playsInline
+                            style={{ width: 220, height: 150, objectFit: "cover", borderRadius: 8, display: "block", background: "#000" }}
+                          />
+                        ) : (
+                          <img src={url.startsWith("/api/") ? mediaUrl(url) : url} alt={`${selectedProperty.title} photo ${index + 1}`} loading="lazy" style={{ width: 220, height: 150, objectFit: "cover", borderRadius: 8, display: "block" }} />
+                        )}
                         {selectedProperty.user_id === capabilities?.user_id && (
                           <button
                             type="button"

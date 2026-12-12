@@ -90,10 +90,18 @@ def _wrap(job_id: str, model_cls, target) -> None:
                        message="Complete")
     except CreativeEngineError as exc:
         status = "cancelled" if exc.code == "JOB_CANCELLED" else "failed"
-        _update(db, model_cls, job_id, status=status, error_message=str(exc), message=str(exc), progress_pct=100.0)
+        _update(
+            db, model_cls, job_id, status=status, error_code=exc.code,
+            error_message=str(exc), message=str(exc), progress_pct=100.0,
+        )
     except Exception as exc:
         logger.exception("creative job %s failed", job_id)
-        _update(db, model_cls, job_id, status="failed", error_message=str(exc), message=str(exc))
+        _update(
+            db, model_cls, job_id, status="failed",
+            error_code="GENERATION_FAILED", error_message=str(exc),
+            message="Generation failed. Check provider configuration and job details.",
+            progress_pct=100.0,
+        )
     finally:
         with _REGISTRY_LOCK:
             _REGISTRY.pop(job_id, None)
@@ -119,6 +127,134 @@ def _progress_callback(job_id: str, model):
 
 # --------------------------------------------------------------- generation
 
+def submit_3d_generation(generation_job_id: str, request: dict) -> None:
+    """Run a provider-backed text-to-3D task and persist the returned GLB."""
+    from app.models.creative import GenerationJob, MediaAsset
+    from app.services.creative import storage
+
+    def target(ctx: JobContext, db) -> None:
+        job = db.get(GenerationJob, generation_job_id)
+        if job is None:
+            raise CreativeEngineError("Generation job not found.", "JOB_MISSING")
+        settings = get_settings()
+        if not settings.meshy_api_key:
+            raise CreativeEngineError(
+                "Meshy 3D generation is not configured.",
+                "THREE_D_PROVIDER_NOT_CONFIGURED",
+            )
+
+        progress = _progress_callback(generation_job_id, GenerationJob)
+        import httpx
+
+        headers = {
+            "Authorization": f"Bearer {settings.meshy_api_key}",
+            "Content-Type": "application/json",
+        }
+        style_prompt = f"{job.prompt or ''}\nStyle: {request.get('style', 'realistic')}."
+        create = httpx.post(
+            "https://api.meshy.ai/openapi/v2/text-to-3d",
+            headers=headers,
+            json={
+                "mode": "preview",
+                "prompt": style_prompt,
+                "negative_prompt": job.negative_prompt or "",
+            },
+            timeout=60,
+        )
+        create.raise_for_status()
+        task_id = (create.json() or {}).get("result")
+        if not task_id:
+            raise CreativeEngineError(
+                "Meshy did not return a task ID.",
+                "THREE_D_EMPTY_RESPONSE",
+            )
+
+        deadline = time.time() + settings.creative_max_render_seconds
+        status_payload: dict = {}
+        while time.time() < deadline:
+            ctx.check_cancel()
+            poll = httpx.get(
+                f"https://api.meshy.ai/openapi/v2/text-to-3d/{task_id}",
+                headers=headers,
+                timeout=60,
+            )
+            poll.raise_for_status()
+            status_payload = poll.json() or {}
+            state = str(status_payload.get("status") or "").upper()
+            pct = float(status_payload.get("progress") or 0.0)
+            progress(pct if pct <= 100 else pct / 100.0,
+                     f"3D mesh generation: {state.lower() or 'processing'}")
+            if state == "SUCCEEDED":
+                break
+            if state in {"FAILED", "CANCELED", "EXPIRED"}:
+                raise CreativeEngineError(
+                    str(status_payload.get("task_error") or
+                        status_payload.get("error") or "Meshy 3D generation failed."),
+                    "THREE_D_GENERATION_FAILED",
+                )
+            time.sleep(5)
+        else:
+            raise CreativeEngineError(
+                "Meshy 3D generation timed out.",
+                "THREE_D_GENERATION_TIMEOUT",
+            )
+
+        model_urls = status_payload.get("model_urls") or {}
+        glb_url = model_urls.get("glb") or status_payload.get("glb_url")
+        if not glb_url:
+            raise CreativeEngineError(
+                "Meshy completed without a downloadable GLB.",
+                "THREE_D_EMPTY_OUTPUT",
+            )
+        download = httpx.get(glb_url, timeout=300, follow_redirects=True)
+        download.raise_for_status()
+        data = download.content
+        if len(data) < 20:
+            raise CreativeEngineError(
+                "Downloaded 3D mesh is empty or invalid.",
+                "THREE_D_EMPTY_OUTPUT",
+            )
+
+        name = f"3d_{job.id[:8]}.glb"
+        path = Path(storage.creative_dir(job.user_id)) / "generated" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        meta = {
+            "ai": True,
+            "ai_generated": True,
+            "synthetic_content": True,
+            "provider": "meshy",
+            "model": "meshy-text-to-3d",
+            "task_id": task_id,
+        }
+        asset = MediaAsset(
+            id=uuid.uuid4().hex,
+            user_id=job.user_id,
+            project_id=job.project_id,
+            filename=name,
+            file_type="model",
+            mime_type="model/gltf-binary",
+            file_size=len(data),
+            file_path=str(path.relative_to(storage.creative_dir(job.user_id))).replace("\\", "/"),
+            source="generated",
+            metadata_json=meta,
+        )
+        db.add(asset)
+        db.commit()
+        db.refresh(asset)
+        _update(
+            db,
+            GenerationJob,
+            generation_job_id,
+            provider="meshy",
+            model="meshy-text-to-3d",
+            asset_ids_json=[asset.id],
+            progress_pct=100.0,
+        )
+
+    _executor().submit(_wrap, generation_job_id, GenerationJob, target)
+
+
 def submit_generation(generation_job_id: str, request: dict) -> None:
     from app.models.creative import GenerationJob
     from app.services.creative import storage
@@ -140,6 +276,7 @@ def submit_generation(generation_job_id: str, request: dict) -> None:
             mask_image=request.get("mask_image"),
             voice=request.get("voice"),
             model=job.model,
+            extra=request.get("extra") or {},
         )
         provider = providers.resolve_provider(job.kind, request.get("provider"), settings)
         _update(db, GenerationJob, generation_job_id, provider=provider.name,
@@ -152,8 +289,24 @@ def submit_generation(generation_job_id: str, request: dict) -> None:
 
         if hasattr(provider, "ai") and provider.ai is False:
             progress(0.1, "running local engine (not AI)")
+        fallback = None
         try:
-            if job.kind == "video":
+            if job.kind == "image":
+                try:
+                    outputs, provider, fallback = providers.generate_ai_image(
+                        req, request.get("provider"), settings,
+                    )
+                except CreativeEngineError as exc:
+                    if exc.code != "AI_IMAGE_GENERATION_UNAVAILABLE":
+                        raise
+                    provider = providers.resolve_provider("image", "local", settings)
+                    outputs = provider.generate(req)
+                    fallback = {
+                        "reason": exc.code,
+                        "message": str(exc),
+                        "to": "local-procedural",
+                    }
+            elif job.kind == "video":
                 outputs = provider.generate(req, progress=provider_progress)
             else:
                 outputs = provider.generate(req)
@@ -178,6 +331,12 @@ def submit_generation(generation_job_id: str, request: dict) -> None:
             _update(db, GenerationJob, generation_job_id, provider=local.name)
         ctx.check_cancel()
 
+        if not outputs:
+            raise CreativeEngineError(
+                "The selected provider returned no media.",
+                "EMPTY_OUTPUT",
+                provider=provider.name,
+            )
         records = []
         out_dir = storage.creative_dir(job.user_id)
         from app.models.creative import MediaAsset
@@ -188,6 +347,12 @@ def submit_generation(generation_job_id: str, request: dict) -> None:
             path.write_bytes(out.data)
             meta = dict(out.meta)
             meta["generation_job_id"] = generation_job_id
+            meta["ai_generated"] = meta.get("ai") is True
+            meta["synthetic_content"] = True
+            if fallback:
+                meta["fallback"] = fallback
+            if request.get("extra"):
+                meta["generation"] = request["extra"]
             rel = str(Path("creative") / "generated" / name).replace("\\", "/")
             asset = storage.create_asset(
                 db, job.user_id,
@@ -199,9 +364,18 @@ def submit_generation(generation_job_id: str, request: dict) -> None:
                 metadata_json=meta,
                 project_id=job.project_id,
             )
-            records.append({"asset_id": asset.id, "url": asset.file_path, "meta": meta})
-        _update(db, GenerationJob, generation_job_id, outputs_json=records,
-                progress_pct=100.0, status="completed")
+            records.append({
+                "asset_id": asset.id,
+                "url": asset.file_path,
+                "filename": asset.filename,
+                "file_type": asset.file_type,
+                "size_bytes": asset.size_bytes,
+                "meta": meta,
+            })
+        _update(
+            db, GenerationJob, generation_job_id, outputs_json=records,
+            provider=provider.name, progress_pct=100.0, status="completed",
+        )
 
     _executor().submit(_wrap, generation_job_id, GenerationJob, target)
 

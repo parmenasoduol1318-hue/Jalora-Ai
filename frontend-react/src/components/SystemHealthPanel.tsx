@@ -28,8 +28,11 @@ export function SystemHealthPanel({ t, ramModel, className }: Props) {
     return () => { cancelled = true; clearInterval(id); };
   }, []);
 
-  const ramFree = ollama ? `${ollama.free_gb.toFixed(2)} GB` : "—";
-  const ramLow = ollama ? ollama.free_gb < 2 : false;
+  const freeGb = typeof ollama?.free_gb === "number" && Number.isFinite(ollama.free_gb)
+    ? ollama.free_gb
+    : null;
+  const ramFree = freeGb === null ? "—" : `${freeGb.toFixed(2)} GB`;
+  const ramLow = freeGb !== null && freeGb < 2;
 
   return (
     <div className={className}>
@@ -59,9 +62,13 @@ export function SystemHealthPanel({ t, ramModel, className }: Props) {
 
       {ollama && (
         <div className="rs-card">
-          <div className="rs-card-title">{t("ramIndicator").replace("{free}", "…")}</div>
-          <div className="rs-card-value">{ramFree} free</div>
-          {ramModel && (
+          <div className="rs-card-title">
+            {ollama.enabled
+              ? t("ramIndicator").replace("{free}", "…")
+              : t("localModelMemoryDisabled")}
+          </div>
+          {ollama.enabled && <div className="rs-card-value">{ramFree} free</div>}
+          {ollama.enabled && ramModel && (
             <div style={{ marginTop: 6, fontSize: 11, color: "var(--accent)" }}>
               {t("ramTier").replace("{tier}", ramModel.tier)}: {ramModel.model}
             </div>

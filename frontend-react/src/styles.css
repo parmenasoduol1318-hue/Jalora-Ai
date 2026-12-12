@@ -2373,8 +2373,114 @@ select:disabled {
   min-width:0;
   overflow-wrap:anywhere;
 }
+.browser-session-persistence{
+  align-items:flex-start;
+  margin:10px 0;
+  padding:10px 12px;
+  border:1px solid var(--border);
+  border-radius:8px;
+}
+.browser-session-persistence input{
+  margin-top:3px;
+}
+.browser-session-persistence span{
+  display:grid;
+  gap:3px;
+}
+.browser-credential-form{
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(190px,1fr));
+  gap:8px;
+}
+.browser-human-handoff{
+  display:grid;
+  gap:8px;
+}
+.browser-human-handoff p{
+  margin:0;
+}
+.browser-handoff-controls{
+  flex-wrap:wrap;
+}
+.browser-handoff-controls > *{
+  flex:1 1 190px;
+}
+.browser-handoff-buttons{
+  display:grid;
+  gap:6px;
+}
+.browser-evidence-heading{
+  justify-content:space-between;
+  align-items:flex-start;
+}
+.browser-evidence-heading h3,
+.browser-evidence-heading p{
+  margin-top:0;
+}
+.browser-evidence-grid{
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));
+  gap:12px;
+}
+.browser-evidence-card{
+  display:grid;
+  align-content:start;
+  gap:10px;
+  min-width:0;
+  padding:12px;
+  border:1px solid var(--border);
+  border-radius:10px;
+  background:var(--panel);
+}
+.browser-evidence-meta{
+  display:grid;
+  gap:4px;
+  min-width:0;
+}
+.browser-evidence-meta span,
+.browser-evidence-source a{
+  overflow-wrap:anywhere;
+  font-size:12px;
+  color:var(--text-dim);
+}
+.browser-evidence-source{
+  align-items:center;
+  justify-content:space-between;
+  min-width:0;
+}
+.browser-evidence-card details{
+  min-width:0;
+}
+.browser-evidence-card summary{
+  cursor:pointer;
+  font-size:13px;
+}
+.browser-evidence-image{
+  display:block;
+  width:100%;
+  max-height:70vh;
+  object-fit:contain;
+  margin-top:8px;
+  border:1px solid var(--border);
+  border-radius:6px;
+  background:#111;
+}
+.browser-evidence-text{
+  max-height:280px;
+  overflow:auto;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  padding:10px;
+  border-radius:6px;
+  background:var(--bg);
+  font-size:11px;
+}
 @media(max-width:520px){
   .saved-website-login{
+    align-items:flex-start;
+    flex-direction:column;
+  }
+  .browser-evidence-source{
     align-items:flex-start;
     flex-direction:column;
   }

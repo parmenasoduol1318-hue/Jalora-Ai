@@ -15,10 +15,11 @@ from dataclasses import dataclass, field
 from email.message import Message
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from app.config import get_settings
 from app.services.page_text import html_to_text
+from app.services import url_safety
 
 logger = logging.getLogger("jalora.browser")
 
@@ -43,6 +44,8 @@ class DriverError(RuntimeError):
 
 class BrowserDriver(Protocol):
     async def start(self) -> None: ...
+    async def start_with_storage_state(self, storage_state: dict) -> None: ...
+    async def storage_state(self) -> dict: ...
     async def goto(self, url: str, timeout_ms: int = _TIMEOUT_MS) -> None: ...
     async def wait(self, milliseconds: int) -> None: ...
     async def back(self, timeout_ms: int = _TIMEOUT_MS) -> None: ...
@@ -76,6 +79,7 @@ class RealPlaywrightDriver:
         self._browser = None
         self._context = None
         self._page = None
+        self._blocked_navigation: tuple[str, str] | None = None
 
     def _ensure_page(self):
         if self._page is None:
@@ -83,6 +87,12 @@ class RealPlaywrightDriver:
         return self._page
 
     async def start(self) -> None:
+        await self._start(None)
+
+    async def start_with_storage_state(self, storage_state: dict) -> None:
+        await self._start(storage_state)
+
+    async def _start(self, storage_state: dict | None) -> None:
         try:
             from playwright.async_api import async_playwright
         except Exception as exc:  # pragma: no cover - env dependent
@@ -108,12 +118,18 @@ class RealPlaywrightDriver:
                     "no Chromium-based browser available (install chrome/edge "
                     f"or run playwright install): {last_error}",
                 )
+            context_options = {
+                "accept_downloads": True,
+                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) JaloraAI/0.1",
+                "viewport": {"width": 1280, "height": 900},
+            }
+            if storage_state is not None:
+                context_options["storage_state"] = storage_state
             self._context = await self._browser.new_context(
-                accept_downloads=True,
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) JaloraAI/0.1",
-                viewport={"width": 1280, "height": 900},
+                **context_options,
             )
             self._page = await self._context.new_page()
+            await self._context.route("**/*", self._guard_route)
         except DriverError:
             await self.close()
             raise
@@ -121,11 +137,44 @@ class RealPlaywrightDriver:
             await self.close()
             raise DriverError("BROWSER_FAILED", f"{type(exc).__name__}: {exc}") from exc
 
+    async def _guard_route(self, route) -> None:
+        request = route.request
+        parsed = urlsplit(request.url)
+        if parsed.scheme not in ("http", "https"):
+            await route.continue_()
+            return
+        blocked = url_safety.validate_external_url(
+            request.url,
+            allow_private=get_settings().browse_allow_private,
+        )
+        if blocked:
+            if (
+                request.is_navigation_request()
+                and request.frame == self._page.main_frame
+            ):
+                self._blocked_navigation = (blocked, request.url)
+            await route.abort()
+            return
+        await route.continue_()
+
+    def _raise_if_navigation_blocked(self) -> None:
+        blocked = self._blocked_navigation
+        self._blocked_navigation = None
+        if blocked:
+            code, url = blocked
+            raise DriverError(code, url_safety.blocked_message(code, url))
+
     async def goto(self, url: str, timeout_ms: int = _TIMEOUT_MS) -> None:
         page = self._ensure_page()
+        self._blocked_navigation = None
         try:
             await page.goto(url, timeout=timeout_ms, wait_until="domcontentloaded")
+            self._raise_if_navigation_blocked()
         except Exception as exc:  # noqa: BLE001
+            if self._blocked_navigation:
+                self._raise_if_navigation_blocked()
+            if isinstance(exc, DriverError):
+                raise
             raise _map_error(url, exc)
 
     async def wait(self, milliseconds: int) -> None:
@@ -136,16 +185,28 @@ class RealPlaywrightDriver:
 
     async def back(self, timeout_ms: int = _TIMEOUT_MS) -> None:
         page = self._ensure_page()
+        self._blocked_navigation = None
         try:
             await page.go_back(timeout=timeout_ms, wait_until="domcontentloaded")
+            self._raise_if_navigation_blocked()
         except Exception as exc:  # noqa: BLE001
+            if self._blocked_navigation:
+                self._raise_if_navigation_blocked()
+            if isinstance(exc, DriverError):
+                raise
             raise _map_error("back", exc)
 
     async def forward(self, timeout_ms: int = _TIMEOUT_MS) -> None:
         page = self._ensure_page()
+        self._blocked_navigation = None
         try:
             await page.go_forward(timeout=timeout_ms, wait_until="domcontentloaded")
+            self._raise_if_navigation_blocked()
         except Exception as exc:  # noqa: BLE001
+            if self._blocked_navigation:
+                self._raise_if_navigation_blocked()
+            if isinstance(exc, DriverError):
+                raise
             raise _map_error("forward", exc)
 
     async def close(self) -> None:
@@ -168,6 +229,12 @@ class RealPlaywrightDriver:
 
     async def content(self) -> str:
         return await self._ensure_page().content()
+
+    async def storage_state(self) -> dict:
+        try:
+            return await self._context.storage_state()
+        except Exception as exc:  # noqa: BLE001
+            raise _map_error("save browser session", exc)
 
     async def articles(self) -> list[str]:
         page = self._ensure_page()
@@ -294,6 +361,35 @@ class RealPlaywrightDriver:
         except Exception as exc:  # noqa: BLE001
             raise _map_error("extract form fields", exc)
 
+    async def buttons(self) -> list[dict[str, object]]:
+        page = self._ensure_page()
+        try:
+            return await page.locator(
+                "button, [role='button'], input[type='submit'], input[type='button']"
+            ).evaluate_all(
+                """elements => elements
+                    .filter(element => element.getClientRects().length > 0)
+                    .slice(0, 100)
+                    .map((element, index) => {
+                        const tag = element.tagName.toLowerCase();
+                        const role = element.getAttribute("role");
+                        const group = role === "button" ? "[role='button']"
+                            : (tag === "input" ? `input[type='${element.type}']` : "button");
+                        const all = Array.from(document.querySelectorAll(group));
+                        const selector = element.id
+                            ? `#${CSS.escape(element.id)}`
+                            : `${group} >> nth=${all.indexOf(element)}`;
+                        return {
+                            selector,
+                            label: (element.innerText || element.value ||
+                                element.getAttribute("aria-label") || "").trim().slice(0, 200),
+                            disabled: Boolean(element.disabled)
+                        };
+                    })"""
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _map_error("extract buttons", exc)
+
     async def title(self) -> str:
         try:
             return await self._ensure_page().title()
@@ -304,9 +400,15 @@ class RealPlaywrightDriver:
         return self._ensure_page().url
 
     async def click(self, selector: str) -> None:
+        self._blocked_navigation = None
         try:
             await self._ensure_page().click(selector, timeout=self.timeout_ms)
+            self._raise_if_navigation_blocked()
         except Exception as exc:  # noqa: BLE001
+            if self._blocked_navigation:
+                self._raise_if_navigation_blocked()
+            if isinstance(exc, DriverError):
+                raise
             raise _map_error(selector, exc)
 
     async def type_text(self, selector: str, text: str) -> None:
@@ -353,30 +455,65 @@ class RealPlaywrightDriver:
             raise _map_error(selector, exc)
 
     async def download(self, url: str) -> tuple[str, bytes]:
-        try:
-            resp = await self._ensure_page().request.get(url, timeout=self.timeout_ms)
-            if resp.status >= 400:
+        current_url = url
+        page = self._ensure_page()
+        for redirect_count in range(11):
+            blocked = url_safety.validate_external_url(
+                current_url,
+                allow_private=get_settings().browse_allow_private,
+            )
+            if blocked:
                 raise DriverError(
-                    "HTTP_ERROR", f"{url} returned HTTP {resp.status}"
+                    blocked,
+                    url_safety.blocked_message(blocked, current_url),
+                )
+            try:
+                response = await page.request.get(
+                    current_url,
+                    timeout=self.timeout_ms,
+                    max_redirects=0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise _map_error(current_url, exc)
+            if response.status in (301, 302, 303, 307, 308):
+                location = response.headers.get("location")
+                if not location:
+                    raise DriverError(
+                        "REDIRECT_WITHOUT_LOCATION",
+                        "The download redirected without a destination.",
+                    )
+                if redirect_count == 10:
+                    raise DriverError(
+                        "TOO_MANY_REDIRECTS",
+                        "The download exceeded Jalora's redirect limit.",
+                    )
+                current_url = urljoin(current_url, location)
+                continue
+            if response.status >= 400:
+                raise DriverError(
+                    "HTTP_ERROR",
+                    f"{current_url} returned HTTP {response.status}",
                 )
             disposition = Message()
-            content_disposition = resp.headers.get("content-disposition")
+            content_disposition = response.headers.get("content-disposition")
             if content_disposition:
                 disposition["content-disposition"] = content_disposition
             name = disposition.get_filename()
             if not name:
-                name = unquote(urlsplit(url).path.rsplit("/", 1)[-1])
-            return name or "download.bin", await resp.body()
-        except DriverError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise _map_error(url, exc)
+                name = unquote(urlsplit(current_url).path.rsplit("/", 1)[-1])
+            return name or "download.bin", await response.body()
+        raise DriverError(
+            "TOO_MANY_REDIRECTS",
+            "The download exceeded Jalora's redirect limit.",
+        )
 
     async def download_click(self, selector: str) -> tuple[str, bytes]:
         page = self._ensure_page()
+        self._blocked_navigation = None
         try:
             async with page.expect_download(timeout=self.timeout_ms) as pending:
                 await page.click(selector, timeout=self.timeout_ms)
+                self._raise_if_navigation_blocked()
             download = await pending.value
             failure = await download.failure()
             if failure:
@@ -390,6 +527,8 @@ class RealPlaywrightDriver:
         except DriverError:
             raise
         except Exception as exc:  # noqa: BLE001
+            if self._blocked_navigation:
+                self._raise_if_navigation_blocked()
             raise _map_error(selector, exc)
 
     async def screenshot(self, path: str, full_page: bool = False) -> None:
@@ -439,9 +578,17 @@ class FakeDriver:
     screenshots: list[str] = field(default_factory=list)
     waits: list[int] = field(default_factory=list)
     _open: bool = False
+    persisted_storage_state: dict = field(default_factory=dict)
 
     async def start(self) -> None:
         self._open = True
+
+    async def start_with_storage_state(self, storage_state: dict) -> None:
+        self.persisted_storage_state = storage_state
+        await self.start()
+
+    async def storage_state(self) -> dict:
+        return self.persisted_storage_state
 
     def _resolve(self, href: str) -> str:
         if href.startswith("http://") or href.startswith("https://"):
@@ -603,6 +750,27 @@ class FakeDriver:
                 "placeholder": attrs.get("placeholder", ""),
             })
         return out
+
+    def buttons(self) -> list[dict[str, object]]:
+        from bs4 import BeautifulSoup
+
+        soup = BeautifulSoup(self.html, "lxml")
+        controls = soup.select("button, [role='button'], input[type='submit'], input[type='button']")
+        result = []
+        for index, control in enumerate(controls[:100]):
+            selector = (
+                "#" + control["id"]
+                if control.get("id")
+                else f"button >> nth={index}"
+            )
+            result.append({
+                "selector": selector,
+                "label": control.get_text(" ", strip=True)
+                or control.get("value", "")
+                or control.get("aria-label", ""),
+                "disabled": control.has_attr("disabled"),
+            })
+        return result
 
 
 # --------------------------------------------------------------------------- #

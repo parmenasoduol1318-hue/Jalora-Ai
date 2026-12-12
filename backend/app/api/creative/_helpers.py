@@ -291,8 +291,14 @@ def serialize_generation_job(job: GenerationJob) -> dict:
     outputs = []
     for out in job.outputs_json or []:
         asset_id = out.get("asset_id")
-        outputs.append({"asset_id": asset_id, "url": asset_url(asset_id) if asset_id else out.get("url"),
-                        "meta": out.get("meta", {})})
+        outputs.append({
+            "asset_id": asset_id,
+            "url": asset_url(asset_id) if asset_id else out.get("url"),
+            "filename": out.get("filename"),
+            "file_type": out.get("file_type"),
+            "size_bytes": out.get("size_bytes"),
+            "meta": out.get("meta", {}),
+        })
     return {
         "id": job.id,
         "project_id": job.project_id,

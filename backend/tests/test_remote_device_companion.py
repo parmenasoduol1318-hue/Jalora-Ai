@@ -4,10 +4,13 @@ from datetime import timedelta
 from hashlib import sha256
 from urllib.parse import parse_qs, urlsplit
 
+from sqlalchemy import select
+
 from app.config import get_settings
 from app.database.session import SessionLocal
 from app.models.device import DeviceConnection, DeviceScreenCommand
-from app.models.user import utcnow
+from app.models.user import User, utcnow
+from app.services import artifacts, browser_evidence
 
 
 def test_android_health_and_target_pair_review_contract(
@@ -122,6 +125,80 @@ def test_target_must_approve_pair_request_before_device_is_created(client, auth_
         f"/api/devices/pair-requests/{request_id}/approve",
         json={"confirm": True, "pairing_code": code},
     ).status_code == 409
+
+
+def test_paired_device_can_read_only_authorized_browser_evidence(
+    client, auth_headers,
+):
+    owner_headers = auth_headers("browser-evidence-device@test.com")
+    pair_response = client.post(
+        "/api/devices/pair-requests",
+        headers=owner_headers,
+        json={
+            "name": "Evidence phone",
+            "platform": "android",
+            "scopes": ["browser.evidence.read"],
+            "consent_confirmed": True,
+        },
+    )
+    assert pair_response.status_code == 200, pair_response.text
+    pair = pair_response.json()
+    fragment = parse_qs(urlsplit(pair["pairing_url"]).fragment)
+    request_id = fragment["pair_request_id"][0]
+    code = fragment["pair_code"][0]
+    approved = client.post(
+        f"/api/devices/pair-requests/{request_id}/approve",
+        json={"confirm": True, "pairing_code": code},
+    )
+    assert approved.status_code == 200, approved.text
+    device_headers = {
+        "Authorization": f"Bearer {approved.json()['device_token']}",
+    }
+
+    with SessionLocal() as db:
+        user_id = db.scalar(
+            select(User.id).where(User.email == "browser-evidence-device@test.com")
+        )
+    assert user_id
+    image_path = artifacts.new_artifact_path(user_id, "device_evidence", "png")
+    image_path.write_bytes(b"genuine-screenshot-bytes")
+    info = artifacts.artifact_info(
+        user_id,
+        image_path,
+        kind="screenshot",
+        mime="image/png",
+        title="Authenticated page",
+    )
+    browser_evidence.save_browser_evidence(
+        user_id=user_id,
+        task_id=None,
+        run_id=None,
+        kind="screenshot",
+        source_url="https://example.com/private?access_token=should-not-leak",
+        page_title="Authenticated page",
+        artifact_url=info["url"],
+        extracted_text="Visible account page text",
+    )
+
+    response = client.get(
+        "/api/devices/browser-evidence/target",
+        headers=device_headers,
+    )
+    assert response.status_code == 200, response.text
+    item = response.json()["items"][0]
+    assert item["source_url"] == "https://example.com/private?access_token=%5Bredacted%5D"
+    assert item["extracted_text"] == "Visible account page text"
+    assert "should-not-leak" not in response.text
+    screenshot = client.get(item["screenshot_url"], headers=device_headers)
+    assert screenshot.status_code == 200
+    assert screenshot.content == b"genuine-screenshot-bytes"
+
+    owner_items = client.get("/api/browser/evidence", headers=owner_headers).json()
+    assert len(owner_items) == 1
+    outsider_headers = auth_headers("browser-evidence-device-outsider@test.com")
+    assert client.get(
+        "/api/browser/evidence", headers=outsider_headers,
+    ).json() == []
 
 
 def test_pairing_url_uses_configured_frontend_origin(

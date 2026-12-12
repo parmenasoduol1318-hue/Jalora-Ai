@@ -36,6 +36,9 @@ from app.agents.graph import (
     _research_artifact_plan_error,
     _select_public_contact_tool_calls,
     _matching_plan_step,
+    _normalize_public_contact_draft_plan,
+    _public_contact_draft_fallback,
+    _public_contact_organizations_from_request,
 )
 from app.config import get_settings
 from app.database.session import SessionLocal
@@ -644,6 +647,151 @@ def test_contact_search_adds_official_page_checks_before_any_send():
     ]
 
 
+def test_public_contact_organizations_extract_known_names_from_natural_request():
+    request = (
+        "Find TI-Kenya, Code for Africa, Katiba Institute, "
+        "Open Contracting Partnership, Kituo Cha Sheria, "
+        "ARTICLE 19 Eastern Africa, EACC public reporting desk, "
+        "and Global Innovation Fund contacts."
+    )
+    organizations = _public_contact_organizations_from_request(request)
+    assert len(organizations) == 8
+    assert "Transparency International Kenya" in organizations
+    assert "Ethics and Anti-Corruption Commission" in organizations
+    assert organizations[-1] == "Global Innovation Fund"
+
+
+def test_public_contact_draft_fallback_finishes_without_a_model():
+    request = (
+        "Search the public contact emails for Transparency International Kenya "
+        "and Code for Africa, then prepare one outreach draft per organization."
+    )
+    messages = [
+        AIMessage(content="", tool_calls=[{
+            "name": "open_url",
+            "args": {"url": "https://example.org/ti"},
+            "id": "ti-open",
+        }]),
+        ToolMessage(
+            content=ToolResult.ok(
+                "Opened",
+                {
+                    "url": "https://example.org/ti",
+                    "public_emails": ["transparency@example.org"],
+                },
+            ).model_dump_json(),
+            tool_call_id="ti-open",
+        ),
+    ]
+    plan = [
+        {
+            "id": "search",
+            "tool": "search_public_contacts",
+            "status": "done",
+            "description": "Search public contact pages",
+            "arguments": {},
+        },
+        {
+            "id": "ti",
+            "tool": "open_url",
+            "status": "done",
+            "description": "Open the official contact page for Transparency International Kenya",
+            "arguments": {"url": "https://example.org/ti"},
+        },
+        {
+            "id": "cfa",
+            "tool": "open_url",
+            "status": "done",
+            "description": "Open the official contact page for Code for Africa",
+            "arguments": {"url": "https://example.org/cfa"},
+        },
+    ]
+
+    reply = _public_contact_draft_fallback(request, messages, plan)
+
+    assert reply is not None
+    assert "Transparency International Kenya" in reply
+    assert "transparency@example.org" in reply
+    assert "Code for Africa" in reply
+    assert "UNVERIFIED - address unavailable" in reply
+    assert "Lead Developer" in reply
+
+
+def test_resume_normalizes_public_contact_batch_plan():
+    plan = [
+        {
+            "id": "search",
+            "tool": "search_public_contacts",
+            "status": "done",
+            "dependencies": [],
+        },
+        {
+            "id": "batch",
+            "tool": "compose_email_batch",
+            "status": "pending",
+            "dependencies": [0],
+        },
+        {
+            "id": "final",
+            "kind": "response",
+            "status": "pending",
+            "dependencies": [1],
+        },
+    ]
+    revised, changed = _normalize_public_contact_draft_plan(
+        plan,
+        ["First Organization", "Second Organization"],
+    )
+    assert changed
+    assert not any(
+        step.get("tool") == "compose_email_batch" for step in revised
+    )
+    assert sum(
+        1 for step in revised if step.get("tool") == "compose_email"
+    ) == 2
+    assert any(step.get("kind") == "response" for step in revised)
+
+
+def test_public_contact_plan_replaces_batch_draft_with_individual_drafts():
+    plan = [
+        {
+            "id": "contacts",
+            "tool": "search_public_contacts",
+            "status": "done",
+            "dependencies": [],
+        },
+        {
+            "id": "batch_drafts",
+            "tool": "compose_email_batch",
+            "description": "Compose drafts in a batch",
+            "status": "pending",
+            "dependencies": [0],
+        },
+    ]
+    result_data = {
+        "results_by_organization": {
+            "First Organization": [{"url": "https://first.example/contact"}],
+            "Second Organization": [{"url": "https://second.example/contact"}],
+        },
+    }
+
+    revised, changed = _add_public_contact_verification_steps(
+        plan, 0, result_data
+    )
+
+    assert changed
+    assert not any(
+        step.get("tool") == "compose_email_batch" for step in revised
+    )
+    compose_steps = [
+        step for step in revised
+        if step.get("tool") == "compose_email"
+    ]
+    assert len(compose_steps) == 2
+    assert "First Organization" in compose_steps[0]["description"]
+    assert "Second Organization" in compose_steps[1]["description"]
+
+
 def test_public_contact_send_plan_skips_separate_drafting_before_approval():
     plan = [
         {
@@ -813,6 +961,17 @@ def test_public_contact_dispatch_selects_only_next_ready_action():
         {"url": "https://first.example/about"},
         permit_read_only_argument_correction=True,
     ) == 0
+    activated_plan, step_index, error = _activate_plan_step(
+        verification_plan,
+        "open_url",
+        {"url": "https://first.example/about"},
+        permit_read_only_argument_correction=True,
+    )
+    assert error is None
+    assert step_index == 0
+    assert activated_plan[0]["arguments"] == {
+        "url": "https://first.example/about"
+    }
 
 
 def test_public_contact_dispatch_defers_calls_when_no_action_is_ready():

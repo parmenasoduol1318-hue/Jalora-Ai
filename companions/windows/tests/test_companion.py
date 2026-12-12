@@ -584,6 +584,29 @@ def test_device_protocol_client_uses_bounded_command_client_type():
     assert requests[0].headers["Authorization"] == "Bearer short-lived-access-token"
 
 
+def test_device_protocol_client_reads_shared_browser_evidence_with_device_scope():
+    client = DeviceProtocolClient("https://jalora.example")
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={"items": [{"id": "evidence-1"}]})
+
+    client._http.close()
+    client._http = httpx.Client(
+        base_url="https://jalora.example",
+        transport=httpx.MockTransport(handle),
+    )
+    try:
+        result = client.browser_evidence("paired-device-token")
+    finally:
+        client.close()
+
+    assert result == {"items": [{"id": "evidence-1"}]}
+    assert requests[0].url.path == "/api/devices/browser-evidence/target"
+    assert requests[0].headers["Authorization"] == "Bearer paired-device-token"
+
+
 def test_device_credential_is_encrypted_with_current_windows_account(tmp_path, monkeypatch):
     monkeypatch.setattr(security, "data_directory", lambda: tmp_path)
     token = "test-token-that-must-not-be-plaintext"

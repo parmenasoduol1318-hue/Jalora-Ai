@@ -116,15 +116,21 @@ def _reduced_credit_completion_limit(
 
 def _classify_provider_failure(status_code: int, body: str) -> str:
     lowered = body.lower()
+    if "incomplete provider stream" in lowered:
+        return "incomplete_stream"
+    if status_code == 413:
+        return "context_window"
+    quota_markers = (
+        "quota", "credit", "billing", "payment required",
+        "insufficient funds", "free-tier limit", "free tier limit",
+        "daily limit", "resource_exhausted", "hard limit reached",
+        "spending limit",
+    )
     if status_code in {401, 403}:
         return "authentication"
     if status_code == 402 or (
         status_code == 429
-        and any(marker in lowered for marker in (
-            "quota", "credit", "billing", "payment required",
-            "insufficient funds", "free-tier limit", "free tier limit",
-            "daily limit",
-        ))
+        and any(marker in lowered for marker in quota_markers)
     ):
         return "quota_exhausted"
     if any(marker in lowered for marker in (
@@ -1323,6 +1329,8 @@ class JaloraChatModel(BaseChatModel):
             attempt_payload = dict(payload, model=model)
             budget_retries = 0
             while True:
+                stream_complete = False
+                finish_reason = None
                 async with client.stream(
                     "POST", url, headers=self._headers, json=attempt_payload,
                     timeout=self.timeout,
@@ -1359,6 +1367,7 @@ class JaloraChatModel(BaseChatModel):
                             continue
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
+                            stream_complete = True
                             break
                         try:
                             event = json.loads(data_str)
@@ -1368,6 +1377,9 @@ class JaloraChatModel(BaseChatModel):
                             final_usage = event["usage"]
                         final_model = event.get("model") or final_model
                         for choice in event.get("choices", []):
+                            if choice.get("finish_reason") is not None:
+                                finish_reason = choice["finish_reason"]
+                                stream_complete = True
                             delta = choice.get("delta") or {}
                             piece = delta.get("content")
                             if piece:
@@ -1393,6 +1405,16 @@ class JaloraChatModel(BaseChatModel):
                                     acc["name"] = fn["name"]
                                 if fn.get("arguments"):
                                     acc["arguments"] += fn["arguments"]
+                if not stream_complete:
+                    raise self._provider_error(
+                        502,
+                        body="Incomplete provider stream: missing completion marker.",
+                    )
+                if finish_reason == "length":
+                    raise self._provider_error(
+                        502,
+                        body="Incomplete provider stream: output length limit reached.",
+                    )
                 break
             # A tier that produced neither text nor tool calls effectively
             # failed to generate: transparently fall back to the next model.
@@ -1444,6 +1466,7 @@ class JaloraChatModel(BaseChatModel):
                 "total_tokens": usage.get("total_tokens", 0),
             },
             "model": final_model,
+            "finish_reason": finish_reason,
         })
         self._emit_usage(ai)
         record_success(self.spec.name, self.model_name)
@@ -1453,6 +1476,8 @@ class JaloraChatModel(BaseChatModel):
         text_parts: list[str] = []
         tool_blocks: dict[int, dict[str, Any]] = {}
         usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
+        stream_complete = False
+        stop_reason = None
 
         client = self._request_async_client()
         async with client.stream(
@@ -1498,6 +1523,20 @@ class JaloraChatModel(BaseChatModel):
                         acc["name"] = block.get("name", acc["name"])
                 elif etype == "message_delta":
                     usage["output_tokens"] = event.get("usage", {}).get("output_tokens", usage["output_tokens"])
+                    stop_reason = (event.get("delta") or {}).get("stop_reason")
+                elif etype == "message_stop":
+                    stream_complete = True
+
+        if not stream_complete:
+            raise self._provider_error(
+                502,
+                body="Incomplete provider stream: missing completion marker.",
+            )
+        if stop_reason == "max_tokens":
+            raise self._provider_error(
+                502,
+                body="Incomplete provider stream: output length limit reached.",
+            )
 
         if tool_blocks:
             parsed = []

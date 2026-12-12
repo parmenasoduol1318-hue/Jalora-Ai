@@ -124,6 +124,8 @@ class TestModelRegistry:
         for ratio, (w, h) in sizes.items():
             assert w % 8 == 0, f"Width {w} for {ratio} is not a multiple of 8"
             assert h % 8 == 0, f"Height {h} for {ratio} is not a multiple of 8"
+        assert abs(sizes["16:9"][0] / sizes["16:9"][1] - 16 / 9) < 0.02
+        assert abs(sizes["4:5"][0] / sizes["4:5"][1] - 4 / 5) < 0.02
 
     def test_can_load_check_functions(self):
         """can_load_torch / can_load_diffusers should return bools without error."""

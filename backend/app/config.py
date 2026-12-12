@@ -237,6 +237,12 @@ class Settings(BaseSettings):
     image_rate_limit_per_min: int = 20  # txt2img/img2img/inpaint calls per minute
     # Cost control: per-user monthly credit cap for cloud image generation (USD). 0 = unlimited.
     image_cost_cap_usd: float = 50.0
+    # Third-party true-3D asset providers. Keys are optional; 3D generation
+    # gracefully reports unavailable until one is configured.
+    meshy_api_key: str | None = None
+    tripo_api_key: str | None = None
+    pexels_api_key: str | None = None
+    pixabay_api_key: str | None = None
 
     # Browser automation (§7–8): private/internal addresses blocked by default
     browse_allow_private: bool = False
@@ -504,6 +510,8 @@ class Settings(BaseSettings):
                      "cerebras_api_key",
                      "perplexity_api_key", "poolside_api_key", "tavily_api_key",
                      "credentials_encryption_key", "gmail_client_id",
+                     "meshy_api_key", "tripo_api_key",
+                     "pexels_api_key", "pixabay_api_key",
                      "gmail_client_secret", "gmail_redirect_uri",
                      "gmail_push_token", "huggingface_token",
                      "slack_client_id", "slack_client_secret",

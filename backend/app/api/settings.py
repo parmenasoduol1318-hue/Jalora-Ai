@@ -269,7 +269,12 @@ def delete_provider_key(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Remove a per-user key and disable the provider to prevent shared-key fallback."""
+    """Remove a per-user key and fall back to the configured server key.
+
+    A server/environment key is an explicit Jalora-level connection, so removing
+    a personal key must not silently disconnect the provider when that key is
+    still available.
+    """
     if provider not in PROVIDER_NAMES:
         raise BadRequestError(
             f"Unknown provider '{provider}'.", "UNKNOWN_PROVIDER",
@@ -281,9 +286,15 @@ def delete_provider_key(
                 "message": "No per-user key was stored for this provider."}
     del keys[provider]
     prefs["provider_keys"] = keys
-    prefs["disabled_providers"] = normalize_disabled(
-        [*normalize_disabled(prefs.get("disabled_providers")), provider]
+    server_configured = bool(
+        get_settings().provider_status().get(provider, {}).get("configured")
     )
+    disabled = set(normalize_disabled(prefs.get("disabled_providers")))
+    if server_configured:
+        disabled.discard(provider)
+    else:
+        disabled.add(provider)
+    prefs["disabled_providers"] = normalize_disabled(disabled)
     user.prefs = prefs
     db.commit()
     return {"success": True, "provider": provider,

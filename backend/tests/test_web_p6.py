@@ -382,6 +382,89 @@ def test_open_url_returns_scraped_public_email_addresses(monkeypatch):
     assert result["data"]["untrusted"] is True
 
 
+def test_open_url_recovers_from_http_403_with_browser_rendering(monkeypatch):
+    class FakeResponse:
+        status_code = 403
+        headers = {"content-type": "text/html"}
+        text = "<html><body>Access denied</body></html>"
+
+    class FakeClient:
+        async def get(self, *args, **kwargs):
+            return FakeResponse()
+
+    async def render_url(*args, **kwargs):
+        return "Rendered Contact Page", "Contact the team at contact@example.org.", (
+            "https://example.org/contact"
+        )
+
+    from app.services import browser
+
+    monkeypatch.setattr(web.url_safety, "validate_external_url", lambda *a, **k: None)
+    monkeypatch.setattr(web, "get_async_client", lambda: FakeClient())
+    monkeypatch.setattr(browser, "browser_available", lambda: True)
+    monkeypatch.setattr(browser, "render_url", render_url)
+
+    result = _parse(asyncio.run(web.open_url("https://example.org/contact")))
+
+    assert result["success"] is True, result
+    assert result["data"]["url"] == "https://example.org/contact"
+    assert result["data"]["retrieval_method"] == "browser"
+    assert result["data"]["public_emails"] == ["contact@example.org"]
+    assert result["data"]["http_warning"]
+
+
+def test_open_url_recovers_from_http_timeout_with_browser_rendering(monkeypatch):
+    class FakeClient:
+        async def get(self, *args, **kwargs):
+            import httpx
+
+            raise httpx.ReadTimeout("static fetch timed out")
+
+    async def render_url(*args, **kwargs):
+        return "Rendered Page", "Readable content recovered from the browser.", (
+            "https://example.org/page"
+        )
+
+    from app.services import browser
+
+    monkeypatch.setattr(web.url_safety, "validate_external_url", lambda *a, **k: None)
+    monkeypatch.setattr(web, "get_async_client", lambda: FakeClient())
+    monkeypatch.setattr(browser, "browser_available", lambda: True)
+    monkeypatch.setattr(browser, "render_url", render_url)
+
+    result = _parse(asyncio.run(web.open_url("https://example.org/page")))
+
+    assert result["success"] is True, result
+    assert result["data"]["retrieval_method"] == "browser"
+    assert "timed out" in result["data"]["retrieval_warning"]
+
+
+def test_open_url_validates_redirect_targets_before_fetching(monkeypatch):
+    requested_urls = []
+
+    class FakeResponse:
+        status_code = 302
+        headers = {"location": "http://127.0.0.1/admin"}
+        text = ""
+
+    class FakeClient:
+        async def get(self, url, **kwargs):
+            requested_urls.append(url)
+            return FakeResponse()
+
+    def validate(url, **kwargs):
+        return "BLOCKED_PRIVATE" if "127.0.0.1" in url else None
+
+    monkeypatch.setattr(web.url_safety, "validate_external_url", validate)
+    monkeypatch.setattr(web, "get_async_client", lambda: FakeClient())
+
+    result = _parse(asyncio.run(web.open_url("https://example.org/redirect")))
+
+    assert result["success"] is False
+    assert result["error"]["code"] == "BLOCKED_PRIVATE"
+    assert requested_urls == ["https://example.org/redirect"]
+
+
 def test_search_public_contacts_retries_with_broader_query(monkeypatch):
     observed_queries: list[str] = []
 
@@ -437,6 +520,75 @@ def test_search_public_contacts_uses_broader_query_after_no_results(monkeypatch)
     assert observed_queries == [
         '"Example Organization" official contact email',
         "Example Organization contact email official website",
+    ]
+
+
+def test_search_public_contacts_retries_after_relative_redirect_results(monkeypatch):
+    observed_queries: list[str] = []
+
+    async def fake_search(query: str, max_results: int):
+        observed_queries.append(query)
+        if len(observed_queries) == 1:
+            return [
+                search_service.SearchResult(
+                    title="Contact us",
+                    url="/go/v1/search-redirect",
+                    snippet="Official contact page.",
+                ),
+            ]
+        return [
+            search_service.SearchResult(
+                title="Official contact page",
+                url="https://organization.example/contact",
+                snippet="Email the organization.",
+            ),
+        ]
+
+    monkeypatch.setattr(search_service, "search", fake_search)
+    result = _parse(asyncio.run(registry.get(
+        "search_public_contacts"
+    ).tool.ainvoke({"organizations": ["Example Organization"]})))
+
+    assert result["success"] is True, result
+    assert observed_queries == [
+        '"Example Organization" official contact email',
+        "Example Organization contact email official website",
+    ]
+    assert [
+        item["url"]
+        for item in result["data"]["results_by_organization"][
+            "Example Organization"
+        ]
+    ] == ["https://organization.example/contact"]
+
+
+def test_search_public_contacts_broadens_query_after_specific_queries_return_no_results(
+    monkeypatch,
+):
+    observed_queries: list[str] = []
+
+    async def fake_search(query: str, max_results: int):
+        observed_queries.append(query)
+        if "official website" in query and "contact email" not in query:
+            return [
+                search_service.SearchResult(
+                    title="Organization",
+                    url="https://organization.example/",
+                    snippet="Official organization website.",
+                ),
+            ]
+        return []
+
+    monkeypatch.setattr(search_service, "search", fake_search)
+    result = _parse(asyncio.run(registry.get(
+        "search_public_contacts"
+    ).tool.ainvoke({"organizations": ["Example Organization"]})))
+
+    assert result["success"] is True, result
+    assert observed_queries == [
+        '"Example Organization" official contact email',
+        "Example Organization contact email official website",
+        "Example Organization official website",
     ]
 
 

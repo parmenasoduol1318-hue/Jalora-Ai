@@ -903,6 +903,13 @@ class QueueEmitter:
         return [event for event in self._collected if event["type"] == event_type]
 
 
+def _has_started_task_tool(emitter: ListEmitter | QueueEmitter) -> bool:
+    return any(
+        event.get("name") != "update_plan"
+        for event in emitter.of_type("tool_start")
+    )
+
+
 # ---------------------------------------------------------------------------
 # history helpers
 # ---------------------------------------------------------------------------
@@ -2784,9 +2791,11 @@ async def execute_chat(
                             modality=modality,
                             provider_override=route.provider.name,
                             disabled=disabled_providers,
+                            free_models_only=free_models_only,
+                            require_private=local_model_only,
                         )
                         if (
-                            not emitter.of_type("tool_start")
+                            not _has_started_task_tool(emitter)
                             and not provider_override
                             and not selected_model
                         )
@@ -2826,9 +2835,22 @@ async def execute_chat(
                             "message": f"Falling back to {alt_route.provider.name}/{alt_route.model}",
                             "provider": alt_route.provider.name,
                         })
+                        alt_fallback_models = _fallback_models_for_turn(
+                            rtr,
+                            alt_route,
+                            message=request_message,
+                            modality=modality,
+                            intent=intent.intent,
+                            disabled=disabled_providers,
+                            free_models_only=free_models_only,
+                            manual_fallback=manual_fallback,
+                            require_private=local_model_only,
+                        )
                         try:
                             alt_graph = build_graph(
-                                model=alt_model, registry=registry,
+                                model=alt_model,
+                                fallback_models=alt_fallback_models,
+                                registry=registry,
                                 max_steps=settings.agent_max_steps,
                                 tool_timeout=settings.tool_timeout_seconds,
                                 max_tool_calls=settings.agent_max_tool_calls,
@@ -2853,8 +2875,12 @@ async def execute_chat(
                             detail = _describe_model_error(
                                 exc2, provider=alt_route.provider.name,
                                 model=alt_route.model)
-                except Exception:
-                    pass  # fallback exhausted or unavailable
+                except Exception as fallback_exc:
+                    logger.warning(
+                        "cross-provider recovery could not continue (%s)",
+                        type(fallback_exc).__name__,
+                        exc_info=True,
+                    )
                 if fell_back:
                     pass  # continue to success path with final_state
                 else:
@@ -2955,9 +2981,12 @@ async def execute_chat(
                 # optimistic language. Never expose that as a completed send.
                 reply = "This action is ready for your review. Nothing has been sent yet."
             # Persistent browser session (§17): keep it open only while the run
-            # can still continue; close it once the task reached a terminal state.
+            # can still continue; preserve an explicitly opted-in encrypted
+            # storage state after terminal task cleanup.
             if status in ("completed", "partial", "stopped", "error"):
-                await browser_session.close_user_session(user_id)
+                await browser_session.close_user_session(
+                    user_id, preserve_state=True
+                )
             sources = final_state.get("sources", [])
             approval = final_state.get("pending_approval")
     
@@ -3322,7 +3351,9 @@ async def _continue_from_state(
         if status == "paused_approval":
             reply = "This action is ready for your review. Nothing has been sent yet."
         if status in ("completed", "partial", "stopped", "error"):
-            await browser_session.close_user_session(user_id)
+            await browser_session.close_user_session(
+                user_id, preserve_state=True
+            )
         usage = _sum_usage(emitter)
 
         _persist_new_messages(db, run.conversation_id or "", run.id, messages, pre_ids)

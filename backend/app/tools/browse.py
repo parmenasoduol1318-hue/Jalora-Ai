@@ -30,12 +30,20 @@ async def browse_page(url: str) -> ToolResult:
                     "use open_url instead.",
         )
     try:
-        title, text = await browser.render_url(
-            url, timeout_ms=int(settings.browser_timeout_seconds * 1000)
+        title, text, final_url = await browser.render_url(
+            url,
+            timeout_ms=int(settings.browser_timeout_seconds * 1000),
+            allow_private=settings.browse_allow_private,
         )
     except browser.BrowserUnavailable as exc:
         return ToolResult.fail("BROWSER_UNAVAILABLE", str(exc),
                                message="Browser rendering is not available.")
+    except browser.UnsafeBrowserNavigation as exc:
+        return ToolResult.fail(
+            exc.code,
+            str(exc),
+            message=url_safety.blocked_message(exc.code, exc.url),
+        )
     except Exception as exc:  # noqa: BLE001
         code = "TIMEOUT" if "Timeout" in str(exc) else "BROWSER_FAILED"
         return ToolResult.fail(code, str(exc),
@@ -45,7 +53,7 @@ async def browse_page(url: str) -> ToolResult:
                                message="The page contained no readable text.")
     return ToolResult.ok(
         f"Rendered '{title or url}' ({len(text)} characters).",
-        {"url": url, "title": title or url, "text": text[:MAX_PAGE_CHARS],
+        {"url": final_url, "title": title or final_url, "text": text[:MAX_PAGE_CHARS],
          "total_chars": len(text), "untrusted": True},
     )
 

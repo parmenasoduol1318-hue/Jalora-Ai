@@ -14,13 +14,16 @@ The driver (real Playwright or the offline fake) is injected by
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from dataclasses import dataclass, field
 
 from app.config import get_settings
-from app.services.browser_driver import BrowserDriver, create_driver
-
+from app.database.session import SessionLocal
+from app.models.browser import BrowserSessionState
+from app.services import credential_store
+from app.services.browser_driver import BrowserDriver, DriverError, create_driver
 logger = logging.getLogger("jalora.browser")
 
 
@@ -35,6 +38,7 @@ class BrowserStatus:
     can_back: bool = False
     can_forward: bool = False
     session_open: bool = False
+    persist_across_tasks: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -43,6 +47,7 @@ class BrowserStatus:
             "can_back": self.can_back,
             "can_forward": self.can_forward,
             "session_open": self.session_open,
+            "persist_across_tasks": self.persist_across_tasks,
         }
 
 
@@ -56,6 +61,8 @@ class BrowserSession:
     last_used: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock | None = None
     _open: bool = False
+    persist_across_tasks: bool = False
+    encrypted_storage_state: str | None = None
 
     @property
     def is_open(self) -> bool:
@@ -73,11 +80,56 @@ class BrowserSession:
         if self._open and self.loop is not loop:
             await self.close_resource()
         if not self._open:
-            await self.driver.start()
+            if self.encrypted_storage_state:
+                try:
+                    saved_session = json.loads(
+                        credential_store.fernet_decrypt(self.encrypted_storage_state)
+                    )
+                except credential_store.CredentialStoreError as exc:
+                    raise DriverError(exc.code, exc.detail) from exc
+                except (TypeError, ValueError) as exc:
+                    raise DriverError(
+                        "BROWSER_STATE_INVALID",
+                        "The saved browser session state is invalid.",
+                    ) from exc
+                if (
+                    not isinstance(saved_session, dict)
+                    or not isinstance(saved_session.get("storage_state"), dict)
+                    or not isinstance(saved_session.get("history", []), list)
+                    or not all(
+                        isinstance(url, str)
+                        for url in saved_session.get("history", [])
+                    )
+                ):
+                    raise DriverError(
+                        "BROWSER_STATE_INVALID",
+                        "The saved browser session state is invalid.",
+                    )
+                storage_state = saved_session["storage_state"]
+                self.history = saved_session.get("history", [])
+                saved_index = saved_session.get("history_index", -1)
+                self.index = (
+                    saved_index
+                    if isinstance(saved_index, int)
+                    and not isinstance(saved_index, bool)
+                    and 0 <= saved_index < len(self.history)
+                    else len(self.history) - 1
+                )
+                start_with_state = getattr(self.driver, "start_with_storage_state", None)
+                if callable(start_with_state):
+                    await start_with_state(storage_state)
+                else:
+                    await self.driver.start()
+            else:
+                await self.driver.start()
             self._open = True
             self.loop = loop
-            self.history = []
-            self.index = -1
+            if self.index >= 0:
+                try:
+                    await self._goto(self.history[self.index])
+                except Exception:
+                    await self.close_resource()
+                    raise
         if self.lock is None:
             self.lock = asyncio.Lock()
         self._touch()
@@ -96,6 +148,7 @@ class BrowserSession:
             await self._goto(url)
             self.history.append(url)
             self.index = len(self.history) - 1
+            await self.persist()
             self._touch()
         return await self.snapshot()
 
@@ -106,6 +159,7 @@ class BrowserSession:
         async with self.lock:
             self.index -= 1
             await self._goto(self.history[self.index])
+            await self.persist()
             self._touch()
         return await self.snapshot()
 
@@ -116,6 +170,7 @@ class BrowserSession:
         async with self.lock:
             self.index += 1
             await self._goto(self.history[self.index])
+            await self.persist()
             self._touch()
         return await self.snapshot()
 
@@ -137,6 +192,7 @@ class BrowserSession:
             can_back=self.index > 0,
             can_forward=self.index < len(self.history) - 1,
             session_open=self._open,
+            persist_across_tasks=self.persist_across_tasks,
         )
 
     async def close_resource(self) -> None:
@@ -147,6 +203,84 @@ class BrowserSession:
         self._open = False
         self.history = []
         self.index = -1
+
+    async def persist(self) -> None:
+        """Encrypt the current Playwright storage state before writing it."""
+        if not self.persist_across_tasks or not self._open:
+            return
+        storage_state_method = getattr(self.driver, "storage_state", None)
+        if not callable(storage_state_method):
+            raise RuntimeError("The browser driver cannot export storage state.")
+        state = await storage_state_method()
+        if not isinstance(state, dict):
+            raise DriverError(
+                "BROWSER_STATE_INVALID",
+                "The browser driver returned invalid session state.",
+            )
+        payload = {
+            "storage_state": state,
+            "history": self.history,
+            "history_index": self.index,
+        }
+        try:
+            encrypted = credential_store.fernet_encrypt(
+                json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+            )
+        except credential_store.CredentialStoreError as exc:
+            raise DriverError(exc.code, exc.detail) from exc
+        with SessionLocal() as db:
+            row = db.get(BrowserSessionState, self.user_id)
+            if row is None:
+                row = BrowserSessionState(user_id=self.user_id, enabled=True)
+                db.add(row)
+            row.enabled = True
+            row.encrypted_state = encrypted
+            db.commit()
+        self.encrypted_storage_state = encrypted
+
+
+def _saved_session(user_id: str) -> BrowserSessionState | None:
+    with SessionLocal() as db:
+        return db.get(BrowserSessionState, user_id)
+
+
+def persistence_enabled(user_id: str) -> bool:
+    row = _saved_session(user_id)
+    return bool(row and row.enabled)
+
+
+def set_persistence_enabled(user_id: str, enabled: bool) -> None:
+    session = _sessions.get(user_id)
+    with SessionLocal() as db:
+        row = db.get(BrowserSessionState, user_id)
+        if not enabled:
+            if row is not None:
+                db.delete(row)
+                db.commit()
+            if session is not None:
+                session.persist_across_tasks = False
+                session.encrypted_storage_state = None
+            return
+        if row is None:
+            row = BrowserSessionState(user_id=user_id, enabled=True)
+            db.add(row)
+        row.enabled = True
+        db.commit()
+    if session is not None:
+        session.persist_across_tasks = True
+
+
+async def clear_saved_session(user_id: str) -> None:
+    with SessionLocal() as db:
+        row = db.get(BrowserSessionState, user_id)
+        if row is not None:
+            row.encrypted_state = None
+            db.commit()
+    session = _sessions.get(user_id)
+    if session is not None:
+        session.encrypted_storage_state = None
+        session.history = []
+        session.index = -1
 
 
 _sessions: dict[str, BrowserSession] = {}
@@ -181,22 +315,40 @@ async def open_session(user_id: str) -> BrowserSession:
         await existing.bind()
         _sessions[user_id] = existing
         return existing
-    session = BrowserSession(user_id=user_id, driver=create_driver())
+    saved = _saved_session(user_id)
+    session = BrowserSession(
+        user_id=user_id,
+        driver=create_driver(),
+        persist_across_tasks=bool(saved and saved.enabled),
+        encrypted_storage_state=(
+            saved.encrypted_state if saved and saved.enabled else None
+        ),
+    )
     await session.bind()
     _sessions[user_id] = session
     return session
 
 
-async def close_user_session(user_id: str) -> None:
+async def close_user_session(
+    user_id: str, *, preserve_state: bool = False
+) -> None:
     session = _sessions.pop(user_id, None)
-    if session is None:
-        return
-    await session.close_resource()
+    try:
+        if preserve_state and session is not None:
+            await session.persist()
+        elif not preserve_state and (
+            (session is not None and session.persist_across_tasks)
+            or persistence_enabled(user_id)
+        ):
+            await clear_saved_session(user_id)
+    finally:
+        if session is not None:
+            await session.close_resource()
 
 
 async def close_all_sessions() -> None:
     for user_id in list(_sessions.keys()):
-        await close_user_session(user_id)
+        await close_user_session(user_id, preserve_state=True)
 
 
 async def sweep_idle_sessions() -> int:
@@ -205,5 +357,5 @@ async def sweep_idle_sessions() -> int:
     now = time.monotonic()
     stale = [u for u, s in _sessions.items() if now - s.last_used > idle]
     for user_id in stale:
-        await close_user_session(user_id)
+        await close_user_session(user_id, preserve_state=True)
     return len(stale)

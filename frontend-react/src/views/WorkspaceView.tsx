@@ -159,6 +159,25 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
   const [fileContent, setFileContent] = useState<WorkspaceFileContent | null>(null);
   const [editorText, setEditorText] = useState("");
   const [saving, setSaving] = useState(false);
+  const [editorWordWrap, setEditorWordWrap] = useState(
+    () => localStorage.getItem("jalora_ws_word_wrap") !== "false",
+  );
+  const [editorMinimap, setEditorMinimap] = useState(
+    () => localStorage.getItem("jalora_ws_minimap") !== "false",
+  );
+  const [workspacePalette, setWorkspacePalette] = useState<
+    null | "files" | "commands" | "search"
+  >(null);
+  const [paletteQuery, setPaletteQuery] = useState("");
+  const [workspaceSearchResults, setWorkspaceSearchResults] = useState<
+    Array<{ path: string; line: number; text: string }>
+  >([]);
+  const [workspaceSearchBusy, setWorkspaceSearchBusy] = useState(false);
+  const [githubRepos, setGithubRepos] = useState<Array<{
+    id: number; name: string; full_name: string; private: boolean;
+    default_branch: string; clone_url: string; html_url: string;
+  }>>([]);
+  const [githubPanelOpen, setGithubPanelOpen] = useState(false);
   const [agentChangedFile, setAgentChangedFile] = useState("");
   const [agentDeletedFile, setAgentDeletedFile] = useState("");
   /* ---- view mode (editor / agent / split) -------------------------------- */
@@ -560,6 +579,48 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
       onToast((err as Error).message, true);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const connectGitHub = async () => {
+    try {
+      const result = await api<{
+        status: string;
+        authorization_url?: string;
+      }>("/api/integrations/github/connect", { method: "POST" });
+      if (result.status === "redirect" && result.authorization_url) {
+        window.location.assign(result.authorization_url);
+      } else {
+        onToast("GitHub is connected.");
+      }
+    } catch (err) {
+      onToast(errorMessage(err, t), true);
+    }
+  };
+
+  const loadGithubRepos = async () => {
+    try {
+      const result = await api<{ success: boolean; repos: typeof githubRepos }>(
+        "/api/workspace/github/repos",
+      );
+      setGithubRepos(result.repos || []);
+      setGithubPanelOpen(true);
+    } catch (err) {
+      onToast(errorMessage(err, t), true);
+    }
+  };
+
+  const importGithubRepo = async (cloneUrl: string) => {
+    if (!projectId) return;
+    try {
+      await api<{ success: boolean; path: string }>(
+        "/api/workspace/github/import",
+        { method: "POST", body: { project_id: projectId, clone_url: cloneUrl } },
+      );
+      await loadTree();
+      onToast("Repository imported into this workspace.");
+    } catch (err) {
+      onToast(errorMessage(err, t), true);
     }
   };
 
@@ -995,6 +1056,87 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
   /* ---- render ----------------------------------------------------------- */
   const current = sessions.find((s) => s.id === projectId);
 
+  useEffect(() => {
+    if (workspacePalette !== "search" || !paletteQuery.trim() || !projectId) {
+      setWorkspaceSearchResults([]);
+      setWorkspaceSearchBusy(false);
+      return;
+    }
+    let active = true;
+    setWorkspaceSearchBusy(true);
+    setWorkspaceSearchResults([]);
+    const timer = window.setTimeout(() => {
+      api<{ matches: Array<{ path: string; line: number; text: string }> }>(
+        `/api/workspace/search?project_id=${encodeURIComponent(projectId)}&query=${encodeURIComponent(paletteQuery.trim())}`,
+      )
+        .then((response) => {
+          if (active) setWorkspaceSearchResults(response.matches || []);
+        })
+        .catch((err) => {
+          if (active) onToast(errorMessage(err, t), true);
+        })
+        .finally(() => {
+          if (active) setWorkspaceSearchBusy(false);
+        });
+    }, 200);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [workspacePalette, paletteQuery, projectId, onToast, t]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey)) return;
+      const key = event.key.toLowerCase();
+      if (key === "p" && event.shiftKey) {
+        event.preventDefault();
+        setPaletteQuery("");
+        setWorkspacePalette("commands");
+      } else if (key === "p") {
+        event.preventDefault();
+        setPaletteQuery("");
+        setWorkspacePalette("files");
+      } else if (key === "f" && event.shiftKey) {
+        event.preventDefault();
+        setPaletteQuery("");
+        setWorkspacePalette("search");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const commandActions: Array<{ label: string; run: () => void }> = [
+    { label: "Save current file", run: () => void saveFile() },
+    { label: "Create file", run: () => void newFile() },
+    { label: "Run project tests", run: () => void runCommand(["pytest", "-q"]) },
+    { label: "Show coding agent", run: () => setViewMode("agent") },
+    { label: "Show editor and agent", run: () => setViewMode("split") },
+    { label: "Connect GitHub", run: () => void connectGitHub() },
+  ];
+  const filteredFiles = files.filter((file) =>
+    file.path.toLowerCase().includes(paletteQuery.toLowerCase()),
+  ).slice(0, 100);
+  const filteredCommands = commandActions.filter((command) =>
+    command.label.toLowerCase().includes(paletteQuery.toLowerCase()),
+  );
+  const openPaletteFile = (path: string) => {
+    if (dirty && !window.confirm(t("wsSwitchDirtyFileConfirm"))) return;
+    setWorkspacePalette(null);
+    void openFile(path);
+  };
+  const runFirstPaletteMatch = () => {
+    if (workspacePalette === "files" && filteredFiles[0]) {
+      openPaletteFile(filteredFiles[0].path);
+    } else if (workspacePalette === "search" && workspaceSearchResults[0]) {
+      openPaletteFile(workspaceSearchResults[0].path);
+    } else if (workspacePalette === "commands" && filteredCommands[0]) {
+      setWorkspacePalette(null);
+      filteredCommands[0].run();
+    }
+  };
+
   return (
     <div className="ws-shell">
       <div className="ws-topbar">
@@ -1019,6 +1161,30 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
         {' '}
         <button className="btn small" disabled={!projectId} onClick={() => void downloadProject()}>
           ⬇ {t("wsExportProject")}
+        </button>
+        <button className="btn small" disabled={!projectId}
+          title="Quick Open (Ctrl/Cmd+P)" onClick={() => {
+            setPaletteQuery("");
+            setWorkspacePalette("files");
+          }}>⌕ Files</button>
+        <button className="btn small" disabled={!projectId}
+          title="Search in files (Ctrl/Cmd+Shift+F)" onClick={() => {
+            setPaletteQuery("");
+            setWorkspacePalette("search");
+          }}>⌕ Search</button>
+        <button className="btn small" disabled={!projectId}
+          title="Command Palette (Ctrl/Cmd+Shift+P)" onClick={() => {
+            setPaletteQuery("");
+            setWorkspacePalette("commands");
+          }}>⌘ Commands</button>
+        <button className="btn small" onClick={() => void connectGitHub()}
+          title="Connect a GitHub account using Jalora's existing OAuth integration">
+          GitHub
+        </button>
+        <button className="btn small" disabled={!projectId}
+          title="List connected GitHub repositories"
+          onClick={() => void loadGithubRepos()}>
+          Repositories
         </button>
         <div className="ws-view-toggle" role="group" title={t("wsViewSplit")}>
           <button className={`btn small ${viewMode === "split" ? "active" : ""}`}
@@ -1179,6 +1345,16 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
                   <button className="btn small" disabled={!dirty || saving} onClick={() => void saveFile()}>
                     {saving ? "…" : t("wsSave")}
                   </button>
+                  <button className="btn small" aria-pressed={editorWordWrap}
+                    onClick={() => setEditorWordWrap((current) => {
+                      localStorage.setItem("jalora_ws_word_wrap", String(!current));
+                      return !current;
+                    })}>Wrap {editorWordWrap ? "On" : "Off"}</button>
+                  <button className="btn small" aria-pressed={editorMinimap}
+                    onClick={() => setEditorMinimap((current) => {
+                      localStorage.setItem("jalora_ws_minimap", String(!current));
+                      return !current;
+                    })}>Minimap {editorMinimap ? "On" : "Off"}</button>
                   <button className="btn small" onClick={() => void renameFile(selectedFile)}>✎</button>
                   <button className="btn small danger" onClick={() => void deleteFile(selectedFile)}>✕</button>
                 </>
@@ -1192,6 +1368,8 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
               onChange={(v) => setEditorText(v ?? "")}
               onSave={saveFile}
               t={t}
+              wordWrap={editorWordWrap}
+              minimap={editorMinimap}
             />
 
             <div className="ws-terminal">
@@ -1441,6 +1619,125 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
               >{busy ? "■" : "➤"}</button>
             </div>
           </div>
+        </div>
+      )}
+
+      {githubPanelOpen && (
+        <div
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setGithubPanelOpen(false);
+          }}
+          style={{ position: "fixed", inset: 0, zIndex: 3100,
+            background: "rgba(0,0,0,.62)", display: "flex",
+            justifyContent: "center", alignItems: "flex-start", padding: "10vh 16px 16px" }}
+        >
+          <section role="dialog" aria-modal="true" aria-label="GitHub repositories"
+            style={{ width: "min(760px, 100%)", maxHeight: "70vh", overflow: "auto",
+              border: "1px solid var(--border)", borderRadius: 12,
+              background: "var(--bg-2)", boxShadow: "0 16px 48px rgba(0,0,0,.45)", padding: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", marginBottom: 8 }}>
+              <strong>GitHub repositories</strong>
+              <span className="ws-spacer" />
+              <button className="btn small" onClick={() => setGithubPanelOpen(false)}>Close</button>
+            </div>
+            {githubRepos.length === 0 && (
+              <p className="ws-empty">No repositories available for this account.</p>
+            )}
+            {githubRepos.map((repo) => (
+              <div key={repo.id}
+                style={{ display: "flex", gap: 8, alignItems: "center",
+                  borderBottom: "1px solid var(--border)", padding: "10px 4px" }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <strong style={{ display: "block" }}>{repo.full_name}</strong>
+                  <span className="muted small">
+                    {repo.private ? "Private" : "Public"} · {repo.default_branch}
+                  </span>
+                </div>
+                <a className="btn small" href={repo.html_url} target="_blank" rel="noreferrer">Open</a>
+                <button className="btn small primary" disabled={!projectId}
+                  onClick={() => void importGithubRepo(repo.clone_url)}>Import</button>
+              </div>
+            ))}
+          </section>
+        </div>
+      )}
+
+      {workspacePalette && (
+        <div
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setWorkspacePalette(null);
+          }}
+          style={{ position: "fixed", inset: 0, zIndex: 3000, background: "rgba(0,0,0,.62)",
+            display: "flex", justifyContent: "center", alignItems: "flex-start", padding: "12vh 16px 16px" }}
+        >
+          <section role="dialog" aria-modal="true"
+            aria-label={workspacePalette === "files" ? "Quick Open"
+              : workspacePalette === "search" ? "Search in files" : "Command Palette"}
+            style={{ width: "min(680px, 100%)", maxHeight: "70vh", overflow: "hidden",
+              border: "1px solid var(--border)", borderRadius: 12, background: "var(--bg-2)",
+              boxShadow: "0 16px 48px rgba(0,0,0,.45)" }}
+          >
+            <input autoFocus value={paletteQuery} onChange={(event) => setPaletteQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") setWorkspacePalette(null);
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  runFirstPaletteMatch();
+                }
+              }}
+              placeholder={workspacePalette === "files" ? "Search files by name…"
+                : workspacePalette === "search" ? "Search text across workspace files…"
+                  : "Type a command…"}
+              aria-label={workspacePalette === "files" ? "Search workspace files"
+                : workspacePalette === "search" ? "Search workspace content" : "Search commands"}
+              style={{ width: "100%", border: 0, borderBottom: "1px solid var(--border)",
+                borderRadius: 0, padding: "14px 16px", fontSize: 14, background: "var(--bg-3)" }}
+            />
+            <div style={{ maxHeight: "58vh", overflow: "auto", padding: 6 }}>
+              {workspacePalette === "files" && filteredFiles.map((file) => (
+                <button key={file.path} className="btn"
+                  onClick={() => openPaletteFile(file.path)}
+                  style={{ display: "block", width: "100%", textAlign: "left", marginBottom: 4 }}>
+                  {file.path}
+                </button>
+              ))}
+              {workspacePalette === "commands" && filteredCommands.map((command) => (
+                <button key={command.label} className="btn"
+                  onClick={() => {
+                    setWorkspacePalette(null);
+                    command.run();
+                  }}
+                  style={{ display: "block", width: "100%", textAlign: "left", marginBottom: 4 }}>
+                  {command.label}
+                </button>
+              ))}
+              {workspacePalette === "search" && workspaceSearchBusy && (
+                <p className="ws-empty">Searching workspace…</p>
+              )}
+              {workspacePalette === "search" && workspaceSearchResults.map((match, index) => (
+                <button key={`${match.path}:${match.line}:${index}`} className="btn"
+                  onClick={() => openPaletteFile(match.path)}
+                  style={{ display: "block", width: "100%", textAlign: "left", marginBottom: 4 }}>
+                  <strong>{match.path}:{match.line}</strong>
+                  <span style={{ display: "block", color: "var(--text-dim)", overflow: "hidden",
+                    textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{match.text}</span>
+                </button>
+              ))}
+              {workspacePalette === "search" && !workspaceSearchBusy
+                && paletteQuery.trim() && workspaceSearchResults.length === 0 && (
+                  <p className="ws-empty">No matches found.</p>
+                )}
+              {workspacePalette === "files" && paletteQuery && filteredFiles.length === 0 && (
+                <p className="ws-empty">No matching files.</p>
+              )}
+            </div>
+            <footer style={{ padding: "8px 14px", borderTop: "1px solid var(--border)",
+              color: "var(--text-dim)", fontSize: 11 }}>
+              Esc to close · Ctrl/Cmd+P files · Ctrl/Cmd+Shift+P commands · Ctrl/Cmd+Shift+F search
+            </footer>
+          </section>
         </div>
       )}
     </div>

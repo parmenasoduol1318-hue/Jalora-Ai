@@ -20,12 +20,16 @@ from __future__ import annotations
 
 import json
 import os
+import asyncio
+import subprocess
 from io import BytesIO
+import httpx
 
 from app.api.deps import get_current_user, get_db, get_router
 from app.database.session import SessionLocal
 from app.errors import BadRequestError, NotFoundError, ServiceUnavailableError
 from app.models.conversation import Conversation
+from app.models.integration import Integration
 from app.models.task import Task, TaskStep
 from app.models.user import User
 from app.schemas import (
@@ -487,6 +491,148 @@ def get_tree(subdir: str = Query(default=""), project_id: str = Query(default=""
     except sandbox.SandboxError as exc:
         raise _http_error(exc)
     return WorkspaceTree(files=files)
+
+
+@router.get("/search")
+def search_workspace_files(
+    query: str = Query(min_length=1, max_length=200),
+    project_id: str = Query(default=""),
+    user: User = Depends(get_current_user),
+):
+    """Search text in the caller's workspace using literal, owner-scoped matching."""
+    project_id = _pid(project_id)
+    if project_id:
+        with SessionLocal() as db:
+            _owned_workspace(db, user.id, project_id)
+    try:
+        matches = sandbox.search_code(
+            user.id, query, project_id=project_id, limit=100,
+        )
+    except sandbox.SandboxError as exc:
+        raise _http_error(exc)
+    return {"matches": matches}
+
+
+@router.get("/github/repos")
+async def list_github_repositories(
+    page: int = Query(default=1, ge=1, le=100),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    row = db.scalar(
+        select(Integration).where(
+            Integration.user_id == user.id,
+            Integration.provider == "github",
+            Integration.status == "connected",
+        )
+    )
+    if row is None:
+        raise BadRequestError(
+            "Connect GitHub in Integrations before listing repositories.",
+            "GITHUB_NOT_CONNECTED",
+        )
+    from app.services import oauth as oauth_service
+
+    token = await oauth_service.ensure_access_token(db, row)
+    response = httpx.get(
+        "https://api.github.com/user/repos",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        params={"affiliation": "owner,collaborator,organization_member",
+                "sort": "updated", "per_page": 100, "page": page},
+        timeout=20,
+    )
+    if response.status_code >= 400:
+        raise ServiceUnavailableError(
+            "GitHub repository listing failed.",
+            "GITHUB_REPOSITORIES_FAILED",
+        )
+    repos = [
+        {
+            "id": repo["id"],
+            "name": repo["name"],
+            "full_name": repo["full_name"],
+            "private": bool(repo["private"]),
+            "default_branch": repo.get("default_branch"),
+            "clone_url": repo["clone_url"],
+            "html_url": repo["html_url"],
+            "updated_at": repo.get("updated_at"),
+        }
+        for repo in response.json()
+    ]
+    return {"success": True, "repos": repos}
+
+
+@router.post("/github/import")
+async def import_github_repository(
+    payload: dict,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    project_id = _pid(str(payload.get("project_id") or ""))
+    clone_url = str(payload.get("clone_url") or "").strip()
+    if not project_id:
+        raise BadRequestError("project_id is required.", "GITHUB_PROJECT_REQUIRED")
+    if not clone_url.startswith("https://github.com/"):
+        raise BadRequestError("Use a GitHub HTTPS clone URL.", "GITHUB_URL_INVALID")
+    _owned_workspace(db, user.id, project_id)
+
+    row = db.scalar(
+        select(Integration).where(
+            Integration.user_id == user.id,
+            Integration.provider == "github",
+            Integration.status == "connected",
+        )
+    )
+    if row is None:
+        raise BadRequestError("Connect GitHub before importing.", "GITHUB_NOT_CONNECTED")
+    from app.services import oauth as oauth_service
+
+    token = await oauth_service.ensure_access_token(db, row)
+    root = sandbox.workspace_root(user.id, project_id)
+    repo_name = clone_url.rstrip("/").rsplit("/", 1)[-1]
+    if repo_name.endswith(".git"):
+        repo_name = repo_name[:-4]
+    if not repo_name:
+        raise BadRequestError("Repository name could not be resolved.", "GITHUB_REPO_INVALID")
+    destination = root / repo_name
+    if destination.exists():
+        raise BadRequestError(
+            "A folder with this repository name already exists.",
+            "GITHUB_REPO_EXISTS",
+        )
+
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [
+                "git", "-c",
+                f"http.extraheader=AUTHORIZATION: bearer {token}",
+                "clone", "--depth", "1", clone_url, str(destination),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except Exception as exc:
+        raise ServiceUnavailableError(
+            f"GitHub clone failed: {type(exc).__name__}",
+            "GITHUB_CLONE_FAILED",
+        ) from exc
+    if result.returncode != 0:
+        raise BadRequestError(
+            "GitHub clone failed. Verify repository access and URL.",
+            "GITHUB_CLONE_FAILED",
+        )
+    return {
+        "success": True,
+        "project_id": project_id,
+        "path": repo_name,
+        "message": "Repository imported into the coding workspace.",
+    }
 
 
 @router.get("/file", response_model=WorkspaceFileOut)

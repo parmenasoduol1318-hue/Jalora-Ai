@@ -396,7 +396,7 @@ test('Real Estate has clear persona spaces and explains marketplace listing sour
     name: 'Discover properties',
   });
   await expect(discovery.locator('aside[aria-label="Property listing sources"]'))
-    .toContainText('not connected to external property portals or MLS feeds');
+    .toContainText('Listings are not independently verified');
 
   await spaces.getByRole('button', { name: 'Open developer workspace' }).click();
   await expect(workspace).toHaveValue('developer');
@@ -418,6 +418,129 @@ test('Real Estate has clear persona spaces and explains marketplace listing sour
   await developmentSection.getByLabel('Unit price').fill('18000000');
   await developmentSection.getByRole('button', { name: 'Add unit' }).click();
   await expect(developmentSection.getByLabel('Development units')).toContainText('A-101');
+
+  await spaces.getByRole('button', { name: 'Open investor workspace' }).click();
+  await expect(workspace).toHaveValue('investor');
+  const investorNav = authenticatedPage.getByRole('navigation', {
+    name: 'Real Estate workspace',
+  });
+  await expect(investorNav.getByRole('button', {
+    name: 'Market Intelligence',
+  })).toBeVisible();
+  await expect(investorNav.getByRole('button', {
+    name: 'Property Management',
+  })).toHaveCount(0);
+  await expect(investorNav.getByRole('button', {
+    name: 'Leads & CRM',
+  })).toHaveCount(0);
+  await investorNav.getByRole('button', { name: 'Overview' }).click();
+  await expect(authenticatedPage.getByRole('region', {
+    name: 'Real Estate overview',
+  })).toContainText('Saved opportunities');
+});
+
+test('listing owners can post and preview property tour videos', async ({
+  authenticatedPage,
+  request,
+}) => {
+  const token = await authenticatedPage.evaluate(
+    () => localStorage.getItem('jalora_token'),
+  );
+  if (!token) throw new Error('Authenticated property owner token is missing.');
+  const headers = { Authorization: `Bearer ${token}` };
+  const workspaceResponse = await request.put(
+    '/api/real-estate/account/workspaces',
+    {
+      headers,
+      data: {
+        roles: ['owner'],
+        preferred_role: 'owner',
+        onboarding_complete: true,
+      },
+    },
+  );
+  expect(workspaceResponse.status()).toBe(200);
+  const listingResponse = await request.post('/api/real-estate/listings', {
+    headers,
+    data: {
+      title: 'E2E Video Property',
+      city: 'Nairobi',
+      listing_type: 'rent',
+      price: 50000,
+    },
+  });
+  expect(listingResponse.status()).toBe(201);
+  const listingId = (await listingResponse.json()).listing.id as string;
+  await authenticatedPage.goto('about:blank');
+  const videoBase64 = await authenticatedPage.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 180;
+    const context = canvas.getContext('2d');
+    if (!context || typeof MediaRecorder === 'undefined') {
+      throw new Error('This browser cannot generate a video test fixture.');
+    }
+    const stream = canvas.captureStream(8);
+    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
+    const chunks: BlobPart[] = [];
+    const stopped = new Promise<Blob>((resolve, reject) => {
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) chunks.push(event.data);
+      };
+      recorder.onstop = () => resolve(new Blob(chunks, { type: 'video/webm' }));
+      recorder.onerror = () => reject(new Error('Browser video fixture recording failed.'));
+    });
+    recorder.start();
+    const frame = window.setInterval(() => {
+      context.fillStyle = '#1d4ed8';
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.fillStyle = '#ffffff';
+      context.fillText('Property tour', 24, 48);
+    }, 100);
+    await new Promise((resolve) => window.setTimeout(resolve, 900));
+    window.clearInterval(frame);
+    recorder.stop();
+    const blob = await stopped;
+    stream.getTracks().forEach((track) => track.stop());
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = '';
+    bytes.forEach((byte) => { binary += String.fromCharCode(byte); });
+    return btoa(binary);
+  });
+  const video = Buffer.from(videoBase64, 'base64');
+  const uploadResponse = await request.post(
+    `/api/real-estate/listings/${listingId}/media`,
+    {
+      headers,
+      multipart: {
+        file: {
+          name: 'property-tour.webm',
+          mimeType: 'video/webm',
+          buffer: video,
+        },
+      },
+    },
+  );
+  expect(uploadResponse.status()).toBe(201);
+
+  await authenticatedPage.goto('/');
+  await authenticatedPage.evaluate(() =>
+    localStorage.setItem('jalora_real_estate_section', 'my-listings'),
+  );
+  await authenticatedPage.locator('.sidebar .nav-item', {
+    hasText: /real estate/i,
+  }).click();
+  const workspace = authenticatedPage.getByRole('navigation', {
+    name: 'Real Estate workspace',
+  });
+  await workspace.getByRole('button', { name: 'My Listings' }).click();
+  const listings = authenticatedPage.getByRole('region', { name: 'My listings' });
+  await expect(listings).toContainText('E2E Video Property');
+  const propertyVideo = listings.getByLabel('E2E Video Property property video');
+  await expect(propertyVideo).toBeVisible();
+  await expect.poll(() =>
+    propertyVideo.evaluate((element) => (element as HTMLVideoElement).readyState),
+  ).toBeGreaterThan(0);
 });
 
 test('seller and buyer review a sale agreement draft in their own workspaces', async ({

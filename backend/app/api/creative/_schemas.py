@@ -139,6 +139,10 @@ class ImageGenerationRequest(BaseModel):
     strength: Optional[float] = 0.75  # img2img denoising strength (0=keep ref, 1=full regen)
     image_type: Optional[str] = None  # override auto-detected type (portrait, landscape, product, etc.)
     remove_background: Optional[bool] = False  # request transparent-background output
+    generation_mode: Literal[
+        "photorealistic", "cinematic", "stylized_3d", "editorial"
+    ] = "cinematic"
+    resolution: Literal["1080p", "2k", "4k"] = "1080p"
 
 
 class VideoGenerationRequest(BaseModel):
@@ -148,7 +152,21 @@ class VideoGenerationRequest(BaseModel):
     model: Optional[str] = None
     provider: Optional[str] = "auto"
     duration: Union[float, int, str] = 5.0
+    fps: Literal[24, 30, 60] = 30
     seed: Optional[Union[int, str]] = None
+    project_id: Optional[str] = None
+    reference_asset_id: Optional[str] = None
+    generation_mode: Literal[
+        "cinematic", "stylized_3d", "editorial", "image_to_video"
+    ] = "cinematic"
+    resolution: Literal["1080p", "2k", "4k"] = "1080p"
+    include_audio: bool = True
+
+
+class ThreeDGenerationRequest(BaseModel):
+    prompt: Union[str, int, float]
+    negative_prompt: Optional[Union[str, int, float]] = None
+    style: Literal["realistic", "cartoon", "stylized"] = "realistic"
     project_id: Optional[str] = None
     reference_asset_id: Optional[str] = None
 

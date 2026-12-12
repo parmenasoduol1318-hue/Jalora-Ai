@@ -100,6 +100,7 @@ def test_groq_key_choice_is_reported_and_enables_provider(client):
 
 def test_server_configured_key_is_available_as_a_distinct_source(client, monkeypatch):
     from app.api import system as system_api
+    from app.api import settings as settings_api
 
     class SettingsWithGroqKey:
         @staticmethod
@@ -107,6 +108,7 @@ def test_server_configured_key_is_available_as_a_distinct_source(client, monkeyp
             return {"groq": {"model": "groq-test-model", "configured": True}}
 
     monkeypatch.setattr(system_api, "get_settings", lambda: SettingsWithGroqKey())
+    monkeypatch.setattr(settings_api, "get_settings", lambda: SettingsWithGroqKey())
     headers = _auth_headers(client, "groq-shared-key@test.com")
     groq = client.get("/api/providers", headers=headers).json()["providers"]["groq"]
     assert groq["jalora_key_configured"] is True
@@ -125,8 +127,8 @@ def test_server_configured_key_is_available_as_a_distinct_source(client, monkeyp
     after_disconnect = client.get("/api/providers", headers=headers).json()["providers"]["groq"]
     assert after_disconnect["jalora_key_configured"] is True
     assert after_disconnect["user_key_configured"] is False
-    assert after_disconnect["disabled"] is True
-    assert after_disconnect["usable"] is False
+    assert after_disconnect["disabled"] is False
+    assert after_disconnect["usable"] is True
 
 
 def test_local_runtimes_are_reported_local_only_and_reject_api_keys(client):

@@ -110,6 +110,32 @@ test('dashboard scroll journey has eight scenes and opens a real project form', 
   await expect(authenticatedPage.getByTestId('idea-title')).toBeVisible();
 });
 
+test('dashboard remains visible when local model memory is disabled', async ({
+  authenticatedPage,
+}) => {
+  const pageErrors: string[] = [];
+  authenticatedPage.on('pageerror', (error) => pageErrors.push(error.message));
+  await authenticatedPage.route('**/api/ollama/memory', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ enabled: false, connected: false }),
+    }),
+  );
+
+  await authenticatedPage.locator('.sidebar .nav-item', {
+    hasText: /^dashboard$/i,
+  }).click();
+
+  await expect(authenticatedPage.locator('.dashboard')).toBeVisible();
+  await expect(
+    authenticatedPage.locator('.dashboard-card')
+      .filter({ hasText: 'System health' })
+      .getByText('Local model memory monitoring is disabled.'),
+  ).toBeVisible();
+  expect(pageErrors).toEqual([]);
+});
+
 test('scroll journey remains usable on mobile with reduced motion', async ({
   authenticatedPage,
 }) => {

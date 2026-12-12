@@ -98,6 +98,53 @@ def test_csv_visualization_ingestion_preserves_columns_missing_and_owner(
     assert income["mean"] == 136.66666666666666
 
 
+def test_stock_search_reports_missing_provider_honestly(client, auth_headers):
+    headers = auth_headers("creative-stock-missing@test.com")
+    response = client.get(
+        "/api/creative/stock/search",
+        headers=headers,
+        params={"query": "sunset over Nairobi", "kind": "image", "per_page": 12},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "STOCK_PROVIDER_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_trend_grounder_resolves_kenya_president_without_claiming_live_certainty(monkeypatch):
+    from app.services.creative.trend_grounder import resolve_grounding
+
+    async def fake_search(_query, max_results=5):
+        from app.services.search_service import SearchResult
+        return [SearchResult(
+            title="President of Kenya",
+            url="https://www.president.go.ke/",
+            snippet="Official government source",
+        )]
+
+    monkeypatch.setattr(
+        "app.services.creative.trend_grounder.search",
+        fake_search,
+    )
+    result = await resolve_grounding(
+        "Create a synthetic image of the current President of Kenya dancing",
+    )
+    assert result["grounded"] is True
+    assert result["entity"] == "William Ruto"
+    assert result["source"] == "https://www.president.go.ke/"
+    assert "synthetic" in result["policy"].lower()
+
+
+def test_3d_generation_reports_missing_provider_without_claiming_success(client, auth_headers):
+    headers = auth_headers("creative-3d-missing-provider@test.com")
+    response = client.post(
+        "/api/creative/generate/3d",
+        headers=headers,
+        json={"prompt": "A low-poly matatu", "style": "stylized"},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "THREE_D_PROVIDER_NOT_CONFIGURED"
+
+
 def test_3d_asset_validation_is_format_and_owner_scoped(client, auth_headers):
     owner = auth_headers("creative-3d-owner@test.com")
     other = auth_headers("creative-3d-other@test.com")
@@ -185,14 +232,36 @@ def test_creative_projects_flow(client: TestClient, auth_headers, monkeypatch):
     assert detail["project"]["title"] == "Test Cinematic Project"
     assert len(detail["project"]["tracks"]) >= 3
 
-    # 4. Without a configured AI generator, fail explicitly instead of
-    #    presenting procedural placeholder art as an image of the requested scene.
+    # 4. Without a configured AI provider, return an explicitly labeled local
+    #    fallback rather than leaving Creative Studio without an asset.
+    from app.services.creative import providers
+    from app.services.creative.providers import GenOutput
+
+    def local_fallback(_self, _request):
+        from PIL import Image
+        import io
+        import numpy as np
+
+        values = np.indices((64, 64)).sum(axis=0).astype("uint8") * 2
+        image = Image.fromarray(
+            np.stack([values, values // 2, 255 - values], axis=-1)
+        )
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        return [GenOutput(
+            buffer.getvalue(), ".png", "image/png",
+            {"ai": False, "provider": "local", "model": "procedural-test"},
+        )]
+
+    monkeypatch.setattr(providers.LocalImageProvider, "generate", local_fallback)
     res = client.post("/api/creative/generate/image", json={
         "prompt": "Futuristic cityscape at night",
         "aspect_ratio": "16:9",
     }, headers=headers)
-    assert res.status_code == 503
-    assert res.json()["error"]["code"] == "AI_IMAGE_GENERATION_UNAVAILABLE"
+    assert res.status_code == 200
+    assert res.json()["asset"]["file_type"] == "image"
+    assert res.json()["asset"]["metadata"]["ai"] is False
+    assert res.json()["fallback"]["to"] == "local-procedural"
 
     # 5. AI Edit action respects local-model-only preference
     saved_settings = client.patch(
@@ -214,6 +283,184 @@ def test_creative_projects_flow(client: TestClient, auth_headers, monkeypatch):
     tpl_data = res.json()
     assert tpl_data["success"] is True
     assert len(tpl_data["templates"]) > 0
+
+
+def test_image_generation_runs_as_job_and_returns_owned_media_url(
+    client, auth_headers, monkeypatch,
+):
+    import io
+    import time
+
+    import numpy as np
+    from PIL import Image
+
+    from app.services.creative import CreativeEngineError, providers
+    from app.services.creative.providers import GenOutput
+
+    headers = auth_headers("creative-image-job@test.com")
+
+    def unavailable(*_args, **_kwargs):
+        raise CreativeEngineError(
+            "No configured AI image provider is available.",
+            "AI_IMAGE_GENERATION_UNAVAILABLE",
+        )
+
+    def local_fallback(_self, _request):
+        pixels = np.indices((64, 64)).sum(axis=0).astype("uint8") * 2
+        image = Image.fromarray(
+            np.stack([pixels, pixels // 2, 255 - pixels], axis=-1)
+        )
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        return [GenOutput(
+            buffer.getvalue(), ".png", "image/png",
+            {"ai": False, "provider": "local", "model": "procedural-test"},
+        )]
+
+    monkeypatch.setattr(providers, "generate_ai_image", unavailable)
+    monkeypatch.setattr(providers.LocalImageProvider, "generate", local_fallback)
+    queued = client.post(
+        "/api/creative/generate/image/jobs",
+        headers=headers,
+        json={
+            "prompt": "A test landscape",
+            "generation_mode": "stylized_3d",
+            "resolution": "2k",
+        },
+    )
+    assert queued.status_code == 202
+    job_id = queued.json()["job"]["id"]
+
+    deadline = time.monotonic() + 5
+    job = queued.json()["job"]
+    while time.monotonic() < deadline and job["status"] not in {"completed", "failed"}:
+        time.sleep(0.025)
+        response = client.get(
+            f"/api/creative/generation-jobs/{job_id}", headers=headers,
+        )
+        assert response.status_code == 200
+        job = response.json()["job"]
+
+    assert job["status"] == "completed", job.get("error_message")
+    output = job["outputs"][0]
+    assert output["url"].startswith("/api/creative/files/")
+    assert output["meta"]["ai"] is False
+    assert output["meta"]["generation"]["generation_mode"] == "stylized_3d"
+    media = client.get(output["url"], headers=headers)
+    assert media.status_code == 200
+    assert media.content.startswith(b"\x89PNG")
+
+
+def test_local_video_fallback_generates_mp4(monkeypatch):
+    import io
+
+    from PIL import Image
+
+    from app.services.creative.providers import (
+        GenOutput,
+        GenRequest,
+        LocalImageProvider,
+        LocalVideoProvider,
+    )
+
+    def fake_local_image(_self, _request):
+        image = Image.new("RGB", (32, 32), color=(32, 96, 144))
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        return [GenOutput(buffer.getvalue(), ".png", "image/png", {"ai": False})]
+
+    monkeypatch.setattr(LocalImageProvider, "generate", fake_local_image)
+    outputs = LocalVideoProvider().generate(
+        GenRequest(
+            kind="video",
+            prompt="A short ocean scene",
+            aspect_ratio="4:5",
+            duration=0.1,
+        )
+    )
+
+    assert len(outputs) == 1
+    assert outputs[0].extension == ".mp4"
+    assert outputs[0].data[4:8] == b"ftyp"
+    assert outputs[0].meta["ai"] is False
+
+
+def test_video_generation_runs_as_job_and_returns_owned_media_url(
+    client, auth_headers, monkeypatch,
+):
+    import time
+
+    from app.services.creative import providers
+    from app.services.creative.providers import GenOutput
+
+    headers = auth_headers("creative-video-job@test.com")
+
+    def fake_local_video(_self, _request, progress=None):
+        if progress:
+            progress(0.5)
+        return [GenOutput(
+            b"small-test-video",
+            ".mp4",
+            "video/mp4",
+            {"ai": False, "provider": "local-motion", "model": "test"},
+        )]
+
+    monkeypatch.setattr(providers.LocalVideoProvider, "generate", fake_local_video)
+    queued = client.post(
+        "/api/creative/generate/video",
+        headers=headers,
+        json={
+            "prompt": "A calm ocean scene",
+            "generation_mode": "stylized_3d",
+            "resolution": "2k",
+            "fps": 24,
+            "include_audio": False,
+        },
+    )
+    assert queued.status_code == 202
+    job_id = queued.json()["job"]["id"]
+
+    deadline = time.monotonic() + 5
+    job = queued.json()["job"]
+    while time.monotonic() < deadline and job["status"] not in {"completed", "failed"}:
+        time.sleep(0.025)
+        response = client.get(
+            f"/api/creative/generation-jobs/{job_id}", headers=headers,
+        )
+        assert response.status_code == 200
+        job = response.json()["job"]
+
+    assert job["status"] == "completed", job.get("error_message")
+    output = job["outputs"][0]
+    assert output["url"].startswith("/api/creative/files/")
+    assert output["meta"]["generation"]["generation_mode"] == "stylized_3d"
+    media = client.get(output["url"], headers=headers)
+    assert media.status_code == 200
+    assert media.content == b"small-test-video"
+
+
+def test_auto_local_image_uses_fast_fallback_on_cpu_only(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services.creative import model_registry, providers
+    from app.services.creative.providers import GenOutput, GenRequest, LocalImageProvider
+
+    expected = GenOutput(b"procedural-image", ".png", "image/png", {"ai": False})
+    monkeypatch.setattr(providers, "get_settings", lambda: SimpleNamespace(
+        image_local_device="auto",
+    ))
+    monkeypatch.setattr(model_registry, "can_load_torch", lambda: True)
+    monkeypatch.setattr(model_registry, "can_load_diffusers", lambda: True)
+    monkeypatch.setattr(model_registry, "get_device_torch", lambda *_args: "cpu")
+    monkeypatch.setattr(
+        LocalImageProvider, "_procedural_generate", lambda _self, _request: [expected],
+    )
+
+    result = LocalImageProvider().generate(
+        GenRequest(kind="image", prompt="A sample scene"),
+    )
+
+    assert result == [expected]
 
 
 def test_shared_project_viewer_cannot_mutate_project_or_timeline(client, auth_headers):

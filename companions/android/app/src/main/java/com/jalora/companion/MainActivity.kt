@@ -90,6 +90,15 @@ class MainActivity : Activity() {
             chooseApps()
         })
 
+        content.addView(sectionTitle("Browser task continuity"))
+        content.addView(TextView(this).apply {
+            text = "When explicitly authorized, view recent browser task status and saved page evidence here. Website credentials and browser cookies are never transferred to the phone."
+            textSize = 14f
+        })
+        content.addView(button("View shared browser task context") {
+            showBrowserEvidence()
+        })
+
         content.addView(sectionTitle("Operating-system permissions"))
         content.addView(TextView(this).apply {
             text = "Screen reading and control require Android's Accessibility service to be enabled once. Notification access is separate and sends notification text only when you grant messages.read permission and select an app above."
@@ -276,7 +285,12 @@ class MainActivity : Activity() {
             "android.screen.control",
         ).any { hasScope(state, it) }
         val canReadNotifications = hasScope(state, "messages.read")
+        val canReadBrowserEvidence = hasScope(state, "browser.evidence.read")
         if (!hasNativePermission && !canReadNotifications) {
+            if (canReadBrowserEvidence) {
+                status.text = "Paired. Browser task evidence is available on demand; no background phone access was granted."
+                return
+            }
             status.text = "This pairing has no Android app, browser, or notification permission. Select a permission in Jalora and pair again."
             return
         }
@@ -309,6 +323,65 @@ class MainActivity : Activity() {
             )
         ) {
             startCompanion()
+        }
+    }
+
+    private fun showBrowserEvidence() {
+        val state = try {
+            SecureStore.read(this) ?: error("Pair this Android device first.")
+        } catch (error: Exception) {
+            status.text = error.message
+            return
+        }
+        if (!hasScope(state, "browser.evidence.read")) {
+            status.text = "Browser task sharing is not enabled. Grant browser.evidence.read in Jalora Integrations and pair again."
+            return
+        }
+        status.text = "Loading shared browser task context…"
+        worker.execute {
+            try {
+                val response = CompanionApi.request(
+                    state.getString("api_origin"),
+                    "/api/devices/browser-evidence/target",
+                    token = state.getString("device_token"),
+                )
+                val items = response.optJSONArray("items") ?: JSONArray()
+                val details = (0 until items.length()).joinToString(
+                    separator = "\n\n--------------------------------\n\n",
+                ) { index ->
+                    val item = items.optJSONObject(index) ?: JSONObject()
+                    buildString {
+                        append(item.optString("page_title", item.optString("kind", "Browser evidence")))
+                        append("\nTask: ")
+                        append(item.optString("task_status", "unknown"))
+                        append(" — ")
+                        append(item.optString("task_goal", "No associated task"))
+                        append("\nCaptured: ")
+                        append(item.optString("created_at"))
+                        append("\nSource: ")
+                        append(item.optString("source_url"))
+                        append("\nEvidence: ")
+                        append(item.optString("status"))
+                        val text = item.optString("extracted_text")
+                        if (text.isNotBlank()) {
+                            append("\n\n")
+                            append(text.take(5000))
+                        }
+                    }
+                }.ifBlank { "No browser task evidence has been saved." }
+                runOnUiThread {
+                    status.text = "Loaded ${items.length()} shared browser evidence item(s)."
+                    AlertDialog.Builder(this)
+                        .setTitle("Shared browser task context")
+                        .setMessage(details)
+                        .setPositiveButton("Close", null)
+                        .show()
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    status.text = "Could not load browser task evidence: ${error.message}"
+                }
+            }
         }
     }
 
@@ -455,6 +528,7 @@ class MainActivity : Activity() {
         "android.screen.read" -> "Read visible app content using Android Accessibility"
         "android.screen.control" -> "Click, scroll, and type in apps on this phone"
         "messages.read" -> "Read selected apps' notification content"
+        "browser.evidence.read" -> "Read shared browser task evidence; no website login state"
         else -> scope
     }
 
