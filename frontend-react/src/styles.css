@@ -4639,6 +4639,7 @@ body.light .sidebar .nav-item.active {
     padding: 0 14px;
     gap: 8px;
   }
+  .prompt-backdrop { inset-block-start:62px; }
   .topbar-left {
     min-width: 0;
     gap: 9px;
@@ -4936,7 +4937,7 @@ body.light .sidebar .nav-item.active {
 }
 .prompt-backdrop{
   position:fixed;
-  inset:0;
+  inset:66px 0 0;
   background:rgba(0,0,0,.6);
   display:flex;
   align-items:center;

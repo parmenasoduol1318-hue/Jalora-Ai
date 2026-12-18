@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -56,23 +57,36 @@ def create_app() -> FastAPI:
         from app.tools import registry
 
         warnings = validate_settings(settings)
-        init_db()
+        if settings.auto_migrate or settings.env.lower() == "test":
+            init_db()
+        else:
+            logger.info("Jalora startup migration skipped (JALORA_AUTO_MIGRATE=false)")
 
-        scheduler_service.start_scheduler()
-        # Memory-aware Ollama monitor: refreshes the model/RAM snapshot and
-        # unloads heavy local models when free RAM is running low (skipped in
-        # tests where local Ollama is normally absent).
-        if settings.env.lower() != "test" and settings.ollama_enabled:
-            get_ollama_monitor().start()
         init_tracing(settings)
         startup_warnings.clear()
         startup_warnings.extend(warnings)
         logger.info(
-            "Jalora started | env=%s | tools=%d | scheduler=%s | warnings=%d",
-            settings.env, len(registry.all()),
-            scheduler_service.is_running(), len(warnings),
+            "Jalora process ready | env=%s | tools=%d | warnings=%d",
+            settings.env, len(registry.all()), len(warnings),
         )
+
+        async def start_background_services() -> None:
+            try:
+                # APScheduler uses asyncio.run_in_executor and must be created
+                # in the application's event loop, not in a worker thread.
+                scheduler_service.start_scheduler()
+                if settings.env.lower() != "test" and settings.ollama_enabled:
+                    get_ollama_monitor().start()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Background startup service initialization failed: %s",
+                    type(exc).__name__,
+                )
+
+        background_startup = asyncio.create_task(start_background_services())
         yield
+        if not background_startup.done():
+            background_startup.cancel()
         await get_ollama_monitor().stop()
         scheduler_service.stop_scheduler()
 

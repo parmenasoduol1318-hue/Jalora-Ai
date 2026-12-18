@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -26,6 +27,20 @@ from app.tools import registry
 
 logger = logging.getLogger("jalora")
 router = APIRouter(prefix="/api", tags=["system"])
+_database_health_cache: dict[str, object] = {
+    "status": "unknown",
+    "checked_at": 0.0,
+}
+DATABASE_HEALTH_CACHE_SECONDS = 30.0
+
+
+@router.get("/ping")
+def ping():
+    """Lightweight process reachability endpoint used by frontend boot."""
+    return {
+        "status": "ok",
+        "timestamp": datetime.now(timezone.utc),
+    }
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -35,17 +50,24 @@ def health(
     db: Session = Depends(get_db),
 ):
     settings = get_settings()
-    try:
-        db.execute(text("SELECT 1"))
-        database = "ok"
-    except Exception as exc:  # noqa: BLE001
-        database = f"error: {type(exc).__name__}"
-        response.status_code = 503
-        logger.warning(
-            "API request method=GET path=/api/health status=503 "
-            "detail=database_unavailable exception_type=%s",
-            type(exc).__name__,
-        )
+    now = time.monotonic()
+    cache_age = now - float(_database_health_cache["checked_at"])
+    if cache_age < DATABASE_HEALTH_CACHE_SECONDS:
+        database = str(_database_health_cache["status"])
+    else:
+        try:
+            db.execute(text("SELECT 1"))
+            database = "ok"
+        except Exception as exc:  # noqa: BLE001
+            database = f"error: {type(exc).__name__}"
+            response.status_code = 503
+            logger.warning(
+                "API request method=GET path=/api/health status=503 "
+                "detail=database_unavailable exception_type=%s",
+                type(exc).__name__,
+            )
+        _database_health_cache["status"] = database
+        _database_health_cache["checked_at"] = now
     redis_status = "not_configured"
     if settings.redis_url:
         try:

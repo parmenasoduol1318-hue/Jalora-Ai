@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     jwt_secret: str = DEV_SECRET
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60 * 24
+    auto_migrate: bool = True
 
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     real_estate_moderator_user_ids: str = ""

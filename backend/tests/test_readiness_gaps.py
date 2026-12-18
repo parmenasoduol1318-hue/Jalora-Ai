@@ -11,6 +11,13 @@ from __future__ import annotations
 import httpx
 
 
+def test_lightweight_ping_does_not_require_database(client):
+    response = client.get("/api/ping")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    assert "timestamp" in response.json()
+
+
 # --------------------------------------------------------------------------- #
 # 1.11  invalid / empty / ambiguous prompts at the API boundary                #
 # --------------------------------------------------------------------------- #

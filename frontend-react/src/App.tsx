@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   api, ApiError, getToken, logoutSession, restoreSession, setToken, setUnauthorizedHandler,
 } from "./lib/api";
@@ -6,25 +6,25 @@ import { translator, readStoredLocale, type Locale } from "./lib/i18n";
 import type {
   AppSettings, Conversation, Task, User, ViewName, ThemeName, OllamaRouteEvent,
 } from "./lib/types";
-import { ChatView } from "./views/ChatView";
-import { DashboardView } from "./views/DashboardView";
-import { DiscoverView } from "./views/DiscoverView";
-import { TasksView } from "./views/TasksView";
-import { MemoryView } from "./views/MemoryView";
-import { DocumentsView } from "./views/DocumentsView";
-import { SettingsView } from "./views/SettingsView";
-import { WorkspaceView } from "./views/WorkspaceView";
-import { IntegrationsView } from "./views/IntegrationsView";
-import { RecentsView } from "./views/RecentsView";
-import { SchedulesView } from "./views/SchedulesView";
-import { CalendarView } from "./views/CalendarView";
-import { CreativeStudioView } from "./views/CreativeStudioView";
-import { PeopleView } from "./views/PeopleView";
-import { RealEstateView } from "./views/RealEstateView";
-import { OrganizationsView } from "./views/OrganizationsView";
-import { BillingView } from "./views/BillingView";
-import { DevicesView } from "./views/DevicesView";
-import { IdeaProjectsView } from "./views/IdeaProjectsView";
+const ChatView = lazy(() => import("./views/ChatView").then((module) => ({ default: module.ChatView })));
+const DashboardView = lazy(() => import("./views/DashboardView").then((module) => ({ default: module.DashboardView })));
+const DiscoverView = lazy(() => import("./views/DiscoverView").then((module) => ({ default: module.DiscoverView })));
+const TasksView = lazy(() => import("./views/TasksView").then((module) => ({ default: module.TasksView })));
+const MemoryView = lazy(() => import("./views/MemoryView").then((module) => ({ default: module.MemoryView })));
+const DocumentsView = lazy(() => import("./views/DocumentsView").then((module) => ({ default: module.DocumentsView })));
+const SettingsView = lazy(() => import("./views/SettingsView").then((module) => ({ default: module.SettingsView })));
+const WorkspaceView = lazy(() => import("./views/WorkspaceView").then((module) => ({ default: module.WorkspaceView })));
+const IntegrationsView = lazy(() => import("./views/IntegrationsView").then((module) => ({ default: module.IntegrationsView })));
+const RecentsView = lazy(() => import("./views/RecentsView").then((module) => ({ default: module.RecentsView })));
+const SchedulesView = lazy(() => import("./views/SchedulesView").then((module) => ({ default: module.SchedulesView })));
+const CalendarView = lazy(() => import("./views/CalendarView").then((module) => ({ default: module.CalendarView })));
+const CreativeStudioView = lazy(() => import("./views/CreativeStudioView").then((module) => ({ default: module.CreativeStudioView })));
+const PeopleView = lazy(() => import("./views/PeopleView").then((module) => ({ default: module.PeopleView })));
+const RealEstateView = lazy(() => import("./views/RealEstateView").then((module) => ({ default: module.RealEstateView })));
+const OrganizationsView = lazy(() => import("./views/OrganizationsView").then((module) => ({ default: module.OrganizationsView })));
+const BillingView = lazy(() => import("./views/BillingView").then((module) => ({ default: module.BillingView })));
+const DevicesView = lazy(() => import("./views/DevicesView").then((module) => ({ default: module.DevicesView })));
+const IdeaProjectsView = lazy(() => import("./views/IdeaProjectsView").then((module) => ({ default: module.IdeaProjectsView })));
 import { NotificationBell } from "./components/NotificationBell";
 import { RightSidebar } from "./components/RightSidebar";
 import { navIcons } from "./components/SidebarIcons";
@@ -330,9 +330,16 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        if (!getToken() && !(await restoreSession())) return;
-        const me = await api<User>("/api/auth/me");
-        if (!cancelled) setUser(me);
+        if (getToken()) {
+          // authenticatedFetch refreshes an expired access token in-place,
+          // avoiding a separate restore round trip before /me.
+          const me = await api<User>("/api/auth/me");
+          if (!cancelled) setUser(me);
+        } else {
+          if (!(await restoreSession())) return;
+          const me = await api<User>("/api/auth/me");
+          if (!cancelled) setUser(me);
+        }
       } catch (err) {
         if (!cancelled) {
           setAuthRestoreError(
@@ -354,7 +361,7 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const r = await fetch("/api/health", { cache: "no-store" });
+        const r = await fetch("/api/ping", { cache: "no-store" });
         const health = await r.json().catch(() => null) as
           | { status?: unknown }
           | null;
@@ -937,6 +944,13 @@ export default function App() {
         </header>
 
         <div className={`content view-${view}`}>
+        <Suspense
+          fallback={
+            <section aria-label="Loading page" style={{ minHeight: 180, display: "grid", placeItems: "center", color: "var(--text-dim)" }}>
+              Loading…
+            </section>
+          }
+        >
         {view === "chat" && (
           <ChatView
             key={`chat:${chatKey}:${chatReset}`}
@@ -1049,6 +1063,7 @@ export default function App() {
           <SettingsView t={t} locale={locale} onLocale={changeLocale} onToast={toast} theme={theme} toggleTheme={toggleTheme} />
         )}
         {view === "creative" && <CreativeStudioView toast={toast} />}
+        </Suspense>
       </div>
       </main>
 
