@@ -157,7 +157,7 @@ class FactVerifier:
         # Default mock response
         return VerificationResult(
             claim=claim,
-            verified=True,  # Mock verifies by default for testing
+            verified=False,
             confidence=0.70,
             evidence=[
                 EvidenceSource(
@@ -169,9 +169,9 @@ class FactVerifier:
                 )
             ],
             method=VerificationMethod.MOCK,
-            summary="Unable to verify definitively; mock response provided",
+            summary="Not verified: this offline provider has no source evidence.",
             key_facts=["Claim processed in offline mode"],
-            claim_categories=["general"]
+            claim_categories=["general", "needs_verification"]
         )
     
     def _verify_web_search(self, claim: str) -> VerificationResult | None:
@@ -203,7 +203,7 @@ class FactVerifier:
             
             return VerificationResult(
                 claim=claim,
-                verified=True,
+                verified=len(evidence) >= 2,
                 confidence=min(0.8 + len(evidence) * 0.05, 0.95),
                 evidence=evidence,
                 method=VerificationMethod.WEB_SEARCH,
@@ -248,11 +248,11 @@ class FactVerifier:
         
         return VerificationResult(
             claim=claim,
-            verified=True,
+            verified=False,
             confidence=0.50,
             method=VerificationMethod.REASONING,
-            summary="Claim verified by basic reasoning",
-            claim_categories=["general"]
+            summary="Reasoning alone does not confirm factual claims",
+            claim_categories=["general", "needs_verification"]
         )
     
     def _aggregate_results(self, claim: str, results: list[VerificationResult]) -> VerificationResult:

@@ -6,6 +6,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -14,6 +17,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 
 class DeviceCompanionService : Service() {
     private val running = AtomicBoolean(false)
@@ -196,6 +202,7 @@ class DeviceCompanionService : Service() {
                 if (!running.get()) return
                 failures = 0
                 updateHeartbeatStatus("active", heartbeatSucceeded = true)
+                reportLastKnownLocationIfAuthorized(state)
             } catch (error: InterruptedException) {
                 if (!running.get()) return
             } catch (error: Exception) {
@@ -217,6 +224,64 @@ class DeviceCompanionService : Service() {
             } catch (error: InterruptedException) {
                 if (!running.get()) return
             }
+        }
+    }
+
+    private fun reportLastKnownLocationIfAuthorized(state: JSONObject) {
+        val scopes = state.optJSONArray("scopes") ?: return
+        var authorized = false
+        for (index in 0 until scopes.length()) {
+            if (scopes.optString(index) == "location.report") {
+                authorized = true
+                break
+            }
+        }
+        if (!authorized) return
+
+        val fineGranted = checkSelfPermission(
+            android.Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        val coarseGranted = checkSelfPermission(
+            android.Manifest.permission.ACCESS_COARSE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!fineGranted && !coarseGranted) return
+
+        val manager = getSystemService(LOCATION_SERVICE) as? LocationManager ?: return
+        val providers = manager.getProviders(true)
+        var location: Location? = null
+        for (provider in providers) {
+            val candidate = try {
+                manager.getLastKnownLocation(provider)
+            } catch (_: SecurityException) {
+                null
+            } catch (_: Exception) {
+                null
+            }
+            if (candidate != null && (location == null || candidate.time > location!!.time)) {
+                location = candidate
+            }
+        }
+        if (location == null || location!!.time <= 0L) return
+
+        val capturedAt = DateTimeFormatter.ISO_INSTANT.format(
+            Instant.ofEpochMilli(location!!.time).atOffset(ZoneOffset.UTC),
+        )
+        val body = JSONObject()
+            .put("latitude", location!!.latitude)
+            .put("longitude", location!!.longitude)
+            .put("accuracy_m", location!!.accuracy.toDouble())
+            .put("captured_at", capturedAt)
+
+        try {
+            CompanionApi.request(
+                state.getString("api_origin"),
+                "/api/devices/location/report",
+                "POST",
+                token = state.getString("device_token"),
+                body = body,
+            )
+        } catch (error: Exception) {
+            Log.w(TAG, "Location report failed (${error.javaClass.simpleName}).")
         }
     }
 

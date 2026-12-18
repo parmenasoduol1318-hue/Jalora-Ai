@@ -25,6 +25,29 @@ const OrganizationsView = lazy(() => import("./views/OrganizationsView").then((m
 const BillingView = lazy(() => import("./views/BillingView").then((module) => ({ default: module.BillingView })));
 const DevicesView = lazy(() => import("./views/DevicesView").then((module) => ({ default: module.DevicesView })));
 const IdeaProjectsView = lazy(() => import("./views/IdeaProjectsView").then((module) => ({ default: module.IdeaProjectsView })));
+
+const VIEW_PREFETCHERS: Partial<Record<ViewName, () => Promise<unknown>>> = {
+  dashboard: () => import("./views/DashboardView"),
+  discover: () => import("./views/DiscoverView"),
+  tasks: () => import("./views/TasksView"),
+  memory: () => import("./views/MemoryView"),
+  documents: () => import("./views/DocumentsView"),
+  settings: () => import("./views/SettingsView"),
+  workspace: () => import("./views/WorkspaceView"),
+  integrations: () => import("./views/IntegrationsView"),
+  schedules: () => import("./views/SchedulesView"),
+  calendar: () => import("./views/CalendarView"),
+  creative: () => import("./views/CreativeStudioView"),
+  people: () => import("./views/PeopleView"),
+  realEstate: () => import("./views/RealEstateView"),
+  organizations: () => import("./views/OrganizationsView"),
+  billing: () => import("./views/BillingView"),
+  devices: () => import("./views/DevicesView"),
+  ideaProjects: () => import("./views/IdeaProjectsView"),
+  chat: () => import("./views/ChatView"),
+  recents: () => import("./views/RecentsView"),
+  history: () => import("./views/RecentsView"),
+};
 import { NotificationBell } from "./components/NotificationBell";
 import { RightSidebar } from "./components/RightSidebar";
 import { navIcons } from "./components/SidebarIcons";
@@ -353,6 +376,27 @@ export default function App() {
       }
     })();
     return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    const prefetch = () => {
+      const priorities: ViewName[] = [
+        "chat",
+        "dashboard",
+        "tasks",
+        "discover",
+        "settings",
+        "realEstate",
+      ];
+      priorities.forEach((target, index) => {
+        window.setTimeout(() => {
+          if (!window.navigator?.onLine) return;
+          void VIEW_PREFETCHERS[target]?.();
+        }, 120 * (index + 1));
+      });
+    };
+    const handle = window.setTimeout(prefetch, 500);
+    return () => window.clearTimeout(handle);
   }, []);
 
   // Backend reachability probe: surface a banner + toast when the API is
@@ -725,6 +769,12 @@ export default function App() {
                     ...(v !== "chat" ? { activeIdeaProjectId: null } : {}),
                   });
                   setNavOpen(false);
+                }}
+                onPointerEnter={() => {
+                  void VIEW_PREFETCHERS[v]?.();
+                }}
+                onFocus={() => {
+                  void VIEW_PREFETCHERS[v]?.();
                 }}
               >
                 <Icon className="nav-icon" />

@@ -44,6 +44,35 @@ class MainActivity : Activity() {
         }
         refreshState()
         restoreAuthorizedConnection()
+        requestLocationPermissionIfAuthorized()
+    }
+
+    private fun requestLocationPermissionIfAuthorized() {
+        val state = SecureStore.read(this) ?: return
+        val scopes = state.optJSONArray("scopes") ?: return
+        var locationAuthorized = false
+        for (index in 0 until scopes.length()) {
+            if (scopes.optString(index) == "location.report") {
+                locationAuthorized = true
+                break
+            }
+        }
+        if (!locationAuthorized) return
+        val permissions = mutableListOf<String>()
+        if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            permissions.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (Build.VERSION.SDK_INT >= 33
+            && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            permissions.add(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (permissions.isNotEmpty()) {
+            requestPermissions(permissions.toTypedArray(), 1042)
+        }
     }
 
     override fun onStop() {

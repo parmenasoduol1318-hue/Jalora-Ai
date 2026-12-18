@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:
     from ddgs import DDGS
 
-SEARCH_CACHE_TTL_SECONDS = 60.0
+SEARCH_CACHE_TTL_SECONDS = 300.0
 _SEARCH_CACHE_MAX_ENTRIES = 64
 _DDGS_TEXT_BACKENDS = ("auto", "bing", "yahoo", "duckduckgo", "brave", "google")
 _TRANSIENT_RETRIES = 1

@@ -408,6 +408,12 @@ from app.tools.routing import (
 
 logger = logging.getLogger("jalora.chat")
 WEB_PREFLIGHT_PAGE_TEXT_CHARS = 10000
+WEB_PREFLIGHT_CACHE_SECONDS = 300.0
+_WEB_PREFLIGHT_CACHE: dict[
+    str,
+    tuple[float, list[dict[str, Any]], str | None],
+] = {}
+_WEB_PREFLIGHT_CACHE_MAX_ENTRIES = 64
 
 
 def _format_public_profile_evidence(subject: str, sources: list[dict[str, Any]]) -> str:
@@ -770,11 +776,28 @@ async def _web_search_preflight(
     query: str,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Search and open evidence before a quick factual answer is generated."""
+    import time
+    from app.config import get_settings
+
+    cache_key = " ".join(str(query).split()).casefold()
+    now = time.monotonic()
+    cache_enabled = get_settings().env.lower() != "test"
+    if cache_enabled:
+        cached = _WEB_PREFLIGHT_CACHE.get(cache_key)
+        if cached is not None:
+            checked_at, sources, error = cached
+            if now - checked_at <= WEB_PREFLIGHT_CACHE_SECONDS:
+                return [dict(source) for source in sources], error
+            _WEB_PREFLIGHT_CACHE.pop(cache_key, None)
+
     from app.tools.web import open_url, search_web
 
     result = await search_web(query, max_results=5)
     if not result.success:
-        return [], result.message
+        answer = ([], result.message)
+        if cache_enabled:
+            _WEB_PREFLIGHT_CACHE[cache_key] = (now, answer[0], answer[1])
+        return answer
 
     raw_results = result.data.get("results", [])
     sources = [
@@ -787,9 +810,16 @@ async def _web_search_preflight(
         for item in raw_results
         if isinstance(item, dict) and item.get("url")
     ]
-    page_candidates = [source for source in sources if source["url"]]
+    page_candidates = [source for source in sources if source["url"]][:3]
+
+    async def open_candidate(source: dict[str, Any]) -> Any:
+        try:
+            return await asyncio.wait_for(open_url(source["url"]), timeout=8.0)
+        except asyncio.TimeoutError:
+            return asyncio.TimeoutError()
+
     pages = await asyncio.gather(
-        *(open_url(source["url"]) for source in page_candidates),
+        *(open_candidate(source) for source in page_candidates),
         return_exceptions=True,
     )
     for source, page in zip(page_candidates, pages):
@@ -811,6 +841,15 @@ async def _web_search_preflight(
             :WEB_PREFLIGHT_PAGE_TEXT_CHARS
         ]
         source["source_type"] = "page"
+    if cache_enabled:
+        _WEB_PREFLIGHT_CACHE[cache_key] = (now, [dict(source) for source in sources], None)
+        if len(_WEB_PREFLIGHT_CACHE) > _WEB_PREFLIGHT_CACHE_MAX_ENTRIES:
+            oldest = sorted(
+                _WEB_PREFLIGHT_CACHE,
+                key=lambda key: _WEB_PREFLIGHT_CACHE[key][0],
+            )
+            for stale_key in oldest[: len(oldest) - _WEB_PREFLIGHT_CACHE_MAX_ENTRIES]:
+                _WEB_PREFLIGHT_CACHE.pop(stale_key, None)
     return sources, None
 
 
@@ -2126,6 +2165,67 @@ async def execute_chat(
                 emitter.emit("token", {"text": _reply})
                 emitter.emit("done", outcome.as_response())
                 return outcome
+
+            # Compute-first scientific reasoning: constants, dimensional
+            # physics and chemistry are solved locally before a model is used.
+            if not coding:
+                from app.services import chemistry_engine as _chemistry_engine
+                from app.services import physics_engine as _physics_engine
+
+                _physics_result = _physics_engine.solve(request_message)
+                _chemistry_result = _chemistry_engine.solve(request_message)
+                _scientific_result = _physics_result or _chemistry_result
+                if _scientific_result is not None and _scientific_result.ok:
+                    _reply = _math_engine.format_reply(_scientific_result)
+                    _task, _run = _create_task_run(
+                        db,
+                        user_id=user_id,
+                        conversation_id=conv.id,
+                        goal=request_message,
+                        model="scientific-engine",
+                        trigger_kind=trigger_kind,
+                        trigger_key=trigger_key,
+                        trigger_data=trigger_data,
+                        idea_project_id=idea_project_id,
+                    )
+                    _ai = AIMessage(content=_reply, id=str(uuid.uuid4()))
+                    db.add(Message(
+                        conversation_id=conv.id,
+                        role="assistant",
+                        content=_reply,
+                        meta={"lc": message_to_dict(_ai), "run_id": _run.id},
+                    ))
+                    _run.status = "completed"
+                    _run.updated_at = _utcnow()
+                    _finalize_task(db, task_id=_task.id, status="completed", reply=_reply)
+                    conv.updated_at = _utcnow()
+                    db.commit()
+                    emitter.emit("meta", {
+                        "conversation_id": conv.id,
+                        "run_id": _run.id,
+                        "task_id": _task.id,
+                        "model": "scientific-engine",
+                        "route_reason": "science-direct",
+                    })
+                    outcome = ChatOutcome(
+                        status="completed",
+                        conversation_id=conv.id,
+                        run_id=_run.id,
+                        task_id=_task.id,
+                        reply=_reply,
+                        sources=[],
+                        model="scientific-engine",
+                        usage={},
+                        approval=None,
+                        intent="science",
+                        plan=[],
+                        artifacts=[],
+                        citations=[],
+                        diagrams=[],
+                    )
+                    emitter.emit("token", {"text": _reply})
+                    emitter.emit("done", outcome.as_response())
+                    return outcome
 
             # Math fast-path (spec §math): only bare expressions/equations are
             # passed to SymPy; narrative word problems fall through to agents.
