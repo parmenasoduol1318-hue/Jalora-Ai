@@ -3873,6 +3873,14 @@ body[data-theme="light"] {
   border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
   color: var(--accent);
 }
+.top-icon:disabled {
+  opacity: .42;
+  cursor: not-allowed;
+}
+.top-icon:disabled:hover {
+  border-color: var(--border);
+  color: var(--text-dim);
+}
 .top-new-chat {
   font-size: 25px;
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { api } from "../lib/api";
+import { registerBackHandler } from "../lib/backNavigation";
 import { resolveTimeZone } from "../lib/timezone";
 import { ProviderLogo } from "../components/ProviderLogos";
 import type { CalendarEventT, IntegrationItem, ProviderCard } from "../lib/types";
@@ -68,6 +69,12 @@ export function CalendarView({
   const [attendees, setAttendees] = useState("");
   const [timeZone, setTimeZone] = useState("Africa/Nairobi");
   const displayTimeZone = resolveTimeZone(timeZone);
+
+  useEffect(() => registerBackHandler(() => {
+    if (!showNew) return false;
+    setShowNew(false);
+    return true;
+  }, showNew), [showNew]);
 
   const gridStart = useMemo(() => {
     const first = startOfMonth(cursor);

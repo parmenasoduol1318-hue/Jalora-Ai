@@ -29,8 +29,20 @@ import { NotificationBell } from "./components/NotificationBell";
 import { RightSidebar } from "./components/RightSidebar";
 import { navIcons } from "./components/SidebarIcons";
 import { RemoteDeviceCompanion } from "./components/RemoteDeviceCompanion";
+import {
+  hasBackHandler,
+  runBackHandler,
+  subscribeBackNavigation,
+} from "./lib/backNavigation";
 
 type NavIconKey = keyof typeof navIcons;
+type AppNavigationSnapshot = {
+  view: ViewName;
+  active: { id: string; title: string } | null;
+  taskFocusId: string | null;
+  activeIdeaProjectId: string | null;
+  ideaProjectFocusId: string | null;
+};
 
 const NAV: { view: ViewName; icon: NavIconKey; key: string }[] = [
   { view: "chat", icon: "chat", key: "chatNav" },
@@ -66,6 +78,8 @@ export default function App() {
   const [view, setView] = useState<ViewName>("chat");
   const [taskFocusId, setTaskFocusId] = useState<string | null>(null);
   const [taskFocusKey, setTaskFocusKey] = useState(0);
+  const [canGoBack, setCanGoBack] = useState(false);
+  const navigationHistory = useRef<AppNavigationSnapshot[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [convError, setConvError] = useState(false);
@@ -111,6 +125,63 @@ export default function App() {
   const toastTimer = useRef<number | null>(null);
   const [backendDown, setBackendDown] = useState(false);
 
+  const navigate = useCallback((next: Partial<AppNavigationSnapshot>) => {
+    const current: AppNavigationSnapshot = {
+      view,
+      active,
+      taskFocusId,
+      activeIdeaProjectId,
+      ideaProjectFocusId,
+    };
+    const target = { ...current, ...next };
+    const changed = target.view !== current.view
+      || target.active?.id !== current.active?.id
+      || target.active?.title !== current.active?.title
+      || target.taskFocusId !== current.taskFocusId
+      || target.activeIdeaProjectId !== current.activeIdeaProjectId
+      || target.ideaProjectFocusId !== current.ideaProjectFocusId;
+    if (!changed) return;
+
+    navigationHistory.current.push(current);
+    setCanGoBack(true);
+    setView(target.view);
+    setActive(target.active);
+    setTaskFocusId(target.taskFocusId);
+    setActiveIdeaProjectId(target.activeIdeaProjectId);
+    setIdeaProjectFocusId(target.ideaProjectFocusId);
+    if (target.view === "tasks") setTaskFocusKey((key) => key + 1);
+  }, [active, activeIdeaProjectId, ideaProjectFocusId, taskFocusId, view]);
+
+  const goBack = useCallback(() => {
+    if (runBackHandler()) return;
+    const previous = navigationHistory.current.pop();
+    if (!previous) {
+      setCanGoBack(hasBackHandler());
+      return;
+    }
+    setCanGoBack(
+      navigationHistory.current.length > 0 || hasBackHandler(),
+    );
+    setView(previous.view);
+    setActive(previous.active);
+    setTaskFocusId(previous.taskFocusId);
+    setActiveIdeaProjectId(previous.activeIdeaProjectId);
+    setIdeaProjectFocusId(previous.ideaProjectFocusId);
+    if (previous.view === "tasks") setTaskFocusKey((key) => key + 1);
+    setNavOpen(false);
+  }, []);
+
+  useEffect(() => {
+    const syncBackAvailability = () => {
+      setCanGoBack(
+        navigationHistory.current.length > 0 || hasBackHandler(),
+      );
+    };
+    const unsubscribe = subscribeBackNavigation(syncBackAvailability);
+    syncBackAvailability();
+    return unsubscribe;
+  }, []);
+
   const toast = useCallback((text: string, error = false) => {
     setToastMsg({ text, error });
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
@@ -118,9 +189,15 @@ export default function App() {
   }, []);
 
   const clearSessionState = useCallback(() => {
+    navigationHistory.current = [];
+    setCanGoBack(false);
     setUser(null);
     setConversations([]);
     setActive(null);
+    setView("chat");
+    setTaskFocusId(null);
+    setActiveIdeaProjectId(null);
+    setIdeaProjectFocusId(null);
     setNavOpen(false);
   }, []);
 
@@ -316,17 +393,17 @@ export default function App() {
       } else {
         toast(t("gmailConnectError"), true);
       }
-      setView("integrations");
+      navigate({ view: "integrations" });
     } else if (integration === "connected") {
       const label = provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : "";
       toast(`${label} ${t("integrationConnected")}`.trim());
-      setView(provider === "calendar" ? "calendar" : "integrations");
+      navigate({ view: provider === "calendar" ? "calendar" : "integrations" });
     } else {
       toast(t("integrationConnectError"), true);
-      setView("integrations");
+      navigate({ view: "integrations" });
     }
     window.history.replaceState({}, "", window.location.pathname);
-  }, [booted, t, toast]);
+  }, [booted, navigate, t, toast]);
 
   const loadConversations = useCallback(async () => {
     try {
@@ -414,27 +491,32 @@ export default function App() {
   };
 
   const openConversation = (c: Conversation) => {
-    setActive({ id: c.id, title: c.title });
-    setActiveIdeaProjectId(null);
+    navigate({
+      view: "chat",
+      active: { id: c.id, title: c.title },
+      activeIdeaProjectId: null,
+    });
     setChatKey((k) => k + 1); // fresh ChatView for the selected conversation
-    setView("chat");
     setNavOpen(false);
   };
 
   const openConversationById = (id: string) => {
     const conversation = conversations.find((item) => item.id === id);
-    setActive({ id, title: conversation?.title || t("newChat") });
-    setActiveIdeaProjectId(null);
+    navigate({
+      view: "chat",
+      active: { id, title: conversation?.title || t("newChat") },
+      activeIdeaProjectId: null,
+    });
     setChatKey((key) => key + 1);
-    setView("chat");
     setNavOpen(false);
   };
 
   const focusTask = (taskId: string) => {
-    setTaskFocusId(taskId);
-    setTaskFocusKey((key) => key + 1);
-    setActiveIdeaProjectId(null);
-    setView("tasks");
+    navigate({
+      view: "tasks",
+      taskFocusId: taskId,
+      activeIdeaProjectId: null,
+    });
     setNavOpen(false);
   };
 
@@ -471,9 +553,11 @@ export default function App() {
       return;
     }
     if (notification.link?.startsWith("idea-project:")) {
-      setActiveIdeaProjectId(null);
-      setIdeaProjectFocusId(notification.link.slice("idea-project:".length));
-      setView("ideaProjects");
+      navigate({
+        view: "ideaProjects",
+        activeIdeaProjectId: null,
+        ideaProjectFocusId: notification.link.slice("idea-project:".length),
+      });
       setNavOpen(false);
       return;
     }
@@ -481,45 +565,53 @@ export default function App() {
   };
 
   const newChat = () => {
-    setActive(null);
-    setActiveIdeaProjectId(null);
+    navigate({
+      view: "chat",
+      active: null,
+      activeIdeaProjectId: null,
+    });
     setInitialPrompt(null);
     setChatReset((n) => n + 1);
     setInitialChatMode("chat");
-    setView("chat");
     setNavOpen(false);
   };
 
   const startAgentTask = (prompt: string) => {
-    setActive(null);
-    setActiveIdeaProjectId(null);
+    navigate({
+      view: "chat",
+      active: null,
+      activeIdeaProjectId: null,
+    });
     setInitialPrompt(prompt);
     setInitialChatMode("agent");
     setChatKey((key) => key + 1);
-    setView("chat");
     setNavOpen(false);
   };
 
   const startIdeaProjectWork = (projectId: string, prompt: string) => {
-    setActive(null);
-    setActiveIdeaProjectId(projectId);
+    navigate({
+      view: "chat",
+      active: null,
+      activeIdeaProjectId: projectId,
+    });
     setInitialPrompt(prompt);
     setInitialChatMode("agent");
     setChatKey((key) => key + 1);
-    setView("chat");
     setNavOpen(false);
   };
 
   const requestIdeaProjectCreation = () => {
     setCreateIdeaProjectRequested(true);
-    setView("ideaProjects");
+    navigate({ view: "ideaProjects" });
     setNavOpen(false);
   };
 
   const openIdeaProject = (projectId: string) => {
-    setActiveIdeaProjectId(null);
-    setIdeaProjectFocusId(projectId);
-    setView("ideaProjects");
+    navigate({
+      view: "ideaProjects",
+      activeIdeaProjectId: null,
+      ideaProjectFocusId: projectId,
+    });
     setNavOpen(false);
   };
 
@@ -621,8 +713,10 @@ export default function App() {
                 aria-label={t(i18nKey)}
                 aria-current={view === v ? "page" : undefined}
                 onClick={() => {
-                  if (v !== "chat") setActiveIdeaProjectId(null);
-                  setView(v);
+                  navigate({
+                    view: v,
+                    ...(v !== "chat" ? { activeIdeaProjectId: null } : {}),
+                  });
                   setNavOpen(false);
                 }}
               >
@@ -675,6 +769,19 @@ export default function App() {
         <header className="topbar">
           <div className="topbar-left">
             <button
+              type="button"
+              className="top-icon top-back"
+              aria-label="Back to previous page"
+              title="Back to previous page"
+              disabled={!canGoBack}
+              onClick={goBack}
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M19 12H5" />
+                <path d="m12 19-7-7 7-7" />
+              </svg>
+            </button>
+            <button
               className="nav-toggle mobile-menu"
               ref={menuButtonRef}
               aria-label={t("menu")}
@@ -720,7 +827,7 @@ export default function App() {
                   if (firstConversation) openConversation(firstConversation);
                   else if (firstTask) focusTask(firstTask.id);
                   else if (firstView) {
-                    setView(firstView.view);
+                    navigate({ view: firstView.view });
                     setNavOpen(false);
                   }
                   setGlobalSearchOpen(false);
@@ -745,7 +852,7 @@ export default function App() {
                           aria-selected="false"
                           key={destination}
                           onClick={() => {
-                            setView(destination);
+                            navigate({ view: destination });
                             setNavOpen(false);
                             setGlobalSearchQuery("");
                             setGlobalSearchOpen(false);

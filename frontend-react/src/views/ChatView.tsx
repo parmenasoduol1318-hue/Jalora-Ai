@@ -4,6 +4,7 @@ import {
   uploadDocument, uploadEmailAttachment, uploadMedia, mediaUrl,
 } from "../lib/api";
 import { errorMessage, friendlyError } from "../lib/errors";
+import { registerBackHandler } from "../lib/backNavigation";
 import { resolveTimeZone } from "../lib/timezone";
 import { toolDetailText } from "../lib/toolDetail";
 import type {
@@ -457,6 +458,12 @@ export function ChatView({
   /* Selecting a home shortcut chooses a default intent; the user's own
      message remains the request sent to the backend. */
   const [showMoreActions, setShowMoreActions] = useState(false);
+
+  useEffect(() => registerBackHandler(() => {
+    if (!showMoreActions) return false;
+    setShowMoreActions(false);
+    return true;
+  }, showMoreActions), [showMoreActions]);
   const [promptAction, setPromptAction] = useState<QuickActionDef | null>(null);
 
   /* The selected intent is only a fallback: the backend's classifier takes

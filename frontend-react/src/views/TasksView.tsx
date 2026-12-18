@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, transcribeAudio, uploadEmailAttachment } from "../lib/api";
 import { errorMessage, friendlyError } from "../lib/errors";
+import { registerBackHandler } from "../lib/backNavigation";
 import type { Call, ChatResponse, OutreachQueueEntry, Task } from "../lib/types";
 import { TaskExecutionDetails } from "../components/TaskExecutionDetails";
 import {
@@ -63,6 +64,12 @@ export function TasksView({
   const recognizerRef = useRef<SpeechRecognitionLike | null>(null);
   const recorderRef = useRef<ClipRecorder | null>(null);
   const lastFocusedTaskKey = useRef<number | null>(null);
+
+  useEffect(() => registerBackHandler(() => {
+    if (!detailsTaskId) return false;
+    setDetailsTaskId(null);
+    return true;
+  }, Boolean(detailsTaskId)), [detailsTaskId]);
 
   const load = useCallback(async () => {
     try {

@@ -143,8 +143,15 @@ def _dedupe_results(results: list[SearchResult]) -> list[SearchResult]:
     return list(seen.values())
 
 
-async def _duckduckgo(query: str, max_results: int) -> list[SearchResult]:
-    def _run() -> list[dict]:
+async def _duckduckgo(
+    query: str,
+    max_results: int,
+    *,
+    region: str | None = None,
+) -> list[SearchResult]:
+    region = region or "wt-wt"
+
+    def _run(search_region: str) -> list[dict]:
         ddgs = _get_ddgs()
         last_exc: Exception | None = None
         for backend in _DDGS_TEXT_BACKENDS:
@@ -153,7 +160,7 @@ async def _duckduckgo(query: str, max_results: int) -> list[SearchResult]:
                     query,
                     max_results=max_results,
                     backend=backend,
-                    region="wt-wt",
+                    region=search_region,
                 ))
             except Exception as exc:  # noqa: BLE001 — try another public backend
                 last_exc = exc
@@ -164,7 +171,19 @@ async def _duckduckgo(query: str, max_results: int) -> list[SearchResult]:
             raise last_exc
         return []
 
-    results = await asyncio.to_thread(_run)
+    try:
+        results = await asyncio.to_thread(_run, region)
+    except Exception:
+        if region == "wt-wt":
+            raise
+        _logger.info(
+            "regional property search failed; retrying worldwide",
+            exc_info=True,
+        )
+        results = await asyncio.to_thread(_run, "wt-wt")
+    else:
+        if not results and region != "wt-wt":
+            results = await asyncio.to_thread(_run, "wt-wt")
     cleaned = [
         SearchResult(
             title=_clean_snippet(r.get("title", "")),
@@ -256,10 +275,13 @@ def resolve_provider(name: str | None) -> ProviderFn:
 
 # --- small TTL cache for exact repeat lookups -------------------------------
 
-_CACHE: dict[tuple[str, str, int], tuple[float, tuple[SearchResult, ...]]] = {}
+_CACHE: dict[
+    tuple[str, str, int, str],
+    tuple[float, tuple[SearchResult, ...]],
+] = {}
 
 
-def _cache_get(key: tuple[str, str, int]) -> list[SearchResult] | None:
+def _cache_get(key: tuple[str, str, int, str]) -> list[SearchResult] | None:
     entry = _CACHE.get(key)
     if entry is None:
         return None
@@ -270,7 +292,9 @@ def _cache_get(key: tuple[str, str, int]) -> list[SearchResult] | None:
     return [SearchResult(r.title, r.url, r.snippet) for r in results]
 
 
-def _cache_set(key: tuple[str, str, int], results: list[SearchResult]) -> None:
+def _cache_set(
+    key: tuple[str, str, int, str], results: list[SearchResult],
+) -> None:
     _CACHE[key] = (time.monotonic(), tuple(results))
     if len(_CACHE) > _SEARCH_CACHE_MAX_ENTRIES:
         for stale in list(_CACHE)[: _SEARCH_CACHE_MAX_ENTRIES // 2]:
@@ -297,11 +321,24 @@ def _provider_semaphore() -> asyncio.Semaphore:
         return semaphore
 
 
-async def search(query: str, max_results: int = 5,
-                 provider: str | None = None) -> list[SearchResult]:
+async def search(
+    query: str,
+    max_results: int = 5,
+    provider: str | None = None,
+    *,
+    region: str | None = None,
+) -> list[SearchResult]:
     if not query or not query.strip():
         return []
     max_results = max(1, min(int(max_results), 20))
+    normalized_region = (region or "").strip().lower()
+    if normalized_region and not re.fullmatch(
+        r"[a-z]{2}-[a-z]{2}", normalized_region
+    ):
+        raise SearchError(
+            "INVALID_REGION",
+            "Search region must use a locale such as 'ke-en'.",
+        )
     requested = (provider or "").strip().lower()
     name, fn = _resolve(provider)
     candidates: list[tuple[str, ProviderFn]] = [(name, fn)]
@@ -319,10 +356,15 @@ async def search(query: str, max_results: int = 5,
             if fallback_name == "tavily" and not settings.tavily_api_key:
                 continue
             candidates.append((fallback_name, _PROVIDERS[fallback_name]))
+        if normalized_region and name != "duckduckgo":
+            candidates = [
+                ("duckduckgo", _PROVIDERS["duckduckgo"]),
+                *(candidate for candidate in candidates if candidate[0] != "duckduckgo"),
+            ]
 
     last_error: SearchError | None = None
     for candidate_name, candidate_fn in candidates:
-        key = (candidate_name, query.strip(), max_results)
+        key = (candidate_name, query.strip(), max_results, normalized_region)
         cached = _cache_get(key)
         if cached is not None:
             return cached
@@ -330,7 +372,17 @@ async def search(query: str, max_results: int = 5,
             try:
                 async with _provider_semaphore():
                     results = await asyncio.wait_for(
-                        candidate_fn(query.strip(), max_results),
+                        (
+                            _duckduckgo(
+                                query.strip(),
+                                max_results,
+                                region=normalized_region,
+                            )
+                            if candidate_name == "duckduckgo"
+                            and candidate_fn is _duckduckgo
+                            and normalized_region
+                            else candidate_fn(query.strip(), max_results)
+                        ),
                         timeout=_search_timeout(),
                     )
                 _cache_set(key, results)

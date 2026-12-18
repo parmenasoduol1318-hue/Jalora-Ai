@@ -17,34 +17,58 @@ async function openAuthenticatedApp(page: import('@playwright/test').Page, reque
   await page.locator('#composer').waitFor({ state: 'visible', timeout: 30_000 });
 }
 
-test('consumer can add and switch to owner and landlord workspaces', async ({ page, request }) => {
+test('Real Estate entry requires one role and shows only its relevant dashboard', async ({ page, request }) => {
   test.setTimeout(90_000);
   await openAuthenticatedApp(page, request);
   const authenticatedPage = page;
   await authenticatedPage.getByRole('button', { name: 'Real Estate', exact: true }).click();
-  const workspaceSelect = authenticatedPage.locator(
-    'select[aria-label="Real Estate workspace"]',
-  );
-  await expect(workspaceSelect).toBeVisible({ timeout: 30_000 });
-  await expect(workspaceSelect.locator('option[value="owner"]'))
-    .toHaveText('Add workspace: Property owner');
-  await workspaceSelect.selectOption('owner');
-  await expect(workspaceSelect).toHaveValue('owner');
+  const roleChooser = authenticatedPage.getByRole('region', {
+    name: 'Choose Real Estate role',
+  });
+  await expect(roleChooser).toBeVisible({ timeout: 30_000 });
   await expect(authenticatedPage.getByRole('navigation', {
     name: 'Real Estate workspace',
-  }).getByRole('button', { name: 'My Listings' })).toBeVisible();
-  await expect(authenticatedPage.getByRole('navigation', {
-    name: 'Real Estate workspace',
-  }).getByRole('button', { name: 'Property Management' })).toBeVisible();
+  })).toHaveCount(0);
 
-  await workspaceSelect.selectOption('landlord');
-  await expect(workspaceSelect).toHaveValue('landlord');
-  await expect(authenticatedPage.getByRole('navigation', {
+  await roleChooser.getByRole('button', { name: 'Enter as Consumer / property seeker' }).click();
+  let workspaceNavigation = authenticatedPage.getByRole('navigation', {
     name: 'Real Estate workspace',
-  }).getByRole('button', { name: 'Property Management' })).toBeVisible();
+  });
+  await expect(workspaceNavigation.getByRole('button', { name: 'Discover Properties' })).toBeVisible();
+  await expect(workspaceNavigation.getByRole('button', { name: 'My Listings' })).toHaveCount(0);
+
+  await workspaceNavigation.getByRole('button', { name: 'Saved Properties' }).click();
+  await authenticatedPage.getByRole('button', { name: 'Back to previous page' }).click();
+  await expect(workspaceNavigation.getByRole('button', { name: 'Discover Properties' }))
+    .toHaveAttribute('aria-current', 'page');
+
+  await authenticatedPage.getByRole('button', { name: 'Change role' }).click();
+  await roleChooser.getByRole('button', { name: 'Enter as Property owner' }).click();
+  workspaceNavigation = authenticatedPage.getByRole('navigation', {
+    name: 'Real Estate workspace',
+  });
+  await expect(workspaceNavigation.getByRole('button', { name: 'My Listings' })).toBeVisible();
+  await expect(workspaceNavigation.getByRole('button', { name: 'Property Management' })).toBeVisible();
+  await expect(workspaceNavigation.getByRole('button', { name: 'Discover Properties' })).toHaveCount(0);
+
+  await authenticatedPage.getByRole('button', { name: 'Change role' }).click();
+  await roleChooser.getByRole('button', { name: 'Enter as Landlord' }).click();
+  workspaceNavigation = authenticatedPage.getByRole('navigation', {
+    name: 'Real Estate workspace',
+  });
+  await expect(workspaceNavigation.getByRole('button', { name: 'Property Management' })).toBeVisible();
+
+  await authenticatedPage.getByRole('button', { name: 'Change role' }).click();
+  await roleChooser.getByRole('button', { name: 'Enter as Real estate agent' }).click();
+  workspaceNavigation = authenticatedPage.getByRole('navigation', {
+    name: 'Real Estate workspace',
+  });
+  await expect(workspaceNavigation.getByRole('button', { name: 'Leads & CRM' })).toBeVisible();
+  await expect(workspaceNavigation.getByRole('button', { name: 'Property Management' })).toHaveCount(0);
+  await expect(workspaceNavigation.getByRole('button', { name: 'Discover Properties' })).toHaveCount(0);
 });
 
-test('online property search displays public source descriptions and links', async ({ page, request }) => {
+test('online property search displays opened, location-relevant source pages', async ({ page, request }) => {
   await openAuthenticatedApp(page, request);
   const authenticatedPage = page;
   let submittedQuery = '';
@@ -60,6 +84,7 @@ test('online property search displays public source descriptions and links', asy
         success: true,
         query: submittedQuery,
         total: 1,
+        opened_count: 1,
         source: 'public_web_search',
         disclaimer: 'Limited public search results; verify details at the source.',
         results: [{
@@ -67,12 +92,20 @@ test('online property search displays public source descriptions and links', asy
           url: 'https://homes.example/listing/42',
           domain: 'homes.example',
           description: 'Two bedrooms, balcony and parking near Nairobi.',
+          opened: true,
+          page_title: 'Bright two-bedroom apartment in Nairobi',
+          page_excerpt: 'Two bedrooms, balcony and parking near Nairobi, Kenya.',
         }],
       }),
     });
   });
 
   await authenticatedPage.getByRole('button', { name: 'Real Estate', exact: true }).click();
+  await authenticatedPage.getByRole('region', {
+    name: 'Choose Real Estate role',
+  }).getByRole('button', {
+    name: 'Enter as Consumer / property seeker',
+  }).click();
   await authenticatedPage.getByRole('navigation', {
     name: 'Real Estate workspace',
   }).getByRole('button', { name: 'Discover Properties', exact: true }).click();
@@ -87,11 +120,13 @@ test('online property search displays public source descriptions and links', asy
     name: 'Public web property search results',
   });
   await expect(results.getByRole('heading', {
-    name: 'Bright two-bedroom apartment',
+    name: 'Bright two-bedroom apartment in Nairobi',
   })).toBeVisible();
-  await expect(results).toContainText('Two bedrooms, balcony and parking near Nairobi.');
+  await expect(results).toContainText('1 opened and read');
+  await expect(results).toContainText('Website opened; listing content extracted');
+  await expect(results).toContainText('Two bedrooms, balcony and parking near Nairobi, Kenya.');
   await expect(results.getByRole('link', {
-    name: 'View property on homes.example',
+    name: 'Visit source website: homes.example',
   })).toHaveAttribute('href', 'https://homes.example/listing/42');
   await expect(results).toContainText('Limited public search results');
   expect(submittedQuery).toBe('two bedroom apartment near Nairobi');

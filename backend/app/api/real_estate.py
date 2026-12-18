@@ -1,9 +1,11 @@
 """Owner-isolated African real-estate listings and lightweight CRM API."""
 from __future__ import annotations
 
+import asyncio
 import csv
 import hashlib
 import logging
+import re
 import secrets
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
@@ -1544,16 +1546,71 @@ async def search_public_property_pages_get(
     return await _search_public_property_pages(query)
 
 
+_PROPERTY_COUNTRY_NAMES = {
+    "KE": "Kenya",
+    "UG": "Uganda",
+    "RW": "Rwanda",
+    "TZ": "Tanzania",
+    "NG": "Nigeria",
+    "GH": "Ghana",
+    "ZM": "Zambia",
+    "ZW": "Zimbabwe",
+    "ZA": "South Africa",
+    "ET": "Ethiopia",
+    "EG": "Egypt",
+    "MA": "Morocco",
+}
+_PROPERTY_LOCATION_ALIASES = {
+    "mombasa": ("mombasa", "nyali", "bamburi", "kizingo", "likoni"),
+}
+_PROPERTY_PAGE_OPEN_LIMIT = 6
+_PROPERTY_PAGE_OPEN_TIMEOUT_SECONDS = 12
+
+
+def _property_page_matches_location(
+    text: str,
+    *,
+    city: str | None,
+    country_name: str | None,
+) -> bool:
+    lowered = text.casefold()
+    if city:
+        aliases = _PROPERTY_LOCATION_ALIASES.get(city.casefold(), (city,))
+        return any(
+            re.search(rf"(?<!\w){re.escape(alias.casefold())}(?!\w)", lowered)
+            for alias in aliases
+        )
+    if country_name:
+        return country_name.casefold() in lowered
+    return True
+
+
 async def _search_public_property_pages(query: str) -> dict:
     query = " ".join(query.split())
     if not query:
         raise BadRequestError("Enter a property description to search online.", "EMPTY_QUERY")
     from app.services import search_service
+    from app.tools.web import open_url
+
+    interpretation = interpret_property_search(
+        NaturalLanguageSearch(message=query),
+    )
+    filters = interpretation["filters"]
+    city = str(filters.get("city") or "").strip() or None
+    country_code = str(filters.get("country") or "").strip().upper() or None
+    country_name = _PROPERTY_COUNTRY_NAMES.get(country_code or "")
+    search_query = f"property listing real estate {query}"
+    if city and city.casefold() not in query.casefold():
+        search_query += f" {city}"
+    if country_name and country_name.casefold() not in query.casefold():
+        search_query += f" {country_name}"
+    search_region = f"{country_code.lower()}-en" if country_code else None
 
     try:
         matches = await search_service.search(
-            f"property listing real estate {query}",
+            search_query,
             max_results=20,
+            region=search_region,
         )
     except search_service.SearchError as exc:
         logger.warning("public property search failed (%s)", exc.code)
@@ -1562,27 +1619,91 @@ async def _search_public_property_pages(query: str) -> dict:
             "PROPERTY_WEB_SEARCH_UNAVAILABLE",
         ) from exc
 
-    results = []
-    for match in matches:
-        url = _safe_https_url(match.url if isinstance(match.url, str) else None)
+    semaphore = asyncio.Semaphore(_PROPERTY_PAGE_OPEN_LIMIT)
+
+    async def open_match(match) -> dict | None:
+        url = _safe_https_url(
+            match.url if isinstance(match.url, str) else None,
+        )
         if not url:
-            continue
+            return None
+
+        page_title = ""
+        page_text = ""
+        opened = False
+        open_error = None
+        try:
+            async with semaphore:
+                page = await asyncio.wait_for(
+                    open_url(url),
+                    timeout=_PROPERTY_PAGE_OPEN_TIMEOUT_SECONDS,
+                )
+            if page.success:
+                page_title = str(page.data.get("title") or "").strip()[:500]
+                page_text = str(page.data.get("text") or "").strip()
+                opened = bool(page_title or page_text)
+            else:
+                open_error = (
+                    page.error.code if page.error else "PAGE_UNAVAILABLE"
+                )
+        except asyncio.TimeoutError:
+            open_error = "PAGE_OPEN_TIMEOUT"
+        except Exception as exc:  # noqa: BLE001 - report per-source open failures
+            logger.warning(
+                "property source page could not be opened (%s): %s",
+                url,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            open_error = "PAGE_UNAVAILABLE"
+
+        title = match.title.strip()[:500] or "Property search result"
+        snippet = match.snippet.strip()[:4000]
+        location_evidence = (
+            f"{page_title}\n{page_text}"
+            if opened
+            else f"{title}\n{snippet}\n{url}"
+        )
+        if not _property_page_matches_location(
+            location_evidence,
+            city=city,
+            country_name=country_name,
+        ):
+            return None
+
         hostname = (urlsplit(url).hostname or "").lower()
-        results.append({
-            "title": match.title.strip()[:500] or "Property search result",
+        return {
+            "title": title,
             "url": url,
             "domain": hostname.removeprefix("www."),
-            "description": match.snippet.strip()[:4000],
-        })
+            "description": snippet,
+            "opened": opened,
+            "open_error": open_error,
+            "page_title": page_title or None,
+            "page_excerpt": page_text[:1600] if opened else "",
+        }
+
+    results = [
+        result
+        for result in await asyncio.gather(
+            *(open_match(match) for match in matches)
+        )
+        if result is not None
+    ]
     return {
         "success": True,
         "query": query,
+        "location": city,
+        "country": country_name,
         "results": results,
         "total": len(results),
+        "opened_count": sum(result["opened"] for result in results),
         "source": "public_web_search",
         "disclaimer": (
-            "These are a limited set of public search-index results, not every online listing or Jalora listings. "
-            "Details and availability may be outdated; verify them on the source website."
+            "These are publicly indexed property pages matching the requested area, "
+            "not a complete registry of every property owner. Jalora opened each "
+            "returned source where accessible; pages that could not be opened are "
+            "marked. Verify availability, ownership, price, and terms on the source website."
         ),
     }
 

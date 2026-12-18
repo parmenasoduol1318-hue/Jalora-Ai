@@ -4,6 +4,10 @@ import { ProviderLogo } from "../components/ProviderLogos";
 import type { Locale } from "../lib/i18n";
 import type { AppSettings, VoiceSettings, ModelInfo } from "../lib/types";
 import { listVoices } from "../lib/voice";
+import {
+  checkSupabaseConnection,
+  supabaseConfigured,
+} from "../lib/supabase";
 
 type ProviderInfo = {
   model: string;
@@ -72,6 +76,10 @@ export function SettingsView({
   const [mfaEnabled, setMfaEnabled] = useState(false);
   const [mfaProvisionUri, setMfaProvisionUri] = useState("");
   const [mfaCode, setMfaCode] = useState("");
+  const [supabaseStatus, setSupabaseStatus] = useState<
+    "checking" | "connected" | "not_configured" | "error"
+  >(supabaseConfigured ? "checking" : "not_configured");
+  const [supabaseStatusDetail, setSupabaseStatusDetail] = useState("");
 
   /* Which provider is currently being connected via the modal dialog. */
   const [connectProvider, setConnectProvider] = useState<string | null>(null);
@@ -118,6 +126,18 @@ export function SettingsView({
   useEffect(() => {
     load();
     // eslint-disable-next-line react/hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!supabaseConfigured) return;
+    void checkSupabaseConnection().then((result) => {
+      setSupabaseStatus(result.ok ? "connected" : "error");
+      setSupabaseStatusDetail(
+        result.ok
+          ? `Project reachable (HTTP ${result.status ?? "unknown"})`
+          : result.error || `Project returned HTTP ${result.status ?? "unknown"}`,
+      );
+    });
   }, []);
 
   const patchSettings = async (body: Record<string, unknown>, okMsg?: string) => {
@@ -379,6 +399,36 @@ export function SettingsView({
         <div className="settings-main">
         <div className="panel settings-panel">
         <h3 id="settings-providers">{t("providers")}</h3>
+        <div className="provider-row">
+          <div>
+            <div className="name">Supabase</div>
+            <div className="model">
+              {supabaseStatusDetail
+                || (supabaseStatus === "checking"
+                  ? "Checking project connectivity..."
+                  : "Project URL and publishable key are not configured")}
+            </div>
+          </div>
+          <span className={`badge ${supabaseStatus === "connected" ? "ok" : supabaseStatus === "checking" ? "warn" : ""}`}>
+            {supabaseStatus === "connected"
+              ? "Connected"
+              : supabaseStatus === "checking"
+                ? "Checking"
+                : supabaseStatus === "not_configured"
+                  ? "Not configured"
+                  : "Error"}
+          </span>
+          {supabaseConfigured ? (
+            <a
+              className="btn small"
+              href="https://supabase.com/dashboard/project/opvmqqcxgrmjuovluyfd"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open Supabase
+            </a>
+          ) : null}
+        </div>
         <div className="provider-list">
           {Object.entries(providers).map(([name, info]) => (
             <div key={name} className="provider-row">

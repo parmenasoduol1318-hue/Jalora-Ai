@@ -18,6 +18,7 @@ import {
   updateIdeaProject,
   updateIdeaProjectMemberRole,
 } from "../lib/api";
+import { registerBackHandler } from "../lib/backNavigation";
 import type {
   Conversation,
   IdeaProject,
@@ -123,6 +124,23 @@ export function IdeaProjectsView({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const projectLoadVersion = useRef(0);
+
+  useEffect(() => registerBackHandler(() => {
+    if (!draft) return false;
+    const savedProject = projectId
+      ? projects.find((project) => project.id === projectId)
+      : null;
+    const baseline = savedProject ? projectDraft(savedProject) : EMPTY_DRAFT;
+    if (
+      JSON.stringify(draft) !== JSON.stringify(baseline)
+      && !window.confirm("Discard unsaved project changes?")
+    ) {
+      return true;
+    }
+    setProjectId(null);
+    setDraft(null);
+    return true;
+  }, Boolean(draft)), [draft, projectId, projects]);
 
   const loadProjects = useCallback(async () => {
     const version = ++projectLoadVersion.current;

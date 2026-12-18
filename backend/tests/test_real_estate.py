@@ -28,16 +28,20 @@ def test_public_property_search_returns_only_safe_source_links(
 ):
     headers = auth_headers("re-online-property-search@test.com")
     from app.services import search_service
+    from app.tools import web
+    from app.errors import ToolResult
 
     queries = []
+    opened_urls = []
 
-    async def fake_search(query, max_results):
-        queries.append((query, max_results))
+    async def fake_search(query, max_results, *, region=None):
+        queries.append((query, max_results, region))
+        city = "Mombasa" if "Mombasa" in query else "Nairobi"
         return [
             search_service.SearchResult(
                 title="Three-bedroom apartment",
-                url="https://homes.example/listing/123",
-                snippet="Three bedrooms with parking near Nairobi.",
+                url=f"https://homes.example/{city.lower()}/listing/123",
+                snippet=f"Three bedrooms with parking near {city}, Kenya.",
             ),
             search_service.SearchResult(
                 title="Unsafe result",
@@ -47,6 +51,20 @@ def test_public_property_search_returns_only_safe_source_links(
         ]
 
     monkeypatch.setattr(search_service, "search", fake_search)
+
+    async def fake_open_url(url):
+        opened_urls.append(url)
+        city = "Mombasa" if "/mombasa/" in url else "Nairobi"
+        return ToolResult.ok(
+            "Page opened",
+            {
+                "url": url,
+                "title": f"Apartment for rent in {city}",
+                "text": f"Three bedrooms with parking in {city}, Kenya.",
+            },
+        )
+
+    monkeypatch.setattr(web, "open_url", fake_open_url)
     response = client.post(
         "/api/real-estate/discover/web-search",
         headers=headers,
@@ -56,16 +74,24 @@ def test_public_property_search_returns_only_safe_source_links(
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["query"] == "three bedroom apartment near Nairobi"
+    assert body["location"] == "Nairobi"
+    assert body["country"] == "Kenya"
     assert body["total"] == 1
-    assert body["results"][0] == {
-        "title": "Three-bedroom apartment",
-        "url": "https://homes.example/listing/123",
-        "domain": "homes.example",
-        "description": "Three bedrooms with parking near Nairobi.",
-    }
-    assert "not every online listing" in body["disclaimer"]
+    assert body["opened_count"] == 1
+    assert body["results"][0]["title"] == "Three-bedroom apartment"
+    assert body["results"][0]["url"] == "https://homes.example/nairobi/listing/123"
+    assert body["results"][0]["domain"] == "homes.example"
+    assert body["results"][0]["opened"] is True
+    assert body["results"][0]["page_title"] == "Apartment for rent in Nairobi"
+    assert "Three bedrooms" in body["results"][0]["page_excerpt"]
+    assert "not a complete registry" in body["disclaimer"]
+    assert opened_urls == ["https://homes.example/nairobi/listing/123"]
     assert queries == [
-        ("property listing real estate three bedroom apartment near Nairobi", 20),
+        (
+            "property listing real estate three bedroom apartment near Nairobi Kenya",
+            20,
+            "ke-en",
+        ),
     ]
 
     get_response = client.get(
@@ -75,10 +101,112 @@ def test_public_property_search_returns_only_safe_source_links(
     )
     assert get_response.status_code == 200, get_response.text
     assert get_response.json()["total"] == 1
+    assert get_response.json()["results"][0]["opened"] is True
     assert queries[-1] == (
-        "property listing real estate two bedroom apartment in Mombasa",
+        "property listing real estate two bedroom apartment in Mombasa Kenya",
         20,
+        "ke-en",
     )
+
+
+def test_public_property_search_opens_pages_and_excludes_foreign_locations(
+    client, auth_headers, monkeypatch,
+):
+    headers = auth_headers("re-online-property-location@test.com")
+    from app.services import search_service
+    from app.tools import web
+    from app.errors import ToolResult
+
+    observed = {}
+    opened_urls = []
+
+    async def fake_search(query, max_results, *, region=None):
+        observed.update(query=query, max_results=max_results, region=region)
+        return [
+            search_service.SearchResult(
+                title="Nyali two-bedroom house",
+                url="https://coast-homes.example/nyali",
+                snippet="Two-bedroom house in Mombasa.",
+            ),
+            search_service.SearchResult(
+                title="Two-bedroom house in Birmingham",
+                url="https://uk-homes.example/birmingham",
+                snippet="Two-bedroom house available in Birmingham, UK.",
+            ),
+        ]
+
+    async def fake_open_url(url):
+        opened_urls.append(url)
+        if "nyali" in url:
+            title = "Two-bedroom home in Nyali"
+            text = "Available in Nyali, Mombasa, Kenya. Listed by Coast Homes."
+        else:
+            title = "Two-bedroom home in Birmingham"
+            text = "Available in Birmingham, United Kingdom."
+        return ToolResult.ok("Page opened", {"url": url, "title": title, "text": text})
+
+    monkeypatch.setattr(search_service, "search", fake_search)
+    monkeypatch.setattr(web, "open_url", fake_open_url)
+
+    response = client.post(
+        "/api/real-estate/discover/web-search",
+        headers=headers,
+        json={"query": "two-bedroom house in Mombasa"},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert observed == {
+        "query": "property listing real estate two-bedroom house in Mombasa Kenya",
+        "max_results": 20,
+        "region": "ke-en",
+    }
+    assert opened_urls == [
+        "https://coast-homes.example/nyali",
+        "https://uk-homes.example/birmingham",
+    ]
+    assert body["location"] == "Mombasa"
+    assert body["country"] == "Kenya"
+    assert body["total"] == 1
+    assert body["opened_count"] == 1
+    assert body["results"][0]["domain"] == "coast-homes.example"
+    assert body["results"][0]["page_title"] == "Two-bedroom home in Nyali"
+
+
+def test_public_property_search_reports_source_pages_that_cannot_be_opened(
+    client, auth_headers, monkeypatch,
+):
+    headers = auth_headers("re-online-property-unavailable@test.com")
+    from app.services import search_service
+    from app.tools import web
+    from app.errors import ToolResult
+
+    async def fake_search(query, max_results, *, region=None):
+        return [
+            search_service.SearchResult(
+                title="Apartment in Mombasa",
+                url="https://blocked-homes.example/mombasa",
+                snippet="Apartment listing in Mombasa, Kenya.",
+            ),
+        ]
+
+    async def fake_open_url(url):
+        return ToolResult.fail("REMOTE_PAGE_UNAVAILABLE", "The page is unavailable.")
+
+    monkeypatch.setattr(search_service, "search", fake_search)
+    monkeypatch.setattr(web, "open_url", fake_open_url)
+    response = client.post(
+        "/api/real-estate/discover/web-search",
+        headers=headers,
+        json={"query": "apartment in Mombasa"},
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()["results"][0]
+    assert result["opened"] is False
+    assert result["open_error"] == "REMOTE_PAGE_UNAVAILABLE"
+    assert result["page_excerpt"] == ""
+    assert result["description"] == "Apartment listing in Mombasa, Kenya."
 
 
 def _create_published_listing(client, headers, title, price):

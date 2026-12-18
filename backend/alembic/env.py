@@ -71,6 +71,17 @@ def run_migrations_online() -> None:
         )
 
         with context.begin_transaction():
+            if connection.dialect.name == "postgresql":
+                from sqlalchemy import text
+
+                connection.execute(text(
+                    "CREATE TABLE IF NOT EXISTS alembic_version "
+                    "(version_num VARCHAR(255) NOT NULL PRIMARY KEY)"
+                ))
+                connection.execute(text(
+                    "ALTER TABLE alembic_version "
+                    "ALTER COLUMN version_num TYPE VARCHAR(255)"
+                ))
             context.run_migrations()
 
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { api } from "../lib/api";
+import { registerBackHandler } from "../lib/backNavigation";
 import type { ScheduleT } from "../lib/types";
 
 function describe(s: ScheduleT, t: (k: string) => string): string {
@@ -41,6 +42,19 @@ export function SchedulesView({
   const [editReminder, setEditReminder] = useState(false);
   const [reminder, setReminder] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => registerBackHandler(() => {
+    if (showNew) {
+      setShowNew(false);
+      return true;
+    }
+    if (editReminder || editingId) {
+      setEditReminder(false);
+      setEditingId(null);
+      return true;
+    }
+    return false;
+  }, showNew || editReminder || Boolean(editingId)), [editReminder, editingId, showNew]);
 
   const load = useCallback(async () => {
     setLoadError(null);

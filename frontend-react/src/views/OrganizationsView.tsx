@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
+import { registerBackHandler } from "../lib/backNavigation";
 import { ScrollReveal } from "../components/ScrollReveal";
 import { StickyScrollStage } from "../components/StickyScrollStage";
 
@@ -46,6 +47,7 @@ export function OrganizationsView({ onToast }: Props) {
   const [memberRole, setMemberRole] = useState("");
   const [memberTotal, setMemberTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const organizationHistory = useRef<string[]>([]);
 
   const loadMembers = async (organizationId: string) => {
     if (!organizationId) {
@@ -111,6 +113,14 @@ export function OrganizationsView({ onToast }: Props) {
   };
 
   useEffect(() => { void load(); }, []);
+
+  useEffect(() => registerBackHandler(() => {
+    const previousOrganizationId = organizationHistory.current.pop();
+    if (previousOrganizationId === undefined) return false;
+    setSelectedOrganizationId(previousOrganizationId);
+    if (previousOrganizationId) void loadOrganizationDetails(previousOrganizationId);
+    return true;
+  }, organizationHistory.current.length > 0), [loadOrganizationDetails, selectedOrganizationId]);
 
   const createOrganization = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -305,6 +315,9 @@ export function OrganizationsView({ onToast }: Props) {
                     type="button"
                     key={organization.id}
                     onClick={() => {
+                      if (selectedOrganizationId && selectedOrganizationId !== organization.id) {
+                        organizationHistory.current.push(selectedOrganizationId);
+                      }
                       setSelectedOrganizationId(organization.id);
                       void loadOrganizationDetails(organization.id);
                     }}

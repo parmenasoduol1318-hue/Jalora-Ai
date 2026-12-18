@@ -12,6 +12,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, exportProject, uploadWorkspaceFiles } from "../lib/api";
 import { errorMessage, friendlyError } from "../lib/errors";
+import { registerBackHandler } from "../lib/backNavigation";
 import { streamAgent } from "../lib/sse";
 import { toolDetailText } from "../lib/toolDetail";
 import type {
@@ -483,7 +484,7 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
 
   const closeFileTab = (path: string) => {
     if (path === selectedFile && dirty
-        && !window.confirm(t("wsCloseDirtyFileConfirm"))) return;
+        && !window.confirm(t("wsCloseDirtyFileConfirm"))) return false;
     const remaining = openFiles.filter((item) => item !== path);
     setOpenFiles(remaining);
     if (path === selectedFile) {
@@ -494,7 +495,34 @@ export function WorkspaceView({ t, onToast, onOpenRun }: Props) {
         setEditorText("");
       }
     }
+    return true;
   };
+
+  useEffect(() => registerBackHandler(() => {
+    if (githubPanelOpen) {
+      setGithubPanelOpen(false);
+      return true;
+    }
+    if (workspacePalette) {
+      setWorkspacePalette(null);
+      return true;
+    }
+    if (selectedFile) {
+      closeFileTab(selectedFile);
+      return true;
+    }
+    if (leftTab === "changes") {
+      setLeftTab("files");
+      return true;
+    }
+    return false;
+  }, githubPanelOpen || Boolean(workspacePalette) || Boolean(selectedFile) || leftTab === "changes"), [
+    closeFileTab,
+    githubPanelOpen,
+    leftTab,
+    selectedFile,
+    workspacePalette,
+  ]);
 
   const refreshAgentChangedFiles = async (
     paths: string[], pid: string, deletedPaths: string[] = [],

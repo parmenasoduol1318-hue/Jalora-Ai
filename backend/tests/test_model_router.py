@@ -414,6 +414,27 @@ def test_429_credit_exhaustion_cools_all_models_for_provider():
     assert provider_health.is_cooling_down("openai", "gpt-4o-mini")
 
 
+def test_missing_cloud_model_is_retryable_and_uses_another_cloud_provider():
+    router = ModelRouter(_settings(
+        openai_api_key="sk-test",
+        groq_api_key="gsk-test",
+    ))
+    model_name = router.specs["openai"].default_model
+    error = router.get_model(mr.TaskRoute(
+        router.specs["openai"], model_name, "test",
+    ))._provider_error(404, body='{"error":{"message":"model not found"}}')
+
+    assert error.failure_kind == "model_unavailable"
+    assert provider_health.is_retryable_provider_error(error)
+    routes = router.route_chain(
+        message="hello",
+        provider_override="openai",
+    )
+    providers = {route.provider.name for route in routes}
+    assert "openai" not in providers
+    assert "groq" in providers
+
+
 def test_cohere_compatibility_endpoint_and_method_not_allowed_failover():
     router = ModelRouter(_settings(cohere_api_key="cohere-test"))
     cohere = router.specs["cohere"]

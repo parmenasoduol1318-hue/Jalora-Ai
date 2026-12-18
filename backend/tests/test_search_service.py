@@ -214,3 +214,100 @@ def test_ddgs_search_tries_another_backend_after_empty_results(monkeypatch):
 
     assert len(results) == 1
     assert observed_backends == ["auto", "bing"]
+
+
+def test_search_uses_and_caches_results_by_requested_region(monkeypatch):
+    observed_regions: list[str] = []
+
+    class FakeDDGS:
+        def text(
+            self, query: str, *, max_results: int, backend: str, region: str
+        ):
+            observed_regions.append(region)
+            return [{
+                "title": f"Result for {region}",
+                "href": f"https://example.test/{region}",
+                "body": "Regional search result.",
+            }]
+
+    monkeypatch.setattr(search_service, "_get_ddgs", FakeDDGS)
+    asyncio.run(search_service.search(
+        "property search by region",
+        provider="duckduckgo",
+    ))
+    regional = asyncio.run(search_service.search(
+        "property search by region",
+        provider="duckduckgo",
+        region="ke-en",
+    ))
+
+    assert observed_regions == ["wt-wt", "ke-en"]
+    assert regional[0].url == "https://example.test/ke-en"
+
+
+def test_search_rejects_malformed_region():
+    with pytest.raises(search_service.SearchError) as exc:
+        asyncio.run(search_service.search("property", region="Kenya"))
+
+    assert exc.value.code == "INVALID_REGION"
+
+
+def test_ddgs_retries_worldwide_when_regional_search_is_unavailable(monkeypatch):
+    observed_regions: list[str] = []
+
+    class FakeDDGS:
+        def text(
+            self, query: str, *, max_results: int, backend: str, region: str
+        ):
+            observed_regions.append(region)
+            if region == "ke-en":
+                raise RuntimeError("regional backend unavailable")
+            return [{
+                "title": "Mombasa property",
+                "href": "https://example.test/mombasa",
+                "body": "Property listing in Mombasa, Kenya.",
+            }]
+
+    monkeypatch.setattr(search_service, "_get_ddgs", FakeDDGS)
+    results = asyncio.run(
+        search_service._duckduckgo("property in Mombasa Kenya", 3, region="ke-en")
+    )
+
+    assert results[0].url == "https://example.test/mombasa"
+    assert observed_regions[0] == "ke-en"
+    assert observed_regions[-1] == "wt-wt"
+
+
+def test_automatic_regional_search_prefers_provider_with_region_support(monkeypatch):
+    calls: list[str] = []
+
+    async def tavily(query: str, max_results: int):
+        calls.append("tavily")
+        return []
+
+    async def duckduckgo(query: str, max_results: int):
+        calls.append("duckduckgo")
+        return [search_service.SearchResult(
+            "Mombasa listing",
+            "https://example.test/mombasa",
+            "Located in Mombasa, Kenya.",
+        )]
+
+    monkeypatch.setattr(
+        search_service,
+        "_PROVIDERS",
+        {"tavily": tavily, "duckduckgo": duckduckgo},
+    )
+    monkeypatch.setattr(
+        search_service,
+        "_resolve",
+        lambda provider: ("tavily", tavily),
+    )
+
+    results = asyncio.run(search_service.search(
+        "property in Mombasa",
+        region="ke-en",
+    ))
+
+    assert calls == ["duckduckgo"]
+    assert results[0].url == "https://example.test/mombasa"

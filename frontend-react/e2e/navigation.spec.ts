@@ -1,6 +1,29 @@
 import { test, expect } from './fixtures/test-fixtures';
 
 test.describe('Responsive navigation', () => {
+  test('global back arrow returns to the previous app page', async ({
+    authenticatedPage: page,
+  }) => {
+    const backButton = page.getByRole('button', { name: 'Back to previous page' });
+    const navigation = page.getByRole('navigation', { name: 'Primary navigation' });
+    await expect(backButton).toBeDisabled();
+
+    await page.locator('.quick-action.more').click();
+    await expect(backButton).toBeEnabled();
+    await backButton.click();
+    await expect(page.locator('.prompt-dialog')).toHaveCount(0);
+    await expect(backButton).toBeDisabled();
+
+    await navigation.getByRole('button', { name: 'Dashboard' }).click();
+    await expect(page.locator('.page-heading')).toHaveText('Dashboard');
+    await expect(backButton).toBeEnabled();
+
+    await backButton.click();
+    await expect(navigation.getByRole('button', { name: 'Chats' }))
+      .toHaveAttribute('aria-current', 'page');
+    await expect(backButton).toBeDisabled();
+  });
+
   test('context sidebar closes when resizing from desktop to mobile', async ({
     authenticatedPage: page,
   }) => {

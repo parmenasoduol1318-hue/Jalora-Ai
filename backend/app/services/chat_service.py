@@ -2806,6 +2806,11 @@ async def execute_chat(
                             key=lambda candidate: not candidate.provider.requires_key
                         )
                     for alt_route in eligible_routes:
+                        if (
+                            alt_route.provider.requires_key
+                            != route.provider.requires_key
+                        ):
+                            continue
                         if (alt_route.provider.name == route.provider.name
                                 and alt_route.model == route.model):
                             continue  # skip the failing one
@@ -4327,6 +4332,10 @@ def _fallback_models_for_turn(
         require_private=require_private,
     )
     if route.provider.requires_key:
+        fallback_routes = [
+            candidate for candidate in fallback_routes
+            if candidate.provider.requires_key
+        ]
         fallback_routes.sort(
             key=lambda candidate: not candidate.provider.requires_key
         )

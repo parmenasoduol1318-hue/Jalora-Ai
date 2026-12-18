@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, uploadDocument } from "../lib/api";
+import { registerBackHandler } from "../lib/backNavigation";
 import type {
   AutoReplyRuleT,
   EmailMessageT,
@@ -56,6 +57,18 @@ export function EmailView({
   const [approvalId, setApprovalId] = useState<string | null>(null);
   const [rules, setRules] = useState<AutoReplyRuleT[]>([]);
   const [form, setForm] = useState<RulesForm>(emptyForm);
+
+  useEffect(() => registerBackHandler(() => {
+    if (composeOpen) {
+      setComposeOpen(false);
+      return true;
+    }
+    if (selected) {
+      setSelected(null);
+      return true;
+    }
+    return false;
+  }, composeOpen || Boolean(selected)), [composeOpen, selected]);
 
   const loadRules = useCallback(async () => {
     try {

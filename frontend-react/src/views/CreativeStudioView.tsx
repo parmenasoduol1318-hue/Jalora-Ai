@@ -9,6 +9,7 @@ Studio backend (see plans/jalora-creative-studio-implementation-plan.md).
 import { useState, useEffect, useRef, useCallback } from "react";
 import type { Dispatch, FormEvent, MutableRefObject, SetStateAction } from "react";
 import { api, mediaUrl } from "../lib/api";
+import { registerBackHandler } from "../lib/backNavigation";
 import { observeScrollProgress } from "../lib/scrollProgress";
 import * as THREE from "three";
 // --------------------------------------------------------------------------- types
@@ -3175,6 +3176,12 @@ export function CreativeStudioView({ toast }: {
   const [currentProject, setCurrentProject] = useState<ProjectDetail | null>(null);
   const [pxPerSecond, setPxPerSecond] = useState(40);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => registerBackHandler(() => {
+    if (activeTab === "projects") return false;
+    setActiveTab("projects");
+    return true;
+  }, activeTab !== "projects"), [activeTab]);
 
   const loadProjects = useCallback(async () => {
     try {

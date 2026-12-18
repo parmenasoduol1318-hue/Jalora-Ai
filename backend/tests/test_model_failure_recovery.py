@@ -969,13 +969,13 @@ def test_fallback_candidates_preserve_provider_and_privacy_boundaries(monkeypatc
     )
     assert router.called_with["disabled"] == []
     assert router.called_with["provider_override"] == "openai"
-    assert models == ["groq", "lmstudio"]
+    assert models == ["groq"]
     disabled_models = chat_service._fallback_models_for_turn(
         router, primary, message="research", modality="text", intent="research",
         disabled=["groq"],
     )
     assert router.called_with["disabled"] == ["groq"]
-    assert disabled_models == ["lmstudio"]
+    assert disabled_models == []
 
     local = TaskRoute(
         ProviderSpec("ollama", "ollama", "http://localhost:11434", None, "q", "q", False),
@@ -1278,11 +1278,36 @@ def test_chat_activates_another_provider_after_planning_only_failure(
             )
             yield
 
+    class MissingModelProvider(FakeModel):
+        async def _astream(self, messages, stop=None, run_manager=None, **kwargs):
+            raise ProviderRequestError(
+                "missing-model", 404, model="configured-model",
+                failure_kind="model_unavailable",
+            )
+            yield
+
+    primary_spec = ProviderSpec(
+        "groq", "openai", "https://api.groq.com/openai/v1", "primary-key",
+        "gpt-oss-20b", "gpt-oss-20b",
+    )
+    local_spec = ProviderSpec(
+        "ollama", "ollama", "http://localhost:11434", None,
+        "local-model", "local-model", requires_key=False,
+    )
+    missing_model_spec = ProviderSpec(
+        "missing-model", "openai", "https://api.missing.example/v1", "missing-key",
+        "configured-model", "configured-model",
+    )
     fallback_spec = ProviderSpec(
-        "backup", "openai", "http://localhost:9/v1", None,
-        "backup-model", "backup-model", requires_key=False,
+        "backup", "openai", "https://api.backup.example/v1", "backup-key",
+        "backup-model", "backup-model",
+    )
+    local_route = TaskRoute(local_spec, "local-model", "local fallback")
+    missing_model_route = TaskRoute(
+        missing_model_spec, "configured-model", "second cloud provider",
     )
     fallback_route = TaskRoute(fallback_spec, "backup-model", "test fallback")
+    missing_model = MissingModelProvider()
     fallback_model = FakeModel(script=Box([
         AIMessage(content="", tool_calls=[{
             "name": "update_plan",
@@ -1316,11 +1341,27 @@ def test_chat_activates_another_provider_after_planning_only_failure(
             "id": "primary-plan",
         }],
     )]))
-    fake_router.route_chain = lambda **kwargs: [fallback_route]
-    fake_router.specs = {"fake": fake_router.route().provider, "backup": fallback_spec}
-    fake_router.get_model = lambda route: (
-        fallback_model if route.provider.name == "backup" else fake_router.model
+    fake_router.route = lambda **kwargs: TaskRoute(
+        primary_spec, "gpt-oss-20b", "configured cloud provider",
     )
+    fake_router.route_chain = lambda **kwargs: [
+        local_route, missing_model_route, fallback_route,
+    ]
+    fake_router.specs = {
+        "groq": primary_spec,
+        "ollama": local_spec,
+        "missing-model": missing_model_spec,
+        "backup": fallback_spec,
+    }
+    requested_models: list[str] = []
+
+    def get_model(route):
+        requested_models.append(route.provider.name)
+        if route.provider.name == "missing-model":
+            return missing_model
+        return fallback_model if route.provider.name == "backup" else fake_router.model
+
+    fake_router.get_model = get_model
     fake_router._is_loopback_local_provider = lambda name: False
     fake_router._local_runtime_reachable = lambda name: True
 
@@ -1356,10 +1397,16 @@ def test_chat_activates_another_provider_after_planning_only_failure(
     assert payload["status"] == "completed"
     assert payload["model"].startswith("backup:")
     assert fallback_model.tape
+    assert "ollama" not in requested_models
+    assert "missing-model" in requested_models
+    assert "backup" in requested_models
     assert "backup" in fallback_routes_requested
-    assert len(fallback_graph_candidates) == 2
-    assert len(fallback_graph_candidates[1]) == 1
-    assert isinstance(fallback_graph_candidates[1][0], QuotaLimitedFallback)
+    assert len(fallback_graph_candidates) == 3
+    assert all(
+        len(candidates) == 1
+        and isinstance(candidates[0], QuotaLimitedFallback)
+        for candidates in fallback_graph_candidates
+    )
 
 
 def test_model_unavailability_after_tool_fails_over_without_replaying_work(

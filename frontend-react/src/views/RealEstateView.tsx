@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, authenticatedFetch, mediaUrl } from "../lib/api";
+import { registerBackHandler } from "../lib/backNavigation";
 
 type Props = {
   t: (key: string) => string;
@@ -61,6 +62,10 @@ interface PublicPropertySearchResult {
   url: string;
   domain: string;
   description: string;
+  opened: boolean;
+  open_error?: string | null;
+  page_title?: string | null;
+  page_excerpt?: string;
 }
 
 interface VerificationCheck {
@@ -429,10 +434,17 @@ const REAL_ESTATE_WORKSPACE_CARDS = [
   },
   {
     role: "owner",
-    title: "Property owners & landlords",
-    description: "Publish your own listing and manage leases, rent records, maintenance, and property reports.",
+    title: "Property owners",
+    description: "Publish and manage properties that you own, and review their listing performance.",
     section: "overview",
     action: "Manage my properties",
+  },
+  {
+    role: "landlord",
+    title: "Landlords",
+    description: "Manage rental properties, leases, tenants, rent records, maintenance, and property reports.",
+    section: "overview",
+    action: "Manage rentals",
   },
   {
     role: "property_manager",
@@ -666,14 +678,16 @@ export function RealEstateView({ t, onToast }: Props) {
   const [agentBio, setAgentBio] = useState("");
   const [agentSpecializations, setAgentSpecializations] = useState("");
   const [workspaces, setWorkspaces] = useState<RealEstateWorkspaces | null>(null);
-  const [onboardingRoles, setOnboardingRoles] = useState<string[]>(["consumer"]);
-  const [onboardingPreferredRole, setOnboardingPreferredRole] = useState("consumer");
+  const [roleConfirmed, setRoleConfirmed] = useState(false);
+  const [openingWorkspaceRole, setOpeningWorkspaceRole] = useState<string | null>(null);
+  const sectionHistory = useRef<string[]>([]);
   const [discoverSources, setDiscoverSources] = useState<Array<Record<string, unknown>>>([]);
   const [discoverCountries, setDiscoverCountries] = useState<Array<Record<string, unknown>>>([]);
   const [developments, setDevelopments] = useState<Array<Record<string, unknown>>>([]);
   const [externalResults, setExternalResults] = useState<Array<Record<string, unknown>>>([]);
   const [propertySearchSource, setPropertySearchSource] = useState<"jalora" | "online">("jalora");
   const [onlinePropertyResults, setOnlinePropertyResults] = useState<PublicPropertySearchResult[]>([]);
+  const [onlinePropertyOpenedCount, setOnlinePropertyOpenedCount] = useState(0);
   const [onlinePropertyQuery, setOnlinePropertyQuery] = useState("");
   const [onlinePropertyDisclaimer, setOnlinePropertyDisclaimer] = useState("");
   const [onlinePropertyError, setOnlinePropertyError] = useState("");
@@ -923,9 +937,31 @@ export function RealEstateView({ t, onToast }: Props) {
   }, [capabilities, section, workspaces?.active_role]);
 
   const selectSection = (nextSection: string) => {
+    if (nextSection !== section) sectionHistory.current.push(section);
     setSection(nextSection);
     localStorage.setItem("jalora_real_estate_section", nextSection);
   };
+
+  useEffect(() => registerBackHandler(() => {
+    if (!roleConfirmed) return false;
+    if (galleryFullscreen) {
+      setGalleryFullscreen(false);
+      return true;
+    }
+    if (selectedProperty) {
+      setSelectedProperty(null);
+      return true;
+    }
+    const previousSection = sectionHistory.current.pop();
+    if (!previousSection) return false;
+    setSection(previousSection);
+    localStorage.setItem("jalora_real_estate_section", previousSection);
+    return true;
+  }, roleConfirmed && (
+    galleryFullscreen
+    || Boolean(selectedProperty)
+    || sectionHistory.current.length > 0
+  )), [galleryFullscreen, roleConfirmed, section, selectedProperty]);
 
   const activeWorkspaceRole = workspaces?.active_role || "consumer";
   const workspaceRoleLabels: Record<string, string> = {
@@ -1063,39 +1099,9 @@ export function RealEstateView({ t, onToast }: Props) {
     }
   };
 
-  const switchRealEstateWorkspace = async (role: string) => {
-    if (!workspaces) return;
-    try {
-      const result = await api<RealEstateWorkspaces>("/api/real-estate/account/workspaces", {
-        method: "PUT",
-        body: {
-          roles: workspaces.roles.includes(role)
-            ? workspaces.roles
-            : [...workspaces.roles, role],
-          preferred_role: role,
-          onboarding_complete: true,
-        },
-      });
-      setWorkspaces(result);
-      const nextSection = role === "consumer"
-        ? "discover"
-        : role === "tenant"
-          ? "tenant-portal"
-          : role === "developer"
-            ? "developments"
-            : "overview";
-      setSection(nextSection);
-      localStorage.setItem("jalora_real_estate_section", nextSection);
-      setListingOffset(0);
-      onToast(`Workspace changed to ${WORKSPACE_LABELS[role] || role.replace(/_/g, " ")}`);
-      await load(0, nextSection);
-    } catch (error) {
-      onToast(error instanceof Error ? error.message : String(error), true);
-    }
-  };
-
   const openPersonaWorkspace = async (role: string, nextSection: string) => {
     if (!workspaces) return;
+    setOpeningWorkspaceRole(role);
     const roles = workspaces.roles.includes(role)
       ? workspaces.roles
       : [...workspaces.roles, role];
@@ -1110,38 +1116,16 @@ export function RealEstateView({ t, onToast }: Props) {
       });
       setWorkspaces(result);
       setSection(nextSection);
+      sectionHistory.current = [];
       localStorage.setItem("jalora_real_estate_section", nextSection);
       setListingOffset(0);
-      onToast(`Opened ${WORKSPACE_LABELS[role] || role.replace(/_/g, " ")} workspace`);
       await load(0, nextSection);
+      setRoleConfirmed(true);
+      onToast(`Opened ${WORKSPACE_LABELS[role] || role.replace(/_/g, " ")} workspace`);
     } catch (error) {
       onToast(error instanceof Error ? error.message : String(error), true);
-    }
-  };
-
-  const saveRealEstateOnboarding = async (rolesOverride?: string[]) => {
-    const selectedRoles = rolesOverride || onboardingRoles;
-    if (selectedRoles.length === 0) {
-      onToast("Choose at least one way to use Real Estate.", true);
-      return;
-    }
-    const preferredRole = selectedRoles.includes(onboardingPreferredRole)
-      ? onboardingPreferredRole
-      : selectedRoles[0];
-    try {
-      const result = await api<RealEstateWorkspaces>("/api/real-estate/account/workspaces", {
-        method: "PUT",
-        body: {
-          roles: selectedRoles,
-          preferred_role: preferredRole,
-          onboarding_complete: true,
-        },
-      });
-      setWorkspaces(result);
-      onToast("Real Estate workspaces saved");
-      await load();
-    } catch (error) {
-      onToast(error instanceof Error ? error.message : String(error), true);
+    } finally {
+      setOpeningWorkspaceRole(null);
     }
   };
 
@@ -2600,15 +2584,21 @@ export function RealEstateView({ t, onToast }: Props) {
     setOnlinePropertyQuery(query);
     setOnlinePropertyError("");
     setOnlinePropertyResults([]);
+    setOnlinePropertyOpenedCount(0);
+    setOnlinePropertyDisclaimer("");
     try {
       const params = new URLSearchParams({ query });
       const result = await api<{
         results: PublicPropertySearchResult[];
         disclaimer: string;
+        opened_count?: number;
       }>(`/api/real-estate/discover/web-search?${params}`);
       setOnlinePropertyResults(result.results || []);
+      setOnlinePropertyOpenedCount(result.opened_count || 0);
       setOnlinePropertyDisclaimer(result.disclaimer || "");
-      onToast(`Found ${result.results.length} public web result(s). Verify details with each source.`);
+      onToast(
+        `Found ${result.results.length} matching page(s); opened ${result.opened_count || 0}. Verify details with each source.`,
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       setOnlinePropertyError(message);
@@ -2910,6 +2900,50 @@ export function RealEstateView({ t, onToast }: Props) {
     }
   };
 
+  if (!roleConfirmed) {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+        <header>
+          <h2 style={{ margin: 0 }}>{t("realEstateTitle")}</h2>
+          <p style={{ color: "var(--text-dim)", marginTop: 6 }}>
+            Choose how you want to use Real Estate. Jalora will open a dashboard focused on that role.
+          </p>
+        </header>
+        {!workspaces || !capabilities ? (
+          <p role="status">Loading your Real Estate roles…</p>
+        ) : (
+          <section aria-label="Choose Real Estate role" style={{ display: "grid", gap: 12 }}>
+            <h3 style={{ margin: 0 }}>How would you like to enter?</h3>
+            <p style={{ color: "var(--text-dim)", margin: 0, fontSize: 13 }}>
+              Select one role to see only its relevant dashboard and tools. You can return here to switch roles at any time.
+            </p>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 10 }}>
+              {REAL_ESTATE_WORKSPACE_CARDS.map((card) => (
+                <article key={card.role} style={{ border: "1px solid var(--border)", borderRadius: 12, padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
+                  <h4 style={{ margin: 0 }}>{card.title}</h4>
+                  <p style={{ color: "var(--text-dim)", fontSize: 13, margin: 0, flex: 1 }}>{card.description}</p>
+                  <button
+                    type="button"
+                    className={workspaces.preferred_role === card.role ? "btn primary" : "btn"}
+                    disabled={openingWorkspaceRole !== null}
+                    onClick={() => void openPersonaWorkspace(card.role, card.section)}
+                  >
+                    {openingWorkspaceRole === card.role
+                      ? "Opening dashboard…"
+                      : `Enter as ${WORKSPACE_LABELS[card.role] || card.title}`}
+                  </button>
+                </article>
+              ))}
+            </div>
+            <p style={{ color: "var(--text-dim)", fontSize: 12, margin: 0 }}>
+              Your choice is saved to your account. Role-specific access controls still apply to properties and organization data.
+            </p>
+          </section>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
       <div>
@@ -2917,105 +2951,20 @@ export function RealEstateView({ t, onToast }: Props) {
         <p style={{ color: "var(--text-dim)", marginTop: 6 }}>
           {t("realEstateDescription")}
         </p>
-        {workspaces && workspaces.roles.length > 0 && (
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 8, marginTop: 8 }}>
-            <span style={{ color: "var(--text-dim)", fontSize: 12 }}>Workspace</span>
-            <select
-              aria-label="Real Estate workspace"
-              value={workspaces.preferred_role}
-              onChange={(event) => void switchRealEstateWorkspace(event.target.value)}
-            >
-              {Object.entries(WORKSPACE_LABELS).map(([role, label]) => (
-                <option key={role} value={role}>
-                  {workspaces.roles.includes(role) ? label : `Add workspace: ${label}`}
-                </option>
-              ))}
-            </select>
-          </label>
+        {workspaces && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8 }}>
+            <span style={{ color: "var(--text-dim)", fontSize: 12 }}>
+              Current role: {WORKSPACE_LABELS[workspaces.active_role] || workspaces.active_role}
+            </span>
+            <button type="button" className="btn" onClick={() => setRoleConfirmed(false)}>
+              Change role
+            </button>
+          </div>
         )}
         <p style={{ color: "var(--text-dim)", fontSize: 12 }}>
           Valuations and verification are not performed automatically. Confirm local sources and regulations before publication.
         </p>
       </div>
-
-      {workspaces && !workspaces.onboarding_complete && (
-        <section aria-label="Real Estate onboarding" style={{ border: "1px solid var(--border)", borderRadius: 12, padding: 14, display: "grid", gap: 10 }}>
-          <h3 style={{ margin: 0 }}>Choose your Real Estate role</h3>
-          <p style={{ color: "var(--text-dim)", margin: 0, fontSize: 13 }}>
-            You are signed in to Jalora. Choose the workspace that matches you; each role gets its own dashboard and relevant tools. You can add or switch workspaces later.
-          </p>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-            {[
-              ["consumer", "Explore properties"],
-              ["tenant", "View a rental lease"],
-              ["owner", "Manage properties I own"],
-              ["landlord", "Manage rentals"],
-              ["property_manager", "Manage properties for others"],
-              ["agent", "Work as an agent"],
-              ["agency", "Manage an agency"],
-              ["developer", "Manage developments"],
-              ["investor", "Track property investments"],
-            ].map(([role, label]) => (
-              <label key={role} className="btn" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={onboardingRoles.includes(role)}
-                  onChange={(event) => {
-                    if (event.target.checked) {
-                      setOnboardingRoles((current) => [...current, role]);
-                      setOnboardingPreferredRole(role);
-                      return;
-                    }
-                    const nextRoles = onboardingRoles.filter((item) => item !== role);
-                    setOnboardingRoles(nextRoles);
-                    if (onboardingPreferredRole === role) {
-                      setOnboardingPreferredRole(nextRoles[0] || "consumer");
-                    }
-                  }}
-                />
-                {label}
-              </label>
-            ))}
-          </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button type="button" className="btn primary" onClick={() => void saveRealEstateOnboarding()}>Continue to my dashboard</button>
-            <button type="button" className="btn" onClick={() => {
-              setOnboardingRoles(["consumer"]);
-              void saveRealEstateOnboarding(["consumer"]);
-            }}>Skip and explore</button>
-          </div>
-        </section>
-      )}
-
-      {workspaces && capabilities && (
-        <section aria-label="Real Estate role workspaces" style={{ display: "grid", gap: 10 }}>
-          <div>
-            <h3 style={{ margin: 0 }}>Choose your Real Estate space</h3>
-            <p style={{ color: "var(--text-dim)", margin: "5px 0 0", fontSize: 13 }}>
-              Pick a role to switch to its focused dashboard. Add multiple workspaces in onboarding if you use Jalora in more than one capacity.
-            </p>
-          </div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: 10 }}>
-            {REAL_ESTATE_WORKSPACE_CARDS.map((card) => {
-              const isCurrent = workspaces.active_role === card.role;
-              return (
-                <article key={card.role} style={{ border: "1px solid var(--border)", borderRadius: 12, padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
-                  <h4 style={{ margin: 0 }}>{card.title}</h4>
-                  <p style={{ color: "var(--text-dim)", fontSize: 13, margin: 0, flex: 1 }}>{card.description}</p>
-                  <button
-                    type="button"
-                    className={isCurrent ? "btn primary" : "btn"}
-                    aria-current={isCurrent ? "page" : undefined}
-                    onClick={() => void openPersonaWorkspace(card.role, card.section)}
-                  >
-                    {isCurrent ? "Open current space" : card.action}
-                  </button>
-                </article>
-              );
-            })}
-          </div>
-        </section>
-      )}
 
       {capabilities && (
         <nav aria-label="Real Estate workspace" style={{ display: "flex", flexWrap: "wrap", gap: 8, borderBottom: "1px solid var(--border)", paddingBottom: 10 }}>
@@ -3100,6 +3049,7 @@ export function RealEstateView({ t, onToast }: Props) {
                   onChange={() => {
                     setPropertySearchSource("jalora");
                     setOnlinePropertyResults([]);
+                    setOnlinePropertyOpenedCount(0);
                     setOnlinePropertyError("");
                   }}
                 />
@@ -3114,6 +3064,7 @@ export function RealEstateView({ t, onToast }: Props) {
                   onChange={() => {
                     setPropertySearchSource("online");
                     setOnlinePropertyResults([]);
+                    setOnlinePropertyOpenedCount(0);
                     setOnlinePropertyError("");
                   }}
                 />
@@ -3321,22 +3272,35 @@ export function RealEstateView({ t, onToast }: Props) {
               {onlinePropertyLoading && <p role="status">Searching public property pages...</p>}
               {onlinePropertyError && <p role="alert">{onlinePropertyError}</p>}
               {!onlinePropertyLoading && !onlinePropertyError && onlinePropertyResults.length === 0 && (
-                <p style={{ color: "var(--text-dim)" }}>
-                  Describe a property above and choose Search online to see matching public pages.
-                </p>
+                <div style={{ color: "var(--text-dim)", fontSize: 13 }}>
+                  <p style={{ margin: 0 }}>
+                    {onlinePropertyQuery
+                      ? `No publicly indexed pages matched “${onlinePropertyQuery}” in the requested area. Try a nearby neighborhood or a different spelling.`
+                      : "Describe a property above and choose Search online to see matching public pages."}
+                  </p>
+                  {onlinePropertyDisclaimer && (
+                    <p style={{ margin: "8px 0 0" }}>{onlinePropertyDisclaimer}</p>
+                  )}
+                </div>
               )}
               {onlinePropertyResults.length > 0 && (
                 <>
                   <p aria-live="polite" style={{ color: "var(--text-dim)", margin: 0 }}>
-                    {onlinePropertyResults.length} public web result(s) for “{onlinePropertyQuery}”
+                    {onlinePropertyResults.length} public page(s) for “{onlinePropertyQuery}” ·
+                    {" "}{onlinePropertyOpenedCount} opened and read
                   </p>
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 10 }}>
                     {onlinePropertyResults.map((result) => (
                       <article key={result.url} style={{ border: "1px solid var(--border)", borderRadius: 12, padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
-                        <h4 style={{ margin: 0 }}>{result.title}</h4>
+                        <h4 style={{ margin: 0 }}>{result.page_title || result.title}</h4>
                         <span style={{ color: "var(--text-dim)", fontSize: 12 }}>{result.domain}</span>
+                        <span style={{ color: "var(--text-dim)", fontSize: 12 }}>
+                          {result.opened
+                            ? "Website opened; listing content extracted"
+                            : "Website could not be opened; showing indexed search text"}
+                        </span>
                         <p style={{ fontSize: 13, margin: 0, flex: 1 }}>
-                          {result.description || "Open the source page for listing details."}
+                          {result.page_excerpt || result.description || "Open the source page for listing details."}
                         </p>
                         <a
                           className="btn primary"
@@ -3344,7 +3308,7 @@ export function RealEstateView({ t, onToast }: Props) {
                           target="_blank"
                           rel="noopener noreferrer"
                         >
-                          View property on {result.domain}
+                          Visit source website: {result.domain}
                         </a>
                       </article>
                     ))}

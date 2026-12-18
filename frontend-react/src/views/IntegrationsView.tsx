@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, healthApi } from "../lib/api";
+import { registerBackHandler } from "../lib/backNavigation";
 import { BrowserEvidenceGallery } from "../components/BrowserEvidenceGallery";
 import { ProviderLogo } from "../components/ProviderLogos";
 import type { IntegrationItem, ProviderCard, CustomIntegrationOut } from "../lib/types";
@@ -122,6 +123,18 @@ export function IntegrationsView({
     client_secret: "", redirect_uri: "", scopes: "",
     token_auth_style: "body", userinfo_url: "", extra_auth_params: "",
   });
+
+  useEffect(() => registerBackHandler(() => {
+    if (browserInspection) {
+      setBrowserInspection(null);
+      return true;
+    }
+    if (showCustomForm) {
+      setShowCustomForm(false);
+      return true;
+    }
+    return false;
+  }, Boolean(browserInspection) || showCustomForm), [browserInspection, showCustomForm]);
 
   const load = useCallback(async () => {
     const [items, health, registry, customs, scopeCatalog, browser] = await Promise.allSettled([
